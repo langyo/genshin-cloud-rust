@@ -126,8 +126,13 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
 的 2026-10-22 更新）；迁移前本地树的 `?token=` 补丁在前端仓
 `fix/ws-token-query` 分支。
 
-- **WS 迁移决策落地**：后端经 `socketioxide` 提供 Socket.IO 兼容通道
-  （`/socket.io`），契约与鉴权规则见 ws-frontend-contract 2026-10-23 决策。
+- **WS 迁移决策落地**：后端经 `socketioxide` 提供 Socket.IO 兼容通道，
+  契约与鉴权规则见 ws-frontend-contract 2026-10-23 决策。
+
+- **WS 上下文路径对齐**：Socket.IO 通道默认改挂 Java 的上下文路径 `/ws`
+  （`WS_SOCKETIO_PATH` 默认值，2026-11-29 前为 `/socket.io`），与裸端点
+  `GET /ws/{userId}` 按请求分流；鉴权不放宽，Java 匿名可连仍是有意偏离。
+  见 ws-frontend-contract 2026-11-29 节。
 
 ## 跟进事项
 

@@ -159,8 +159,14 @@ pre-migration local tree's `?token=` patch lives on the frontend repo's
 `fix/ws-token-query` branch.
 
 - **WS migration decision landed**: the backend serves a Socket.IO-compatible
-  channel via `socketioxide` (`/socket.io`); see the ws-frontend-contract
+  channel via `socketioxide`; see the ws-frontend-contract
   2026-10-23 decision for the auth rules.
+
+- **WS context path aligned**: the Socket.IO channel now defaults to Java's
+  context path `/ws` (`WS_SOCKETIO_PATH`; `/socket.io` before 2026-11-29) and
+  shares `/ws` with the raw endpoint `GET /ws/{userId}` through per-request
+  dispatch. Auth is not relaxed — Java's anonymous connections remain a
+  deliberate deviation. See the 2026-11-29 section of ws-frontend-contract.
 
 ## Follow-ups
 

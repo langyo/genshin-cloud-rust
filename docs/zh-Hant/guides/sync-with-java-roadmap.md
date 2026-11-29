@@ -87,8 +87,13 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 
 `?token=` 補丁在前端倉 `fix/ws-token-query` 分支。
 
-- **WS 遷移決策落地**：後端經 `socketioxide` 提供 Socket.IO 兼容通道
-  （`/socket.io`），契約與鑑權規則見 ws-frontend-contract 決策。
+- **WS 遷移決策落地**：後端經 `socketioxide` 提供 Socket.IO 兼容通道，
+  契約與鑑權規則見 ws-frontend-contract 決策。
+
+- **WS 上下文路徑對齊**：Socket.IO 通道預設改掛 Java 的上下文路徑 `/ws`
+  （`WS_SOCKETIO_PATH` 預設值，2026-11-29 前為 `/socket.io`），與裸端點
+  `GET /ws/{userId}` 按請求分流；鑑權不放寬，Java 匿名可連仍是有意偏離。
+  見 ws-frontend-contract 2026-11-29 節。
 
 ## 跟進事項
 

@@ -1,12 +1,15 @@
 # WebSocket 前端契約
 
-狀態：**已決策（2026-10-23）：socket.io 相容模式** · 最近核實：2026-10-22
+狀態：**已決策（2026-10-23）：socket.io 相容模式** · 最近核實：2026-11-29
 
 本文記錄 Rust 後端推送通道的契約、前端倉庫目前實際消費的情況、以及收斂
 兩者的可選路徑。目的在於把事實擺全再決策——後端側當時已定形並完成加固；
 2026-10-23 起按文末決策推進 socket.io 相容端點。
 
 ## Rust 後端提供什麼
+
+預設在 `/ws` 上下一併提供 Socket.IO 相容通道（見文末「2026-11-29 上下文
+路徑對齊 `/ws`」），與下述裸端點共用鑑權、上限、背壓與訊息形狀。
 
 `GET /ws/{userId}` —— 對齊 Java `WebSocketEntrypoint` 協定的裸
 （RFC 6455）WebSocket 端點：
@@ -99,3 +102,66 @@ Ping/Pong，含 15 個單測）已撤回關閉，程式碼保留在 fork 分支
 - 前端跟進（一行）：socket.io 連線 query 附帶 `token`；未附帶期間部署側可
 設 `WS_AUTH_REQUIRED=false`（Java 網關 pass-filter 等價）。裸 `/ws` 端點與
 `WS_AUTH_REQUIRED` 逃生閥在新通道穩定後再決定去留。
+
+## 2026-11-29 上下文路徑對齊 `/ws`
+
+對齊報告（2026-11-13，F-09）的阻塞項：Java 的推送通道連在 `/ws`，而 Rust
+把 Socket.IO 掛在 socket.io 生態預設的 `/socket.io`——已定的 socket.io 契約
+在前端實際使用的路徑上夠不著（12 個情境 `ws.connected`：Java `true`、Rust
+`false`；實測 master 對 `GET /ws/` 與 `GET /ws/?EIO=4&transport=polling` 都回
+501 Not Implemented）。本節取代「2026-10-23 實現落地」中的預設路徑。
+
+- **Java 側事實**：`application-base.yml` → `socketio.context: /ws`；網關
+路由 `Path=/ws,/ws/**` → `lb:ws://api-ws`；`SocketIOConfiguration` 在交握
+缺 `userId` URL 參數時斷開，並實作 `rttcheck`。
+
+- **前端連線形態**：`io(origin, { path: '/ws', query: { userId },
+transports: ['websocket'] })`（socket.io-client 4.x），即 engine.io 請求
+`/ws/?EIO=4&transport=websocket&userId=…`；`VITE_WS_BASE` 以 `/ws` 結尾。
+
+- **新預設**：`WS_SOCKETIO_PATH` 的預設值由 `/socket.io` 改為 `/ws`（未設定
+或空白即預設；規整為以 `/` 開頭、不以 `/` 結尾；至少一個路徑段且不含
+`?` / `#` / 空白，否則啟動報錯；生效路徑在啟動日誌中列印為
+`Socket.IO context path: …`）。**恢復舊預設**：設 `WS_SOCKETIO_PATH=/socket.io`
+——仍使用舊路徑的部署在升級時顯式設定即可，用戶端無需改動。
+
+- **與裸端點的共存**：socketioxide 自身只按路徑前綴分流，直接掛在 `/ws`
+會把 `GET /ws/{userId}` 一併吞掉。因此在 Socket.IO 層外側加了一個按請求
+分流的上下文層（`routes/socketio.rs`，判定是純函式 `target`）：
+
+  1. 上下文本體（`/ws`、`/ws/`）恆歸 Socket.IO；
+
+  1. 更深的路徑僅當帶 engine.io 協定參數（`EIO` + `transport`，每個
+     engine.io 請求都帶，如輪詢工作階段請求
+     `/ws/<sid>/?EIO=4&transport=polling&sid=…`）才歸 Socket.IO；
+
+  1. 其餘一律交給路由——裸端點 `GET /ws/{userId}`（含 `?token=` 通道）原樣
+     可達，鑑權、上限、心跳、事件均不變；上下文之外的路徑不受影響（按
+     路徑段判定，`/wsfoo` 不屬於 `/ws`）。
+
+- **`GET /ws/` 裸探測**（報告情境 `ws.endpoint.probe`）：上下文本體即
+engine.io 端點，不帶 engine.io 參數的探測由 engine.io 應答 **400 + JSON**
+（`{"code":"0","message":"Transport unknown"}`）——與 Java 對同一探測的
+400 + JSON 一致，不落入未知路由的兜底回應。
+
+- **交握鑑權不放寬（有意偏離）**：通道換了路徑，鑑權規則與 2026-10-23 決策
+完全相同——`WS_AUTH_REQUIRED` 預設開啟，token 經交握 URL 的 `?token=` 或
+`Authorization: Bearer` 標頭傳入，必須與 `userId` 一致，匿名身分拒絕，失敗
+一律斷開。報告情境 `ws.handshake.without-token`（Java 經網關 pass-filter
+匿名可連）因此仍是**有意偏離**。前端形態的交握（只帶 `userId`）在
+`WS_AUTH_REQUIRED=false` 或附帶有效 token 時成功。注意 engine.io 與
+socket.io 的 CONNECT 確認先於應用層鑑權（與 Java 的 connect listener 事後
+斷開同理），被拒的身分收不到任何推送。
+
+- **分層位置（未變）**：上下文層由組合根（`main`）經 `routes::socketio_layer`
+包在 `router()` 外側，engine.io 回應（101 升級、輪詢、400 探測）不經過
+路由內的 60 秒逾時、CORS、安全回應標頭與存取日誌層——與此前 `/socket.io`
+的部署行為相同。WebSocket 傳輸不受 CORS 約束；若將來要啟用跨域輪詢，需把
+該層移入路由的中介軟體堆疊。
+
+- **測試**：`routes/socketio.rs` 單測覆蓋路徑解析與分流矩陣；
+`tests/rust/tests/http_layer_test.rs` 以 oneshot 驅動完整裝配（`/ws/` 上的
+engine.io 交握與 `/ws/<sid>/` 上的升級請求、101 升級透傳、裸探測 400、裸端點
+不受影響、鑑權開/關兩種形態的交握、`WS_SOCKETIO_PATH` 覆蓋）；
+`tests/python/test_ws_socketio.py` 已指向 `/ws` 並新增端點探測、共存與輪詢
+傳輸斷言，需活體後端才能執行。
