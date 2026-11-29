@@ -22,8 +22,8 @@ use _utils::{
 /// 此前 Rust 侧只读不写：history 表空转导致 `/api/history/get/list` 恒空、
 /// score 生成无数据源。content 为实体**变更前**状态的 camelCase DTO JSON
 /// （Java 语义：更新/删除记录的是旧值，tweak 记录被批量改写的原值集）。
-pub(crate) async fn record(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn record<C: sea_orm::ConnectionTrait>(
+    db: &C,
     ty: _utils::types::HistoryOperationType,
     edit: _utils::types::HistoryEditType,
     t_id: i64,

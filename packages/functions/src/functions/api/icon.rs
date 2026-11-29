@@ -309,8 +309,8 @@ fn icon_to_vo(
 
 /// icon_id -> tag.tag 映射（前端 sprite 的 tagCoordMap key 是 tag 表的
 /// `tag` 字段（如 "陨石碎片"），不是 icon 表的 tag 描述）。
-pub(crate) async fn icon_tag_map(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn icon_tag_map<C: sea_orm::ConnectionTrait>(
+    db: &C,
 ) -> Result<std::collections::HashMap<i64, String>> {
     use _database::models::tag::tag as tag_model;
     let mut map = std::collections::HashMap::new();
