@@ -104,6 +104,7 @@ dependencies = [
  "socketioxide",
  "strum",
  "tokio",
+ "tower",
  "tower-http 0.7.0",
  "tracing",
  "urlencoding",

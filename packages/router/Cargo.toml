@@ -58,6 +58,11 @@ serde_json = { workspace = true }
 socketioxide = { workspace = true }
 strum = { workspace = true }
 tokio = { workspace = true }
+# tower：直接依赖只为取 `Layer` / `Service` trait（默认特性全关；axum 0.8
+# 并不导出它们）。`/ws` 上下文仲裁层（routes::socketio）是自定义 tower 层：
+# socketioxide 只按路径前缀分流，无法与同上下文的裸 WS 端点共存，需在它
+# 外侧按请求判定去向。
+tower = { version = "^0.5", default-features = false }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 urlencoding = "2"

@@ -146,11 +146,12 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// 连接**值**不逐层传递——它只在链尾由本函数一次性 `with_state(db)` 收敛
 /// 为 `Router<()>` 注入。因此各子路由函数只改返回类型、不增参数；中间层
 /// 若强行传 db 只会得到未使用变量（值在组合根才被消费）。
-/// 构建 Socket.IO 层（读 `WS_SOCKETIO_PATH`，默认 `/socket.io`）。由
-/// 组合根（main）在 `router(db)` 之后 `.layer(...)` 应用；路径与保留的
-/// 裸 WS `/ws/{userId}` 不同，二者共存互不干扰。
-pub fn socketio_layer(db: SharedDb) -> Result<socketioxide::layer::SocketIoLayer> {
-    socketio::mount(db)
+/// 把 `/ws` 上下文层（Socket.IO 通道 + 与裸端点的分流，读
+/// `WS_SOCKETIO_PATH`，默认 `/ws`）包在 `router` 外侧并返回。由组合根
+/// （main）在 `router(db)` 之后应用；Socket.IO 与裸 WS `/ws/{userId}` 共用
+/// `/ws` 上下文，按请求分流（规则见 `socketio::target`）。
+pub fn socketio_layer(router: Router, db: SharedDb) -> Result<Router> {
+    socketio::mount(router, db)
 }
 
 pub async fn router(db: SharedDb) -> Result<Router> {

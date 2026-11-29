@@ -178,13 +178,9 @@ async fn main() -> Result<()> {
     // 的非阻塞读取（取舍说明见 routes::SharedDb 文档注释）。
     let db = init_db_conn().await?;
 
-    // Socket.IO 兼容通道：挂载在独立握手路径（默认 /socket.io），与裸
-    // WS /ws/{userId} 共存；事件经共享注册表转发给两种客户端。
-    let socketio = socketio_layer(db.clone())?;
-
-    let router = router(db)
-        .await?
-        .layer(socketio)
+    // Socket.IO 兼容通道：挂在 Java 的上下文路径（默认 /ws），与裸 WS
+    // /ws/{userId} 按请求分流；事件经共享注册表转发给两种客户端。
+    let router = socketio_layer(router(db.clone()).await?, db)?
         .into_make_service_with_connect_info::<SocketAddr>();
 
     let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
