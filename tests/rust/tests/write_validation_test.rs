@@ -25,7 +25,7 @@ use axum::{
 };
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -556,6 +556,38 @@ async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
 
 /// 清掉本套件遗留 / 刚创建的全部 `cstream_` 行（硬删除，含软删行）。
 async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    // 其他 DB 套件会重建 marker 表（自增 id 从头开始）却留下自己的
+    // marker_item_link / marker_linkage 行：本套件新建的点位一旦复用了这些
+    // id，就会「继承」别人的旧关联（CI 的 DB integration job 在同一个库里顺序
+    // 跑全部目标，必然撞上）。指向不存在 / 已删除点位的关联是任何读路径都
+    // 触达不到的垃圾数据（产品删除点位时总是连同关联一起处理），一并清掉。
+    let live_markers: Vec<i64> = marker_model::Entity::find()
+        .select_only()
+        .column(marker_model::Column::Id)
+        .filter(marker_model::Column::DelFlag.eq(false))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let stale_links = mil_model::Entity::delete_many();
+    let stale_linkages = linkage_model::Entity::delete_many();
+    if live_markers.is_empty() {
+        stale_links.exec(db).await?;
+        stale_linkages.exec(db).await?;
+    } else {
+        stale_links
+            .filter(mil_model::Column::MarkerId.is_not_in(&live_markers))
+            .exec(db)
+            .await?;
+        stale_linkages
+            .filter(
+                sea_orm::Condition::any()
+                    .add(linkage_model::Column::FromId.is_not_in(&live_markers))
+                    .add(linkage_model::Column::ToId.is_not_in(&live_markers)),
+            )
+            .exec(db)
+            .await?;
+    }
+
     let users: Vec<i64> = sys_user_model::Entity::find()
         .filter(sys_user_model::Column::Username.starts_with("cstream_"))
         .all(db)
