@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use _database::{
     DatabaseConnectionMap,
     models::{
-        area::area as area_model, item::item as item_model, marker::marker as marker_model,
-        marker::marker_item_link as mil_model,
+        area::area as area_model, area::item_area_public as iap_model, item::item as item_model,
+        marker::marker as marker_model, marker::marker_item_link as mil_model,
     },
 };
 use _utils::{
@@ -146,9 +146,55 @@ pub async fn do_add(
     };
 
     let res = active.insert(db).await?;
+    // Java createArea：把公共物品（`item_area_public` 标记的 item）复制进新地区。
+    copy_public_items_into_area(db, auth.info.id, res.id).await?;
     // Java createArea：父级（>0）因新增子级不再是末端。
     set_parent_is_final(db, parent_id, false).await?;
     Ok(CommonResponse::new(Ok(res.id)))
+}
+
+/// Java `createArea` 的「插入公共物品」：`item_area_public` 标记的每个未删除
+/// 物品在新地区复制一行，审计字段记为本次操作（与 `copy` 端点同口径）。
+/// 与 Java 一致，只复制物品行本身，不复制类型关联。
+async fn copy_public_items_into_area(
+    db: &sea_orm::DatabaseConnection,
+    operator_id: i64,
+    area_id: i64,
+) -> Result<()> {
+    let common_ids: Vec<i64> = iap_model::Entity::find_safety()
+        .select_only()
+        .column(iap_model::Column::ItemId)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if common_ids.is_empty() {
+        return Ok(());
+    }
+    let items = item_model::Entity::find_safety()
+        .filter(item_model::Column::Id.is_in(common_ids))
+        .all(db)
+        .await?;
+    let now = chrono::Utc::now().naive_utc();
+    let copies: Vec<item_model::ActiveModel> = items
+        .into_iter()
+        .map(|item| {
+            let mut am: item_model::ActiveModel = item.into();
+            // 复制为新行：IDENTITY 列走自增。
+            am.id = NotSet;
+            am.area_id = Set(area_id);
+            am.create_time = Set(now);
+            am.update_time = Set(Some(now));
+            am.version = Set(0);
+            am.creator_id = Set(Some(operator_id));
+            am.updater_id = Set(Some(operator_id));
+            am
+        })
+        .collect();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    item_model::Entity::insert_many(copies).exec(db).await?;
+    Ok(())
 }
 
 /// 更新地区（Java `updateArea`）

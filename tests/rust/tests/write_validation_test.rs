@@ -32,16 +32,17 @@ use tower::ServiceExt;
 
 use _database::DatabaseConnectionMap;
 use _database::models::{
-    area::area as area_model, common::history as history_model, item::item as item_model,
-    marker::marker as marker_model, marker::marker_item_link as mil_model,
-    marker::marker_linkage as linkage_model, system::sys_user as sys_user_model,
-    tag::tag as tag_model,
+    area::area as area_model, area::item_area_public as iap_model,
+    common::history as history_model, item::item as item_model, marker::marker as marker_model,
+    marker::marker_item_link as mil_model, marker::marker_linkage as linkage_model,
+    system::sys_user as sys_user_model, tag::tag as tag_model,
 };
 use _functions::functions::api::{
     area as area_fns, marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
 };
 use _functions::functions::system::{device as device_fns, invitation as invitation_fns};
 use _utils::{
+    db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
     models::{
@@ -548,6 +549,7 @@ async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
         create_table_if_not_exists(marker_model::Entity),
         create_table_if_not_exists(mil_model::Entity),
         create_table_if_not_exists(linkage_model::Entity),
+        create_table_if_not_exists(iap_model::Entity),
     ] {
         db.execute_unprepared(&ddl).await?;
     }
@@ -633,6 +635,11 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .map(|i| i.id)
             .collect();
         if !item_ids.is_empty() {
+            // 公共物品引用先于物品删除（item_area_public.item_id 外键指向 item）。
+            iap_model::Entity::delete_many()
+                .filter(iap_model::Column::ItemId.is_in(&item_ids))
+                .exec(db)
+                .await?;
             mil_model::Entity::delete_many()
                 .filter(mil_model::Column::ItemId.is_in(&item_ids))
                 .exec(db)
@@ -919,6 +926,57 @@ async fn area_marker_link_write_paths_against_db() {
     .await
     .expect("seed cstream item")
     .last_insert_id;
+
+    // ── Java createArea：公共物品（item_area_public）复制进每个新建地区 ──
+    iap_model::Entity::insert(iap_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        item_id: Set(item_id),
+    })
+    .exec(&db)
+    .await
+    .expect("mark cstream item public");
+    let with_commons = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_common"), "code": "CSTREAM_COMMON", "parentId": -1,
+        }),
+    )
+    .await;
+    let copies = item_model::Entity::find_safety()
+        .filter(item_model::Column::AreaId.eq(with_commons))
+        .all(&db)
+        .await
+        .expect("items in the new area");
+    assert_eq!(
+        copies.len(),
+        1,
+        "the public item is copied into the new area"
+    );
+    assert_eq!(copies[0].name, format!("{run}_item"));
+    assert_ne!(copies[0].id, item_id, "the copy is a new row");
+    // 撤销公共标记：后面的地区不应再带出复制品。
+    iap_model::Entity::delete_many()
+        .filter(iap_model::Column::ItemId.eq(item_id))
+        .exec(&db)
+        .await
+        .expect("unmark public");
+    item_model::Entity::delete_many()
+        .filter(item_model::Column::Id.eq(copies[0].id))
+        .exec(&db)
+        .await
+        .expect("drop the copy");
+    area_model::Entity::delete_many()
+        .filter(area_model::Column::Id.eq(with_commons))
+        .exec(&db)
+        .await
+        .expect("drop the area");
 
     let punctuate = stub_auth(user_id, SystemUserRole::MapPunctuate);
     let m1 = add_marker(
