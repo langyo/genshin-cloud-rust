@@ -61,7 +61,7 @@ fn area_add_request_without_is_final_parses() {
     });
     let req: AreaAddRequest =
         serde_json::from_value(body).expect("area add body without isFinal must parse");
-    assert_eq!(req.parent_id, -1);
+    assert_eq!(req.parent_id, Some(-1));
     assert_eq!(
         req.is_final, None,
         "isFinal is server-computed, not required"

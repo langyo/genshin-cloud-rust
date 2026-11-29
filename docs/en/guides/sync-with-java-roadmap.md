@@ -168,6 +168,85 @@ pre-migration local tree's `?token=` patch lives on the frontend repo's
   dispatch. Auth is not relaxed — Java's anonymous connections remain a
   deliberate deviation. See the 2026-11-29 section of ws-frontend-contract.
 
+## 2026-11 write-path validation wave (frontend parity report)
+
+A front-end parity report (2026-11-13, 130 scenarios against the deployed
+Rust build) showed the write/business paths rejecting or mis-answering
+requests the Java backend accepts. The gaps were closed against the frozen
+Java `dev-single` reference (Jackson 2.12 request semantics):
+
+- **Request bodies follow Jackson semantics** in the area, marker,
+  `marker_link`, device, invitation and score domains: a missing field and
+  an explicit `null` are equivalent, unknown fields are ignored, numeric
+  strings are coerced (`"5"` → 5, empty string / `"null"` → null, floats
+  are truncated). Only shapes Jackson also rejects still fail
+  deserialization. The helpers live in `_utils::models::marker::jackson`.
+
+- **Java business validations ported with their exact messages**
+  (`DomainError::Business`, i.e. HTTP 200 + envelope): area `父节点不能为空`
+  / `指定的父节点无效` / `地区名称不能为空` / `地区代码不能为空` /
+  `地区不存在`; marker link `无效的关联节点ID` (missing, null or `<= 0`
+  endpoints) / `不能将点位关联到自身` / `关联数据不可为空`; device
+  `用户ID不能为空`; invitation `邀请码不能为空` / `用户名不能为空` /
+  `错误的邀请码，请重试`; score `无效的时间范围` / `无效的时间颗粒度`.
+
+- **`POST /api/area/get/list`** follows Java `listArea`: `isTraverse=true`
+  walks the descendants of `parentId` (default `-1`) level by level with the
+  caller's visibility filter applied at every level, `isTraverse=false`
+  returns the direct children of `parentId` (default `-1`); both are sorted
+  by `sortIndex` descending (stable). Orphaned areas (ghost parent) and the
+  subtree of an invisible area are therefore no longer listed. A missing
+  `isTraverse` keeps the legacy behaviour (all visible areas) instead of the
+  Java NPE 500.
+
+- **`users` map** on `POST /api/area/get/{id}` and `POST /api/area/get/list`
+  (creator + updater ids, Java `UserAppenderService`).
+
+- **`POST /api/area/update`** keeps the stored value of every field the body
+  omits (Java `BeanUtils.copyNotNull`) instead of resetting it to the
+  default; `version` is optional. Moving an area to another parent now
+  recalculates the old parent's `isFinal` from the child count *before* the
+  move (Java `recalculateAreaIsFinal(parentId, true)`), so an old parent
+  whose only child moved away becomes a leaf again — it used to stay
+  non-final forever.
+
+- **`PUT /api/marker/single`** stores `markerCreatorId = current user` (Java
+  fix of 2026-08-13) instead of the request value; **`POST
+  /api/marker/single`** keeps the stored `markerTitle` / `position` /
+  `hiddenFlag` when the body omits them, leaves the item links untouched for
+  an omitted or `null` `itemList` (Java `saveMarkers`; an explicit list,
+  including `[]`, still replaces them), and a missing `id` answers
+  `该点位已更新，请重新提交` instead of a 422.
+
+- **ID lists** (`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`,
+  bare `list_byid` arrays, `marker_link/delete` ids) accept numeric strings
+  and skip null elements.
+
+- **`POST /system/device/list`** requires `userId`, `deviceId` / `ipv4` are
+  fuzzy (`LIKE`) filters like Java; **`POST /system/device/update`** answers
+  `data:false` for a missing or unknown id and treats `status` as optional.
+
+- **`POST /system/invitation/info`** validates `code` then `username`, answers
+  `data:null` when the code exists for another username; `/update` defaults
+  `roleId` to VISITOR, `remark` to `""`, `accessPolicy` to `[]`;
+  `DELETE /system/invitation/{id}` is idempotent (`data:true`).
+
+- **`POST /api/score/data` and `/generate`** align the requested range to
+  +08:00 calendar days (Java `calculateSpan`), so the first and last partial
+  days are no longer dropped.
+
+Deliberately not replicated (Java defects or crashes): Java NPE/500 on a
+missing `isTraverse`, a missing marker `id`, a missing marker `itemList`, a
+nonexistent area on update/delete; the icon-deletion guard (an icon that is
+still referenced cannot be deleted); too-long area names answer 200 +
+`请求失败` instead of a 500.
+
+Follow-ups still open after this wave: the `users` map helper skips
+soft-deleted users (Java `selectUserWithDelete` includes them); area update
+ignores the client `version` (Java answers `data:false` on a stale version);
+`createArea` does not copy the public items (`item_area_public`) into the
+new area.
+
 ## Follow-ups
 
 - Remaining gap items live in the iteration backlog (root `PLAN.md`) and

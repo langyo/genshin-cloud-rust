@@ -136,3 +136,13 @@ path = "tests/http_layer_test.rs"
 [[test]]
 name = "http_framework"
 path = "tests/http_framework_test.rs"
+
+# Write-path validation parity tests (area / marker / marker_link / device /
+# invitation / score against the Java `@RequestBody` semantics). The wire-shape
+# and function-level guard tests need no database; the last test is DB-backed
+# (Java listArea traversal / ordering, merge-on-update, linkage round trip),
+# self-skips without GCS_TEST_DB and only ever touches its own `cstream_*` rows
+# (never drops or truncates tables), so it also runs on the CI `integration` job.
+[[test]]
+name = "write_validation"
+path = "tests/write_validation_test.rs"

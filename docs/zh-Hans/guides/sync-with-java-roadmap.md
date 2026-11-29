@@ -134,6 +134,72 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
   `GET /ws/{userId}` 按请求分流；鉴权不放宽，Java 匿名可连仍是有意偏离。
   见 ws-frontend-contract 2026-11-29 节。
 
+## 2026-11 写入路径校验对齐（前端一致性报告）
+
+前端一致性报告（2026-11-13，针对线上 Rust 构建的 130 个场景）指出写入 /
+业务路径会把 Java 后端接受的请求拒绝或答错。本轮对照冻结的 Java
+`dev-single`（Jackson 2.12 请求语义）逐项补齐：
+
+- **请求体按 Jackson 语义解析**（area / marker / `marker_link` / device /
+  invitation / score 域）：字段缺省与显式 `null` 等价，未知字段忽略，数字
+  字符串按数值强制转换（`"5"` → 5，空串 / `"null"` → null，浮点截断取整）。
+  只有 Jackson 同样拒绝的形态才在反序列化阶段失败。助手函数位于
+  `_utils::models::marker::jackson`。
+
+- **Java 业务校验与原文案一并移植**（`DomainError::Business`，即 HTTP 200 +
+  信封）：area 的 `父节点不能为空` / `指定的父节点无效` / `地区名称不能为空` /
+  `地区代码不能为空` / `地区不存在`；marker_link 的 `无效的关联节点ID`
+  （端点缺省 / null / ≤ 0）/ `不能将点位关联到自身` / `关联数据不可为空`；
+  device 的 `用户ID不能为空`；invitation 的 `邀请码不能为空` / `用户名不能为空` /
+  `错误的邀请码，请重试`；score 的 `无效的时间范围` / `无效的时间颗粒度`。
+
+- **`POST /api/area/get/list`** 对齐 Java `listArea`：`isTraverse=true` 自
+  `parentId`（缺省 `-1`）逐层遍历后代，每层都套用调用者的可见性过滤；
+  `isTraverse=false` 只取 `parentId`（缺省 `-1`）的直接子级；两者都按
+  `sortIndex` 降序（稳定排序）。挂在不存在父级上的孤儿地区、不可见地区的
+  整棵子树因此不再出现在列表里。`isTraverse` 缺省保留旧行为（返回全部可见
+  地区），不复制 Java 的 NPE 500。
+
+- **`users` 字典**：`POST /api/area/get/{id}` 与 `POST /api/area/get/list`
+  带创建人 + 更新人（Java `UserAppenderService`）。
+
+- **`POST /api/area/update`**：请求体未携带的字段保持库中原值（Java
+  `BeanUtils.copyNotNull`），不再被默认值 0 覆盖；`version` 可选。把地区挪到
+  另一个父级时，旧父级的 `isFinal` 改按**挪动之前**的子级数量重算（Java
+  `recalculateAreaIsFinal(parentId, true)`）：唯一子级被挪走的旧父级会重新
+  变成末端——此前它会永远停留在非末端。
+
+- **`PUT /api/marker/single`**：`markerCreatorId` 恒写当前登录用户（Java
+  2026-08-13 修复），请求值被忽略。**`POST /api/marker/single`**：未携带的
+  `markerTitle` / `position` / `hiddenFlag` 保持原值；`itemList` 缺省 / null
+  不动现有关联（Java `saveMarkers`，显式列表含 `[]` 才全量替换）；`id` 缺省
+  返回 `该点位已更新，请重新提交`，不再是 422。
+
+- **ID 列表**（`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`、
+  `list_byid` 的裸数组、`marker_link/delete` 的 ids）接受数字字符串，列表内
+  的 null 元素跳过。
+
+- **`POST /system/device/list`**：`userId` 必填；`deviceId` / `ipv4` 与 Java
+  一致为模糊匹配（`LIKE`）。**`POST /system/device/update`**：`id` 缺省或
+  设备不存在返回 `data:false`；`status` 可选。
+
+- **`POST /system/invitation/info`**：先校验 `code` 再校验 `username`；邀请码
+  存在但属于其他用户名时返回 `data:null`。`/update` 的 `roleId` 缺省落
+  VISITOR、`remark` 缺省落空串、`accessPolicy` 缺省落空列表；
+  `DELETE /system/invitation/{id}` 幂等（恒 `data:true`）。
+
+- **`POST /api/score/data` 与 `/generate`**：查询范围对齐到 +08:00 日历日
+  （Java `calculateSpan`），首尾两个不完整日不再被丢弃。
+
+有意不复制（Java 的缺陷或崩溃）：`isTraverse` 缺省、点位 `id` 缺省、点位
+`itemList` 缺省、地区不存在时的更新 / 删除——Java 均为 NPE 500；图标仍被
+引用时禁止删除的完整性守卫；地区名过长时返回 200 + `请求失败` 而非 500。
+
+本轮之后仍未闭合的跟进项：`users` 字典助手不含软删用户（Java
+`selectUserWithDelete` 包含）；地区更新不校验客户端 `version`（Java 对过期
+版本返回 `data:false`）；`createArea` 不会把公共物品（`item_area_public`）
+复制进新地区。
+
 ## 跟进事项
 
 - 上述差距项排入迭代 backlog（见根目录 `PLAN.md`），

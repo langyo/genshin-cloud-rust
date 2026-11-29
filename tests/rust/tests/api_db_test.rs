@@ -49,7 +49,6 @@ use _utils::{
             MarkerTweakConfig, MarkerTweakConfigPropEnum, MarkerTweakConfigTypeEnum,
             MarkerTweakRequest, TweakMeta,
         },
-        score::{ScoreDataRequest, ScoreGenerateRequest},
     },
     types::{
         AccessPolicyItemEnum, AccessPolicyList, HiddenFlag, HistoryEditType, HistoryOperationType,
@@ -439,16 +438,18 @@ async fn area_and_item_doc_business_assertions() {
         map,
         auth.clone(),
         AreaAddRequest {
-            name: "Second Area".into(),
+            id: None,
+            version: None,
+            name: Some("Second Area".into()),
             code: Some("A2".into()),
             content: None,
-            icon_id: 0,
+            icon_id: Some(0),
             icon_tag: None,
-            parent_id: seeded_area_id,
+            parent_id: Some(seeded_area_id),
             is_final: None,
-            hidden_flag: HiddenFlag::Hidden,
-            sort_index: 1,
-            special_flag: 0,
+            hidden_flag: Some(HiddenFlag::Hidden),
+            sort_index: Some(1),
+            special_flag: Some(0),
         },
     )
     .await
@@ -501,16 +502,18 @@ async fn area_and_item_doc_business_assertions() {
         map,
         auth.clone(),
         AreaAddRequest {
-            name: "Third Area".into(),
+            id: None,
+            version: None,
+            name: Some("Third Area".into()),
             code: Some("A3".into()),
             content: None,
-            icon_id: 0,
+            icon_id: Some(0),
             icon_tag: None,
-            parent_id: seeded_area_id,
+            parent_id: Some(seeded_area_id),
             is_final: None,
-            hidden_flag: HiddenFlag::Visible,
-            sort_index: 2,
-            special_flag: 0,
+            hidden_flag: Some(HiddenFlag::Visible),
+            sort_index: Some(2),
+            special_flag: Some(0),
         },
     )
     .await
@@ -538,16 +541,18 @@ async fn area_and_item_doc_business_assertions() {
             map,
             stub_anonymous_auth(),
             AreaAddRequest {
-                name: "Anonymous Rejected".into(),
+                id: None,
+                version: None,
+                name: Some("Anonymous Rejected".into()),
                 code: None,
                 content: None,
-                icon_id: 0,
+                icon_id: Some(0),
                 icon_tag: None,
-                parent_id: -1,
+                parent_id: Some(-1),
                 is_final: None,
-                hidden_flag: HiddenFlag::Visible,
-                sort_index: 0,
-                special_flag: 0,
+                hidden_flag: Some(HiddenFlag::Visible),
+                sort_index: Some(0),
+                special_flag: Some(0),
             },
         )
         .await
@@ -1013,13 +1018,10 @@ async fn area_and_item_doc_business_assertions() {
     score_fns::do_generate_score(
         map,
         auth.clone(),
-        ScoreGenerateRequest {
-            generator_id: None,
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("map".into()),
+        Some("DAY"),
     )
     .await
     .expect("generate score")
@@ -1058,12 +1060,10 @@ async fn area_and_item_doc_business_assertions() {
     let data = score_fns::do_get_score_data(
         map,
         auth.clone(),
-        ScoreDataRequest {
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("map".into()),
+        Some("DAY"),
     )
     .await
     .expect("get score data")
@@ -1111,12 +1111,10 @@ async fn area_and_item_doc_business_assertions() {
     let data = score_fns::do_get_score_data(
         map,
         auth.clone(),
-        ScoreDataRequest {
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("map".into()),
+        Some("DAY"),
     )
     .await
     .expect("get score data (java-form)")
@@ -1824,7 +1822,7 @@ async fn area_and_item_doc_business_assertions() {
         .await
         .expect("fetch device row")
         .expect("device registered by login");
-    device_fns::do_update(map, stub_auth(), dev.id, 1)
+    device_fns::do_update(map, stub_auth(), Some(dev.id), Some(1))
         .await
         .expect("block the device");
 

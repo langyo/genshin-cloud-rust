@@ -162,6 +162,61 @@ authentication failures and 408 timeouts are left untouched. The `/cdn`
 proxy is mounted outside the rewrite — its bodies belong to the upstream
 and pass through unchanged.
 
+## Request bodies and business validation
+
+The area, marker, marker-link, device, invitation and score domains parse
+their JSON bodies with the Java (Jackson 2.12) request semantics, so every
+body the Java backend accepts is accepted here too:
+
+- a missing field and an explicit `null` are equivalent; unknown fields are
+  ignored;
+- numeric strings are coerced (`"5"` → 5, empty string / `"null"` → null,
+  floats are truncated);
+- only shapes Jackson also rejects (non-numeric strings, booleans, objects or
+  arrays for scalars, out-of-range integers, a span other than `DAY`) fail
+  deserialization, and the request is rejected like Spring does.
+
+Java's business validations run in the business layer and answer HTTP 200 +
+`{error:true, errorStatus:500, message}` with the Java text:
+`父节点不能为空`, `指定的父节点无效`, `地区名称不能为空`, `地区代码不能为空`,
+`地区不存在` (area); `无效的关联节点ID` (missing, null or non-positive
+endpoints), `不能将点位关联到自身`, `关联数据不可为空` (marker link);
+`该点位已更新，请重新提交` (marker update without an id, or a stale
+version); `用户ID不能为空` (device list); `邀请码不能为空`, `用户名不能为空`,
+`错误的邀请码，请重试` (invitation); `无效的时间范围`, `无效的时间颗粒度`
+(score).
+
+Behaviour notes per endpoint:
+
+- `POST /api/area/get/list`: `isTraverse=true` walks the descendants of
+  `parentId` (default `-1`) with the caller's visibility filter applied at
+  every level; `isTraverse=false` returns the direct children of `parentId`
+  (default `-1`). Both are sorted by `sortIndex` descending, and carry a
+  `users` map (creator + updater). A missing `isTraverse` keeps the legacy
+  answer (all visible areas) instead of the Java 500.
+- `POST /api/area/get/{id}` carries the same `users` map.
+- `POST /api/area/update`: fields the body omits keep their stored value
+  (Java `BeanUtils.copyNotNull`); `version` is optional.
+- `PUT /api/marker/single`: `markerCreatorId` is always the caller (Java fix
+  of 2026-08-13). `POST /api/marker/single`: an omitted `markerTitle` /
+  `position` / `hiddenFlag` keeps the stored value; an omitted or `null`
+  `itemList` leaves the item links untouched, while an explicit list
+  (including `[]`) replaces them.
+- `POST /api/marker/get/id`, `/get/list_byinfo`, `/get/list_byid` and
+  `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
+  null elements.
+- `POST /system/device/list`: `userId` is required; `deviceId` / `ipv4` are
+  fuzzy (`LIKE`) filters. `POST /system/device/update`: a missing or unknown
+  `id` answers `data:false`; `status` is optional.
+- `POST /system/invitation/info`: `code` and `username` are both required; an
+  unknown code answers `错误的邀请码，请重试`, a code that belongs to another
+  username answers `data:null`. `POST /system/invitation/update` defaults
+  `roleId` to VISITOR, `remark` to `""` and `accessPolicy` to `[]`;
+  `DELETE /system/invitation/{id}` is idempotent (`data:true`).
+- `POST /api/score/data` and `POST /api/score/generate`: the requested range
+  is aligned to +08:00 calendar days (start of the first day through
+  23:59:59 of the last one, Java `calculateSpan`).
+
 ## Notes on parity
 
 This router is the Rust port of the Java controllers, not a clean-room

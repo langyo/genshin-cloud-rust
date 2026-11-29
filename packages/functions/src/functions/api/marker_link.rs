@@ -242,6 +242,31 @@ struct PendingLink {
     del: bool,
 }
 
+/// Java `MarkerLinkageHelperService.checkLinkList`（判定顺序与文案一致）：
+/// 逐条校验端点——缺省 / null 与 `<= 0` 同为「无效的关联节点ID」（HTTP 200 +
+/// 文案，而非 400），`fromId == toId` 为「不能将点位关联到自身」；全部通过后
+/// 列表为空则报「关联数据不可为空」。返回与入参同序的 `(fromId, toId)`。
+fn check_link_list(payload: &[MarkerLinkage]) -> Result<Vec<(i64, i64)>> {
+    for p in payload {
+        let (Some(from_id), Some(to_id)) = (p.from_id, p.to_id) else {
+            return Err(DomainError::Business("无效的关联节点ID".into()).into());
+        };
+        if from_id <= 0 || to_id <= 0 {
+            return Err(DomainError::Business("无效的关联节点ID".into()).into());
+        }
+        if from_id == to_id {
+            return Err(DomainError::Business("不能将点位关联到自身".into()).into());
+        }
+    }
+    if payload.is_empty() {
+        return Err(DomainError::Business("关联数据不可为空".into()).into());
+    }
+    Ok(payload
+        .iter()
+        .map(|p| p.from_id.zip(p.to_id).expect("endpoints validated above"))
+        .collect())
+}
+
 /// 建立关联（Java `MarkerLinkageService.linkMarker` + `patchLinkSearchMap`）：
 /// - 存储方向规范化 from<to，`link_reverse` 记录逻辑反向；入参携带的
 ///   `linkReverse` 一律忽略，方向语义只看 fromId -> toId；
@@ -256,27 +281,16 @@ pub async fn do_link(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
 
-    // 校验（Java checkLinkList 同文案）：非空、端点合法、禁止自关联。
-    if payload.is_empty() {
-        return Err(DomainError::Business("关联数据不可为空".into()).into());
-    }
-    for p in &payload {
-        if p.from_id <= 0 || p.to_id <= 0 {
-            return Err(DomainError::Business("无效的关联节点ID".into()).into());
-        }
-        if p.from_id == p.to_id {
-            return Err(DomainError::Business("不能将点位关联到自身".into()).into());
-        }
-    }
+    let endpoints = check_link_list(&payload)?;
 
     let group_id = uuid::Uuid::new_v4().simple().to_string();
 
     // 变更集（Java LinkChangeVo）：先收提交端点，再补既有关联行的组与端点
     let mut affected_groups: Vec<String> = Vec::new();
     let mut affected_markers: HashSet<i64> = HashSet::new();
-    for p in &payload {
-        affected_markers.insert(p.from_id);
-        affected_markers.insert(p.to_id);
+    for &(from_id, to_id) in &endpoints {
+        affected_markers.insert(from_id);
+        affected_markers.insert(to_id);
     }
     let endpoint_vec: Vec<i64> = affected_markers.iter().copied().collect();
 
@@ -323,14 +337,14 @@ pub async fn do_link(
             del: true,
         });
     }
-    for p in &payload {
+    for (p, &(src_from, src_to)) in payload.iter().zip(&endpoints) {
         // 存储方向规范化：from>to 时交换并置反向标记
-        let (from_id, to_id, link_reverse) = if p.from_id > p.to_id {
-            (p.to_id, p.from_id, true)
+        let (from_id, to_id, link_reverse) = if src_from > src_to {
+            (src_to, src_from, true)
         } else {
-            (p.from_id, p.to_id, false)
+            (src_from, src_to, false)
         };
-        let key = pair_key(p.from_id, p.to_id);
+        let key = pair_key(src_from, src_to);
         // 业务默认值：path = []（客户端缺省路径时落空数组而非 NULL）
         let path_json = Some(
             p.path
@@ -986,5 +1000,67 @@ mod tests {
             merged.contains(&2),
             "merged cache holds 2 triggers: {merged:?}"
         );
+    }
+
+    fn link(body: serde_json::Value) -> MarkerLinkage {
+        serde_json::from_value(body).expect("link body must parse")
+    }
+
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<DomainError>() {
+            Some(DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    /// Java checkLinkList：端点缺省 / null / <= 0 都是「无效的关联节点ID」
+    /// （HTTP 200 + 文案，而不是反序列化 400）；自关联单独一条文案。
+    #[test]
+    fn check_link_list_rejects_missing_and_non_positive_endpoints() {
+        // fromId / toId 缺省（请求体里根本没带端点）
+        assert_eq!(
+            business_message(check_link_list(&[link(serde_json::json!({}))]).unwrap_err()),
+            "无效的关联节点ID"
+        );
+        // 显式 null
+        assert_eq!(
+            business_message(
+                check_link_list(&[link(serde_json::json!({"fromId": null, "toId": 5}))])
+                    .unwrap_err()
+            ),
+            "无效的关联节点ID"
+        );
+        // 0 / 负数
+        for (from, to) in [(0, 5), (5, 0), (-1, 5), (5, -3)] {
+            assert_eq!(
+                business_message(
+                    check_link_list(&[link(serde_json::json!({"fromId": from, "toId": to}))])
+                        .unwrap_err()
+                ),
+                "无效的关联节点ID",
+                "from={from} to={to}"
+            );
+        }
+        assert_eq!(
+            business_message(
+                check_link_list(&[link(serde_json::json!({"fromId": 9, "toId": 9}))]).unwrap_err()
+            ),
+            "不能将点位关联到自身"
+        );
+        assert_eq!(
+            business_message(check_link_list(&[]).unwrap_err()),
+            "关联数据不可为空"
+        );
+    }
+
+    /// 端点校验通过后按入参顺序返回 (fromId, toId)，数字字符串按 Jackson
+    /// 语义强制转换；未知字段（groupId / extra）被忽略。
+    #[test]
+    fn check_link_list_returns_endpoints_in_order() {
+        let payload = [
+            link(serde_json::json!({"fromId": "12", "toId": 7.0, "groupId": "g"})),
+            link(serde_json::json!({"fromId": 30, "toId": 12, "extra": {"k": 1}})),
+        ];
+        assert_eq!(check_link_list(&payload).unwrap(), vec![(12, 7), (30, 12)]);
     }
 }

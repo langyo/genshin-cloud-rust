@@ -280,11 +280,11 @@ async fn linkage_visible(db: &sea_orm::DatabaseConnection, from_id: i64, to_id: 
 
 fn edge(from_id: i64, to_id: i64) -> MarkerLinkage {
     MarkerLinkage {
-        from_id,
+        from_id: Some(from_id),
         id: None,
         link_action: Some(MarkerLinkageLinkAction::Trigger),
         path: Some(vec![]),
-        to_id,
+        to_id: Some(to_id),
         link_reverse: None,
     }
 }

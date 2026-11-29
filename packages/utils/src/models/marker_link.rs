@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::MarkerLinkageLinkAction;
+use crate::{models::marker::jackson, types::MarkerLinkageLinkAction};
 
 /// 点位关联查询请求（Java `MarkerLinkageSearchVo`）
 ///
@@ -74,21 +74,26 @@ pub struct MarkerLinkagePathEdge {
     pub y2: Option<f64>,
 }
 
-/// 点位关联
+/// 点位关联（Java `MarkerLinkageVo`）
+///
+/// `fromId` / `toId` 可空：Java `checkLinkList` 把缺省 / null 的端点与 `<= 0`
+/// 的端点同样判为「无效的关联节点ID」（HTTP 200 + 文案），而不是 400。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerLinkage {
     /// 起始点点位 ID
-    pub from_id: i64,
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub from_id: Option<i64>,
     /// 关联 ID（新增时可不传）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub id: Option<i64>,
     /// 关联关系
     pub link_action: Option<MarkerLinkageLinkAction>,
     /// 路线
     pub path: Option<Vec<Option<MarkerLinkagePathEdge>>>,
     /// 终止点点位 ID
-    pub to_id: i64,
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub to_id: Option<i64>,
     /// 是否反向（前端箭头方向契约 linkReverse；缺省 false）
     #[serde(default)]
     pub link_reverse: Option<bool>,
@@ -100,13 +105,14 @@ pub type MarkerLinkListRequest = MarkerLinkSearchRequest;
 /// 点位关联图数据查询请求
 pub type MarkerLinkGraphRequest = MarkerLinkSearchRequest;
 
-/// 删除点位关联请求
+/// 删除点位关联请求（Java `LinkDeleteQueryVo`）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerLinkDeleteRequest {
     /// 关联组 ID
     pub group_ids: Option<Vec<String>>,
-    /// 关联 ID
+    /// 关联 ID（元素接受数字字符串，列表内的 null 元素跳过）
+    #[serde(default, deserialize_with = "jackson::optional_id_list")]
     pub ids: Option<Vec<i64>>,
 }
 

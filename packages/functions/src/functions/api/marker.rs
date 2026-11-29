@@ -29,6 +29,10 @@ use _utils::{
     },
 };
 
+/// Java `updateMarker` 的乐观锁冲突文案（`saveMarker` 影响行数 ≠ 1）。
+/// 点位 id 缺省 / 点位不存在在 Java 里是 NPE 500，本实现也归到这条文案。
+const MARKER_STALE_MESSAGE: &str = "该点位已更新，请重新提交";
+
 /// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_tag`），
 /// 返回 marker_id → itemList。避免逐点查询的 N+1。
 pub(crate) async fn marker_item_map(
@@ -719,8 +723,9 @@ pub async fn do_add_single(
     payload: MarkerAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
-    // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctate 不可
-    // 创建 flag=2 的 Beta 点位）。hidden_flag 为必填 HiddenFlag（无 serde 默认）
+    // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
+    // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
+    // 默认等级 Visible(0)。
     let allowed_flags = _utils::types::allowed_hidden_flags(auth.info.role_id);
     if !allowed_flags.contains(&(payload.hidden_flag as i32)) {
         return Err(DomainError::Business("无权创建该内容等级的点位".into()).into());
@@ -744,8 +749,9 @@ pub async fn do_add_single(
         position: Set(payload.position),
         content: Set(payload.content.or(Some(String::new()))),
         picture: Set(payload.picture),
-        // Java createMarker：markerCreatorId 取请求值（BeanUtils 直接拷贝）
-        marker_creator_id: Set(payload.marker_creator_id),
+        // Java createMarker（2026-08-13 修复后）：markerCreatorId 恒为当前
+        // 登录用户，请求体携带的值被忽略（匿名令牌已被上方守卫拒绝）。
+        marker_creator_id: Set(auth.info.id),
         picture_creator_id: Set(payload.picture_creator_id),
         video_path: Set(payload.video_path),
         refresh_time: Set(payload.refresh_time.unwrap_or(0)),
@@ -790,18 +796,23 @@ pub async fn do_update_single(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
 
-    let m = marker_model::Entity::find_safety_by_id(payload.id)
-        .one(pg)
-        .await?;
+    // Java：id 缺省 / 点位不存在时 buildMarkerDto 得到 null，随后 NPE（HTTP
+    // 500）；本实现不复制该崩溃，统一走乐观锁分支的同文案报错。
+    let Some(id) = payload.id else {
+        return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
+    };
+    let m = marker_model::Entity::find_safety_by_id(id).one(pg).await?;
     let Some(m) = m else {
-        // Java：实体不存在时 updateById 影响行数为 0，经乐观锁分支同文案报错
-        return Err(DomainError::Business("该点位已更新，请重新提交".into()).into());
+        return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
     };
     // 写路径可见性对称：不可见点位不可改写，也不可借更新把点位改成可见
-    // 集合之外的等级（改写与新建同一套 hidden_flag 门槛）
+    // 集合之外的等级（改写与新建同一套 hidden_flag 门槛）。请求未携带
+    // hiddenFlag（Java 跳过 null 字段）时只校验点位自身的可见性。
     let allowed_flags = _utils::types::allowed_hidden_flags(auth.info.role_id);
     if !allowed_flags.contains(&(m.hidden_flag as i32))
-        || !allowed_flags.contains(&(payload.hidden_flag as i32))
+        || payload
+            .hidden_flag
+            .is_some_and(|flag| !allowed_flags.contains(&(flag as i32)))
     {
         return Err(DomainError::Business("无权操作该点位".into()).into());
     }
@@ -809,14 +820,14 @@ pub async fn do_update_single(
     let old_version = m.version;
     // 历史（Java updateMarker.saveHistory）：记录**变更前**状态。
     {
-        let items_before = marker_item_map(pg, std::slice::from_ref(&payload.id)).await?;
-        let linkage_before = marker_linkage_map(pg, std::slice::from_ref(&payload.id)).await?;
+        let items_before = marker_item_map(pg, std::slice::from_ref(&id)).await?;
+        let linkage_before = marker_linkage_map(pg, std::slice::from_ref(&id)).await?;
         let content = marker_history_content(&m, &items_before, Some(&linkage_before));
         super::history::record(
             pg,
             _utils::types::HistoryOperationType::Position,
             _utils::types::HistoryEditType::Modified,
-            payload.id,
+            id,
             content,
             Some(auth.info.id),
         )
@@ -833,15 +844,23 @@ pub async fn do_update_single(
     // update_safety 的 version 条件更新兜底并发窗口。
     if let Some(v) = payload.version {
         if v != old_version {
-            return Err(DomainError::Business("该点位已更新，请重新提交".into()).into());
+            return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
         }
         am.version = Set(v);
     }
-    am.marker_title = Set(Some(payload.marker_title));
+    // Java `update(entity, wrapper)` 跳过 null 字段：请求里缺省 / null 的
+    // markerTitle / position / hiddenFlag 保持库中原值。
+    if let Some(marker_title) = payload.marker_title {
+        am.marker_title = Set(Some(marker_title));
+    }
+    if let Some(position) = payload.position {
+        am.position = Set(position);
+    }
+    if let Some(hidden_flag) = payload.hidden_flag {
+        am.hidden_flag = Set(hidden_flag);
+    }
     am.picture = Set(payload.picture);
     am.picture_creator_id = Set(payload.picture_creator_id);
-    am.position = Set(payload.position);
-    am.hidden_flag = Set(payload.hidden_flag);
     if let Some(refresh_time) = payload.refresh_time {
         am.refresh_time = Set(refresh_time);
     }
@@ -853,28 +872,32 @@ pub async fn do_update_single(
     am.updater_id = Set(Some(auth.info.id));
     marker_model::Entity::update_safety_strict(am, pg).await?;
 
-    // item_list 全量替换（先删后插）：编辑表单始终携带完整 itemList，
-    // 空列表视为清空全部关联。删除+插入包事务，失败整体回滚，
-    // 避免留下半更新状态（点位已改、关联已丢）。
-    let txn = pg.begin().await?;
-    let existing = mil_model::Entity::find_safety()
-        .filter(mil_model::Column::MarkerId.eq(payload.id))
-        .all(&txn)
-        .await?;
-    for mut link in existing {
-        // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
-        link.updater_id = Some(auth.info.id);
-        mil_model::Entity::delete_safety(link.into())?
-            .exec(&txn)
+    // item_list 全量替换（先删后插）：请求体显式提交了 itemList 才动关联——
+    // 编辑表单始终携带完整列表，空列表视为清空全部关联；缺省 / null 保持
+    // 现有关联不动（Java saveMarkers 对 null 的 itemList 不做删除，否则一份
+    // 不带 itemList 的局部更新会悄悄抹掉点位的全部物品）。删除+插入包事务，
+    // 失败整体回滚，避免留下半更新状态（点位已改、关联已丢）。
+    if let Some(item_list) = payload.item_list {
+        let txn = pg.begin().await?;
+        let existing = mil_model::Entity::find_safety()
+            .filter(mil_model::Column::MarkerId.eq(id))
+            .all(&txn)
             .await?;
+        for mut link in existing {
+            // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
+            link.updater_id = Some(auth.info.id);
+            mil_model::Entity::delete_safety(link.into())?
+                .exec(&txn)
+                .await?;
+        }
+        for (item_id, count) in dedup_item_entries(parse_item_entries(&item_list)) {
+            insert_item_link(&txn, auth.info.id, id, item_id, count).await?;
+        }
+        txn.commit().await?;
     }
-    for (item_id, count) in dedup_item_entries(parse_item_entries(&payload.item_list)) {
-        insert_item_link(&txn, auth.info.id, payload.id, item_id, count).await?;
-    }
-    txn.commit().await?;
 
     super::binary_doc::invalidate_doc_cache(db).await;
-    super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(payload.id));
+    super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,

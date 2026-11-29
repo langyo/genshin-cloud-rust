@@ -70,6 +70,53 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 
 HTTP 訪問日誌在 info 級輸出 method、path、status 與耗時（target `genshin_cloud::access`）。
 
+## 請求體約定與業務校驗
+
+area / marker / marker_link / device / invitation / score 域的 JSON 請求體按
+Java（Jackson 2.12）語義解析，Java 後端接受的請求體這裡同樣接受：
+
+- 欄位缺省與顯式 `null` 等價；未知欄位忽略；
+- 數字字串按數值強制轉換（`"5"` → 5，空串 / `"null"` → null，浮點截斷取整）；
+- 只有 Jackson 同樣拒絕的形態（非數字字串、布林、物件 / 陣列、越界整數、
+  `DAY` 之外的時間顆粒度）才在反序列化階段失敗，請求被拒絕（同 Spring 的 400）。
+
+Java 的業務校驗在業務函數層執行，以 HTTP 200 +
+`{error:true, errorStatus:500, message}` 返回 Java 原文案（保留簡體字）：
+`父节点不能为空`、`指定的父节点无效`、`地区名称不能为空`、`地区代码不能为空`、
+`地区不存在`（area）；`无效的关联节点ID`（端點缺省 / null / 非正數）、
+`不能将点位关联到自身`、`关联数据不可为空`（marker_link）；
+`该点位已更新，请重新提交`（點位更新缺 id 或版本過期）；`用户ID不能为空`
+（device 列表）；`邀请码不能为空`、`用户名不能为空`、`错误的邀请码，请重试`
+（invitation）；`无效的时间范围`、`无效的时间颗粒度`（score）。
+
+各端點的行為說明：
+
+- `POST /api/area/get/list`：`isTraverse=true` 自 `parentId`（缺省 `-1`）
+  逐層遍歷後代，每層都套用調用者的可見性過濾；`isTraverse=false` 只取
+  `parentId`（缺省 `-1`）的直接子級。兩者都按 `sortIndex` 降序，並帶
+  `users` 字典（建立人 + 更新人）。`isTraverse` 缺省保留舊版回答（全部可見
+  地區），不複製 Java 的 500。
+- `POST /api/area/get/{id}`：帶同樣的 `users` 字典。
+- `POST /api/area/update`：請求體未攜帶的欄位保持庫中原值（Java
+  `BeanUtils.copyNotNull`）；`version` 可選。
+- `PUT /api/marker/single`：`markerCreatorId` 恆為調用者（Java 2026-08-13
+  修復）。`POST /api/marker/single`：未攜帶的 `markerTitle` / `position` /
+  `hiddenFlag` 保持原值；`itemList` 缺省或為 `null` 時不動現有關聯，顯式
+  提交的列表（含 `[]`）才全量替換。
+- `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 與
+  `DELETE /api/marker_link/delete`：ID 列表接受數字字串，列表內的 null
+  元素跳過。
+- `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 為模糊匹配
+  （`LIKE`）。`POST /system/device/update`：`id` 缺省或不存在返回
+  `data:false`；`status` 可選。
+- `POST /system/invitation/info`：`code` 與 `username` 均必填；邀請碼不存在
+  返回 `错误的邀请码，请重试`，邀請碼屬於其他使用者名返回 `data:null`。
+  `POST /system/invitation/update`：`roleId` 缺省落 VISITOR、`remark` 缺省
+  落空串、`accessPolicy` 缺省落空列表；`DELETE /system/invitation/{id}`
+  冪等（恆 `data:true`）。
+- `POST /api/score/data` 與 `POST /api/score/generate`：查詢範圍對齊到 +08:00
+  日曆日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
+
 ## 鑑權
 
 除少量公開端點外，所有路由經 `ExtractAuthInfo` 中間件提取 JWT 中的 `AuthInfo`，

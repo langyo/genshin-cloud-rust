@@ -10,12 +10,35 @@ use _database::{
     models::system::sys_user as sys_user_model,
 };
 use _utils::{
-    db_operations::SafeEntityTrait,
-    jwt::AuthInfo,
-    models::score::{ScoreDataRequest, ScoreGenerateRequest},
-    models::wrapper::CommonResponse,
-    types::HistoryOperationType,
+    db_operations::SafeEntityTrait, errors::DomainError, jwt::AuthInfo,
+    models::wrapper::CommonResponse, types::HistoryOperationType,
 };
+
+/// Java `ScoreParamsVo.calculateSpan` → `ScoreSpanConfigDto.validateData` +
+/// DAY 颗粒度对齐（判定顺序与文案一致）：
+/// - 开始 / 结束时间缺省 →「无效的时间范围」；
+/// - 时间颗粒度缺省 →「无效的时间颗粒度」；
+/// - 查询范围对齐到 +08:00 日历日：起点取当日 00:00:00.000，终点取当日
+///   23:59:59.000（Java `toFirstSecondOfDay` / `toLastSecondOfDay`）。
+///
+/// 返回 `(span_start, span_end, scope, span)`，时间为 UTC；scope 缺省按
+/// 空串查询（不会命中任何行，与 Java 未知 scope 返回空一致）。
+fn resolve_score_span(
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    scope: Option<String>,
+    span: Option<&str>,
+) -> Result<(NaiveDateTime, NaiveDateTime, String, String)> {
+    let (Some(start_time), Some(end_time)) = (start_time, end_time) else {
+        return Err(DomainError::Business("无效的时间范围".into()).into());
+    };
+    let Some(span) = span else {
+        return Err(DomainError::Business("无效的时间颗粒度".into()).into());
+    };
+    let start = day_bucket_utc(timestamp_to_naive(start_time));
+    let end = day_bucket_utc(timestamp_to_naive(end_time)) + chrono::Duration::seconds(86_399);
+    Ok((start, end, scope.unwrap_or_default(), span.to_string()))
+}
 
 /// 生成评分统计数据（批处理管线，Java `ScoreGenerateService` 语义）。
 ///
@@ -29,25 +52,28 @@ use _utils::{
 /// 5. 记账归属「前一条记录的创建者 × 该时刻的 Asia/Shanghai 日桶」；
 /// 6. 每个 (贡献者, 日桶) 写一行 score_stat，content = {fields, chars}
 ///    （Java `ScoreDataPunctuateVo` 形态，读路径直接合并）。
+///
+/// 入参对应 Java `ScoreParamsVo`：时间范围 / 颗粒度缺省按 Java 文案拒绝。
 pub async fn do_generate_score(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
-    payload: ScoreGenerateRequest,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    scope: Option<String>,
+    span: Option<&str>,
 ) -> Result<CommonResponse<String>> {
     auth.require_non_anonymous()?;
     let db = &db.pg_conn;
 
     // 解析时间范围（Java calculateSpan/DAY：对齐到 Asia/Shanghai 日界）。
-    let span_start = timestamp_to_naive(payload.start_time);
-    let span_end = timestamp_to_naive(payload.end_time);
+    let (span_start, span_end, scope, span_name) =
+        resolve_score_span(start_time, end_time, scope, span)?;
     let now = Utc::now().naive_utc();
-    let scope = &payload.scope;
-    let span_name = &payload.span;
 
     // 1. 批量软删除旧数据（该 scope + span + 时间范围内的 score_stat 行）
     let old_ids: Vec<i64> = score_stat_model::Entity::find_safety()
-        .filter(score_stat_model::Column::Scope.eq(scope))
-        .filter(score_stat_model::Column::Span.eq(span_name))
+        .filter(score_stat_model::Column::Scope.eq(&scope))
+        .filter(score_stat_model::Column::Span.eq(&span_name))
         .filter(score_stat_model::Column::SpanStartTime.gte(span_start))
         .filter(score_stat_model::Column::SpanEndTime.lte(span_end))
         .all(db)
@@ -366,19 +392,25 @@ fn day_bucket_utc(t: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
 /// - Java 形态：`{fields: {字段: 次数}, chars: {字段: 字数}}`，直接合并；
 /// - 本服务 `do_generate_score` 写入的简化形态 `{type, count, fieldWeight}`：
 ///   编辑次数归入 `fields.content`，加权得分（取整）归入 `chars.content`。
+///
+/// 入参对应 Java `ScoreParamsVo`：时间范围 / 颗粒度缺省按 Java 文案拒绝；
+/// 查询范围与 Java `calculateSpan` 一致，按 +08:00 日历日对齐（score_stat
+/// 的日桶以日界存储，不按日界对齐会漏掉首尾两个不完整日的数据）。
 pub async fn do_get_score_data(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
-    payload: ScoreDataRequest,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    scope: Option<String>,
+    span: Option<&str>,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
 
-    let start = timestamp_to_naive(payload.start_time);
-    let end = timestamp_to_naive(payload.end_time);
+    let (start, end, scope, span_name) = resolve_score_span(start_time, end_time, scope, span)?;
 
     let stats = score_stat_model::Entity::find_safety()
-        .filter(score_stat_model::Column::Scope.eq(&payload.scope))
-        .filter(score_stat_model::Column::Span.eq(&payload.span))
+        .filter(score_stat_model::Column::Scope.eq(&scope))
+        .filter(score_stat_model::Column::Span.eq(&span_name))
         .filter(score_stat_model::Column::SpanStartTime.gte(start))
         .filter(score_stat_model::Column::SpanEndTime.lte(end))
         // 上限 10 万：原 10_000 会静默截断——单 span 贡献者 >1 万时排行缺人
@@ -456,8 +488,8 @@ pub async fn do_get_score_data(
                 "userId": uid,
                 // 必须为对象：前端解构 `user.nickname` 时 null/undefined 会抛 TypeError
                 "user": user_infos.get(&uid).cloned().unwrap_or_else(|| serde_json::json!({})),
-                "scope": payload.scope,
-                "span": payload.span,
+                "scope": scope,
+                "span": span_name,
                 "data": { "chars": chars, "fields": fields },
             })
         })
@@ -548,5 +580,80 @@ mod tests {
             .unwrap();
         assert_eq!(day_bucket_utc(late), bucket);
         assert_ne!(day_bucket_utc(next), bucket);
+    }
+
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<DomainError>() {
+            Some(DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    /// +08:00 本地时间 → 毫秒时间戳（前端以毫秒数字提交时间范围）。
+    fn local_ms(y: i32, m: u32, d: u32, h: u32, min: u32) -> f64 {
+        use chrono::TimeZone;
+        let naive = chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(h, min, 0)
+            .unwrap();
+        chrono::FixedOffset::east_opt(8 * 3600)
+            .unwrap()
+            .from_local_datetime(&naive)
+            .single()
+            .unwrap()
+            .timestamp_millis() as f64
+    }
+
+    fn naive(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(h, min, s)
+            .unwrap()
+    }
+
+    /// Java validateData：时间范围先于颗粒度校验，文案逐字一致。
+    #[test]
+    fn resolve_score_span_rejects_missing_range_before_missing_span() {
+        let t = local_ms(2026, 11, 13, 10, 30);
+        assert_eq!(
+            business_message(resolve_score_span(None, None, None, None).unwrap_err()),
+            "无效的时间范围"
+        );
+        assert_eq!(
+            business_message(resolve_score_span(Some(t), None, None, None).unwrap_err()),
+            "无效的时间范围"
+        );
+        assert_eq!(
+            business_message(resolve_score_span(None, Some(t), None, None).unwrap_err()),
+            "无效的时间范围"
+        );
+        assert_eq!(
+            business_message(resolve_score_span(Some(t), Some(t), None, None).unwrap_err()),
+            "无效的时间颗粒度"
+        );
+    }
+
+    /// Java calculateSpan（DAY）：查询范围对齐到 +08:00 日历日——起点取当日
+    /// 00:00:00.000，终点取当日 23:59:59.000；scope 缺省按空串查询。
+    #[test]
+    fn resolve_score_span_aligns_range_to_shanghai_calendar_days() {
+        let start = local_ms(2026, 11, 13, 10, 30);
+        let end = local_ms(2026, 11, 15, 8, 0);
+        let (span_start, span_end, scope, span) =
+            resolve_score_span(Some(start), Some(end), None, Some("DAY")).unwrap();
+        // 11-13 00:00 +08:00 = 11-12 16:00 UTC；11-15 23:59:59 +08:00 = 15:59:59 UTC
+        assert_eq!(span_start, naive(2026, 11, 12, 16, 0, 0));
+        assert_eq!(span_end, naive(2026, 11, 15, 15, 59, 59));
+        assert_eq!(scope, "");
+        assert_eq!(span, "DAY");
+
+        let (_, _, scope, _) = resolve_score_span(
+            Some(start),
+            Some(end),
+            Some("PUNCTUATE".into()),
+            Some("DAY"),
+        )
+        .unwrap();
+        assert_eq!(scope, "PUNCTUATE");
     }
 }
