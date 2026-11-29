@@ -431,8 +431,20 @@ mod tests {
         assert!(!headers.contains_key(header::TRANSFER_ENCODING));
         assert_eq!(only_header(headers, "x-trace"), Some("abc"));
 
-        let expected = spring_error_body(StatusCode::BAD_REQUEST, "/api/x");
-        assert_eq!(text_of(response).await, expected);
+        // The body carries the current time, so compare it field by field
+        // instead of against a freshly generated string: two calls may land in
+        // different milliseconds (and do on some platforms).
+        let body: serde_json::Value =
+            serde_json::from_str(&text_of(response).await).expect("spring error body is JSON");
+        assert_eq!(body["status"], serde_json::json!(400));
+        assert_eq!(body["error"], "Bad Request");
+        assert_eq!(body["message"], "");
+        assert_eq!(body["path"], "/api/x");
+        let timestamp = body["timestamp"].as_str().expect("timestamp is a string");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(timestamp).is_ok(),
+            "timestamp is ISO-8601: {timestamp}"
+        );
     }
 
     /// 改写命中（405）：状态码与 `Allow` 保留，空体换成 Spring 错误体。
