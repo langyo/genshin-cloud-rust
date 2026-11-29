@@ -127,3 +127,12 @@ path = "tests/write_integrity_db_test.rs"
 [[test]]
 name = "http_layer"
 path = "tests/http_layer_test.rs"
+
+# HTTP framework-layer oneshot test — Spring Boot / Spring Security wire
+# parity shared by every route (`packages/router/src/framework.rs`): the
+# default security / no-cache response headers, the Spring error body for
+# unknown routes (404) and axum's framework-level rejections (400 / 405 /
+# 415), and the `Vary` header contract. Same oneshot setup, no DB.
+[[test]]
+name = "http_framework"
+path = "tests/http_framework_test.rs"

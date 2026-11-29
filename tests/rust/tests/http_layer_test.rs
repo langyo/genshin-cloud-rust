@@ -2,7 +2,7 @@
 //!
 //! Drives the Router assembled by `_router::routes::router()` directly via
 //! `tower::ServiceExt::oneshot`: no port, no DB. Every case short-circuits in
-//! the middleware / entry layer (401 / 403 / 413 / 501 / JWKS), so none of
+//! the middleware / entry layer (401 / 403 / 413 / 404 / JWKS), so none of
 //! them depend on a live database — route mounting, the auth middleware
 //! chain, the #135 security response headers, the 16 MiB body limit, the
 //! unconfigured-CORS path, and the #134 WS handshake auth contract are all
@@ -330,9 +330,11 @@ async fn ws_handshake_auth_rejects_missing_and_garbage_tokens() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-/// 7. Unknown path → the explicit fallback: 501 Not Implemented.
+/// 7. Unknown path → the fallback: Spring Boot `BasicErrorController`-shaped
+/// 404 JSON (the Java gateway / MVC answer for an unmapped path), no longer the
+/// old 501 text. Header/body details live in `http_framework_test.rs`.
 #[tokio::test]
-async fn unknown_path_hits_501_fallback() {
+async fn unknown_path_hits_404_fallback() {
     setup();
     let app = router().await;
 
@@ -346,11 +348,21 @@ async fn unknown_path_hits_501_fallback() {
         .await
         .expect("call router");
 
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
     let body = to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("read body");
-    assert_eq!(&body[..], &b"Not Implemented"[..]);
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("fallback body is JSON");
+    assert_eq!(v["status"], serde_json::json!(404));
+    assert_eq!(v["error"], "Not Found");
+    assert_eq!(v["message"], "");
+    assert_eq!(v["path"], "/nonexistent");
 }
 
 /// 8. `/health` never panics on a non-database environment: the mock

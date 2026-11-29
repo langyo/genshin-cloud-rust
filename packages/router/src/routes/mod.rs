@@ -14,9 +14,11 @@ use anyhow::Result;
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
-    http::StatusCode,
-    http::header::{HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS},
-    middleware::from_extractor,
+    http::header::{
+        HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_XSS_PROTECTION,
+    },
+    http::{StatusCode, Uri},
+    middleware::{from_extractor, from_fn},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -24,6 +26,7 @@ use axum::{
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::framework;
 use _utils::errors::DomainError;
 use _utils::models::CommonResponse;
 
@@ -159,6 +162,13 @@ pub async fn router(db: SharedDb) -> Result<Router> {
     // 也要能渲染 /metrics）。
     observability::init_metrics();
 
+    // 中间件顺序（自外向内；每层只看得见其内侧产生的响应，`Router::layer`
+    // 只作用于调用之前已注册的路由）：
+    //   access_log → 禁缓存三件套 → 安全头 ×4 → Timeout(408) → BodyLimit(413)
+    //   → ExtractUserAgent → ExtractIP → cors_vary → CORS → 框架拒绝改写 → 路由
+    // handler 输出的响应头（含 /oauth/token 的缓存指令）产生于所有响应头层的
+    // 内侧，因而对它们可见。在 `router()` 返回之后由组合根追加的层（如
+    // Socket.IO）位于 access_log 之外，不经过这里的任何一层。
     let ret = Router::new()
         .route("/oauth/token", post(system::oauth::oauth).get(system::oauth::oauth))
         .route("/.well-known/jwks.json", get(jwks))
@@ -173,9 +183,18 @@ pub async fn router(db: SharedDb) -> Result<Router> {
         // dev-mode frontend hits the unprefixed paths. Both must work.
         .merge(api::router().await?)
         .nest("/api", api::router().await?)
+        .fallback(not_found)
+        // (最内层) 框架级拒绝 → Spring 错误体：axum 提取器 / 方法路由的纯文本
+        // 400/405/415/422 就地改写，放最内层才能看到 handler 与 405 兜底的响应。
+        //
+        // `/cdn` 代理刻意挂在本层**之后**：`Router::layer` 只作用于此前已注册
+        // 的路由，上游的错误体因此原样透传，不会被替换成应用自己的 JSON。
+        .layer(from_fn(framework::rewrite_framework_rejection))
         .nest_service("/cdn", cdn::cdn_proxy())
-        .fallback(|| async { (StatusCode::NOT_IMPLEMENTED, "Not Implemented").into_response() })
         .layer(cors_layer())
+        // `Vary` 仅在请求带 `Origin` 时出现；必须包在 CORS 层外——预检响应由
+        // CORS 层短路返回，不再经过内层。
+        .layer(from_fn(framework::cors_vary))
         .layer(from_extractor::<crate::middlewares::ExtractUserAgent>())
         .layer(from_extractor::<crate::middlewares::ExtractIP>())
         .layer(DefaultBodyLimit::max(1024 * 1024 * 16)) // 16 MiB
@@ -189,10 +208,13 @@ pub async fn router(db: SharedDb) -> Result<Router> {
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
         ))
-        // 安全响应头（overriding 保证逐响应存在）：
+        // 安全响应头（overriding 保证逐响应存在，含超时 408 / 404 兜底 / 405）
+        // —— Spring Security 5.3 `HeadersConfigurer` 的默认集：
         // - nosniff：禁止浏览器对响应体做 MIME 嗅探——/cdn 图片代理硬编码
         //   `Content-Type: image/png`（不随真实文件类型变化），该路径尤其
         //   需要这层兜底；
+        // - X-Frame-Options: DENY、X-XSS-Protection: 1; mode=block（Spring
+        //   Security 5.4 起默认值改为 `0`；Boot 2.3.12 解析到 5.3.9，取 5.3 值）；
         // - Referrer-Policy: no-referrer：不向第三方泄漏站内 URL。
         // HSTS 留给 TLS 终结层（本服务纯 HTTP，在此声明反而误导）。
         .layer(SetResponseHeaderLayer::overriding(
@@ -200,11 +222,22 @@ pub async fn router(db: SharedDb) -> Result<Router> {
             HeaderValue::from_static("nosniff"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
+            X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            X_XSS_PROTECTION,
+            HeaderValue::from_static("1; mode=block"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
             REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
+        // 禁缓存三件套（Cache-Control / Pragma / Expires）：端点已声明缓存指令
+        // 时整组不写（/oauth/token 自带 no-store），判定见 `framework::cache_headers`。
+        .layer(from_fn(framework::cache_headers))
         // 访问日志 + HTTP 指标：最后添加 => 最外层，观察到的 status 是最终值
-        // （含超时 408 / fallback 501），且全仓仅此一处打印，不会重复。
+        // （含超时 408 / fallback 404），且全仓仅此一处打印，不会重复。
         .layer(axum::middleware::from_fn(observability::access_log))
         // 组合根收敛（见 router 文档注释）：layer 均为状态无关层（CORS /
         // 提取器中间件 / 限额 / 超时 / 响应头），挂完后再 with_state，
@@ -214,14 +247,19 @@ pub async fn router(db: SharedDb) -> Result<Router> {
     Ok(ret)
 }
 
+/// 未知路由兜底：Spring Boot `BasicErrorController` 形状的 404（Java 网关 /
+/// MVC 对未映射路径的应答）。本仓库不提供的域（`/api/route/**`、
+/// `/api/punctuate/**`、`/api/punctuate_audit/**`、`/v3/api-docs`）同样落
+/// 到这里。
+async fn not_found(uri: Uri) -> axum::response::Response {
+    framework::spring_error_response(StatusCode::NOT_FOUND, uri.path())
+}
+
 /// 可配置的 CORS 策略：
 /// - `CORS_ALLOW_ORIGIN` 设置允许的源（逗号分隔），未设置时**不允许**任何
 ///   跨域请求（浏览器前端应走同源/Vite 代理）；
 /// - 允许的源会收到 `Authorization` 头放行与标准的 GET/POST/PUT/DELETE。
 fn cors_layer() -> tower_http::cors::CorsLayer {
-    use axum::http::header::HeaderValue;
-    use tower_http::cors::{AllowOrigin, CorsLayer};
-
     let allowed = std::env::var("CORS_ALLOW_ORIGIN")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -231,6 +269,18 @@ fn cors_layer() -> tower_http::cors::CorsLayer {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
         });
+
+    cors_layer_from(allowed)
+}
+
+/// [`cors_layer`] 的纯函数形态：显式传入允许的源列表（`None` / 空 = 不允许
+/// 任何源），便于不经进程级环境变量测试已配置 CORS 的分支。
+///
+/// `Vary` 钉死为空：tower-http 0.7 默认对每个响应无条件追加 `Vary: origin`，
+/// 与 Java（普通响应不带 `Vary`）不一致；改由 [`crate::framework::cors_vary`]
+/// 只在请求携带 `Origin` 时写出。
+pub fn cors_layer_from(allowed: Option<Vec<String>>) -> tower_http::cors::CorsLayer {
+    use tower_http::cors::{AllowOrigin, CorsLayer, Vary};
 
     let base = CorsLayer::new()
         .allow_methods([
@@ -243,7 +293,8 @@ fn cors_layer() -> tower_http::cors::CorsLayer {
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
-        ]);
+        ])
+        .vary(Vary::list(std::iter::empty()));
 
     match allowed {
         Some(origins) if !origins.is_empty() => {

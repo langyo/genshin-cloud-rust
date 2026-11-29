@@ -95,6 +95,73 @@ Root-mounted, unauthenticated endpoints for probes and Prometheus scrapers:
 
 HTTP access logs are emitted at info level with method, path, status and duration (target `genshin_cloud::access`).
 
+## HTTP framework conventions
+
+The behaviour below is independent of any business domain: the route stack
+applies it to every route (`packages/router/src/framework.rs` and
+`packages/router/src/routes/mod.rs`), mirroring the wire behaviour the Java
+side gets from its Spring Boot 2.3.12 + Spring Security 5.3.9 defaults.
+
+### Response headers
+
+Every response (any status, including 404 / 405 / timeouts) carries the
+Spring Security default set:
+
+| Header | Value |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `X-XSS-Protection` | `1; mode=block` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
+| `Pragma` | `no-cache` |
+| `Expires` | `0` |
+
+The three no-cache headers are decided as a group: once an endpoint declares
+any of `Cache-Control` / `Pragma` / `Expires` itself, none of them is added.
+`/oauth/token` therefore keeps its own `Cache-Control: no-store` +
+`Pragma: no-cache` without an `Expires`, exactly like Java.
+
+`Vary` is only sent when the request carries an `Origin` header (value
+`origin`, CORS preflights included); same-origin GETs and API clients get no
+`Vary`, like Java.
+
+### Unmatched routes
+
+An unregistered path answers **404** (earlier versions answered 501) with a
+Spring Boot `BasicErrorController`-shaped JSON body:
+
+```json
+{"timestamp":"2026-11-13T09:14:37.903+00:00","status":404,"error":"Not Found","message":"","path":"/api/__parity_not_exists__"}
+```
+
+The Java domains this repository deliberately does not provide
+(`/api/route/**`, `/api/punctuate/**`, `/api/punctuate_audit/**`,
+`/v3/api-docs`) answer with the same 404.
+
+### Framework-level request rejections
+
+When the framework rejects a request before a handler runs (JSON that does
+not deserialize, broken JSON, a missing JSON content-type, a known path with
+the wrong method), the body is the same Spring error body:
+
+| Case | Status | `error` |
+| --- | --- | --- |
+| Valid JSON with a wrong field type / missing field | 400 | `Bad Request` |
+| Broken JSON, unparsable path / query parameters | 400 | `Bad Request` |
+| Missing `Content-Type: application/json` | 415 | `Unsupported Media Type` |
+| Known path, wrong method | 405 (`Allow` header kept) | `Method Not Allowed` |
+
+`message` is always empty (Spring Boot has hidden exception messages by
+default since 2.3); the original axum rejection text only goes to the server
+log (WARN, target `genshin_cloud::framework`).
+
+Business errors do not take this path: the `RouteError` R wrapper and the
+OAuth error bodies are JSON already and are returned as is, and 401 / 403
+authentication failures and 408 timeouts are left untouched. The `/cdn`
+proxy is mounted outside the rewrite — its bodies belong to the upstream
+and pass through unchanged.
+
 ## Notes on parity
 
 This router is the Rust port of the Java controllers, not a clean-room

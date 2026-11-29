@@ -74,3 +74,62 @@ HTTP 訪問日誌在 info 級輸出 method、path、status 與耗時（target `g
 
 除少量公開端點外，所有路由經 `ExtractAuthInfo` 中間件提取 JWT 中的 `AuthInfo`，
 業務函數據此做權限判定。鑑權細節見 `packages/utils/src/jwt.rs`。
+
+## HTTP 框架層約定
+
+以下行為與具體業務域無關，由路由棧統一施加（`packages/router/src/framework.rs`
+與 `packages/router/src/routes/mod.rs`），對齊 Java 側 Spring Boot 2.3.12 +
+Spring Security 5.3.9 的默認線上行為。
+
+### 響應頭
+
+每個響應（任意狀態碼，含 404 / 405 / 超時）都帶 Spring Security 的默認集：
+
+| 頭 | 值 |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `X-XSS-Protection` | `1; mode=block` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
+| `Pragma` | `no-cache` |
+| `Expires` | `0` |
+
+禁緩存三件套按整組判定：端點自己聲明了 `Cache-Control` / `Pragma` / `Expires`
+任一，三件都不再補寫——`/oauth/token` 自帶的 `Cache-Control: no-store` +
+`Pragma: no-cache` 因此保持原樣、不附帶 `Expires`，與 Java 一致。
+
+`Vary` 僅在請求攜帶 `Origin` 頭時返回（值為 `origin`，含 CORS 預檢）；同源
+GET 與 API 客戶端的請求不帶 `Vary`，與 Java 一致。
+
+### 未匹配路由
+
+未註冊的路徑返回 **404**（早期版本為 501），響應體是 Spring Boot
+`BasicErrorController` 形狀的 JSON：
+
+```json
+{"timestamp":"2026-11-13T09:14:37.903+00:00","status":404,"error":"Not Found","message":"","path":"/api/__parity_not_exists__"}
+```
+
+本倉庫有意不提供的 Java 域（`/api/route/**`、`/api/punctuate/**`、
+`/api/punctuate_audit/**`、`/v3/api-docs`）同樣以此 404 應答。
+
+### 框架級請求拒絕
+
+請求在進入處理函數之前就被框架拒絕時（JSON 無法反序列化、JSON 語法錯誤、
+缺少 JSON content-type、路徑存在但方法不匹配），響應體同樣是上述 Spring
+錯誤體：
+
+| 情形 | 狀態碼 | `error` |
+| --- | --- | --- |
+| JSON 合法但字段類型不符 / 缺字段 | 400 | `Bad Request` |
+| JSON 語法錯誤、路徑 / 查詢參數無法解析 | 400 | `Bad Request` |
+| 缺少 `Content-Type: application/json` | 415 | `Unsupported Media Type` |
+| 路徑存在但方法不匹配 | 405（保留 `Allow` 頭） | `Method Not Allowed` |
+
+`message` 恆為空串（Java 側自 Spring Boot 2.3 起默認不外洩異常文案）；原始的
+axum 拒絕文案只寫入服務端日誌（WARN，target `genshin_cloud::framework`）。
+
+業務層錯誤不走這條規則：`RouteError` 的 R 包裝與 OAuth 錯誤體本身已是 JSON，
+原樣返回；鑑權的 401 / 403 與 408 超時也不改寫。`/cdn` 代理不掛這層改寫
+——它的響應體屬於上游，原樣透傳。
