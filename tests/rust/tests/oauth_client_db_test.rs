@@ -299,13 +299,16 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
         restricted.authorize_grant("client_credentials"),
         Err("Unauthorized grant type: client_credentials".to_owned())
     );
-    // NULL = 未配置 = 不限制。
-    insert_live(db, "parityb_unrestricted", &noop_stored, None).await;
-    let unrestricted = authenticate_oauth_client(map, &basic("parityb_unrestricted", TEST_SECRET))
+    // NULL = 未配置 = 拒绝一切 grant（fail-closed；Java 对 NULL 行发不出 token）。
+    insert_live(db, "parityb_unconfigured", &noop_stored, None).await;
+    let unconfigured = authenticate_oauth_client(map, &basic("parityb_unconfigured", TEST_SECRET))
         .await
-        .expect("unrestricted client authenticates");
+        .expect("credentials still authenticate");
     for grant in ["password", "refresh_token", "client_credentials"] {
-        assert_eq!(unrestricted.authorize_grant(grant), Ok(()));
+        assert_eq!(
+            unconfigured.authorize_grant(grant),
+            Err(format!("Unauthorized grant type: {grant}"))
+        );
     }
 
     // ── 4. 查询失败必须上抛（fail-closed），绝不能退化成「通过」或「不存在」──

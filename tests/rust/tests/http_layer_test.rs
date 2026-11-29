@@ -811,14 +811,16 @@ async fn token_endpoint_rejects_unsupported_stored_secret_encodings() {
 
 /// `{noop}` 客户端通过鉴权：请求继续走到 grant 校验（此处因缺 `username` 被
 /// 400 `invalid_request` 拒绝——证明它**越过了**客户端鉴权的 401）。Basic 与
-/// 请求参数两条通道各验一次。
+/// 请求参数两条通道各验一次。客户端行显式列出 grant：未配置 grant 的客户端
+/// 在授权列表处就被拒（见 DB 套件的 `oauth_client_db`）。
 #[tokio::test]
 async fn token_endpoint_accepts_noop_client_on_both_channels() {
     setup();
     let stored = format!("{{noop}}{TEST_CLIENT_SECRET}");
+    let all_grants = Some("password,refresh_token,client_credentials");
 
     let (status, headers, body) = call(
-        router_with(client_db(vec![client_row(TEST_CLIENT_ID, &stored, None)])).await,
+        router_with(client_db(vec![client_row(TEST_CLIENT_ID, &stored, all_grants)])).await,
         with_connect_info(
             Request::builder()
                 .method(Method::POST)
@@ -845,7 +847,12 @@ async fn token_endpoint_accepts_noop_client_on_both_channels() {
     assert!(headers.get(header::EXPIRES).is_none());
 
     let (status, headers, body) = call(
-        router_with(client_db(vec![client_row(TEST_CLIENT_ID, &stored, None)])).await,
+        router_with(client_db(vec![client_row(
+            TEST_CLIENT_ID,
+            &stored,
+            all_grants,
+        )]))
+        .await,
         with_connect_info(
             Request::builder()
                 .method(Method::POST)
@@ -989,7 +996,12 @@ async fn token_endpoint_treats_json_body_as_missing_parameters() {
     setup();
     let stored = format!("{{noop}}{TEST_CLIENT_SECRET}");
     let (status, headers, body) = call(
-        router_with(client_db(vec![client_row(TEST_CLIENT_ID, &stored, None)])).await,
+        router_with(client_db(vec![client_row(
+            TEST_CLIENT_ID,
+            &stored,
+            Some("password,refresh_token,client_credentials"),
+        )]))
+        .await,
         with_connect_info(
             Request::builder()
                 .method(Method::POST)

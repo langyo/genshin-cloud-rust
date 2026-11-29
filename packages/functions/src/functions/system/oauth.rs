@@ -666,7 +666,7 @@ pub enum OauthClientAuthError {
 pub struct AuthenticatedClient {
     pub client_id: String,
     /// Java `OauthClientDetailsDto.getAuthorizedGrantTypes()` 的原始逗号串；
-    /// 未配置（NULL / 空白）表示不限制。
+    /// 未配置（NULL / 空白）拒绝一切 grant（见 [`client_may_use_grant`]）。
     authorized_grant_types: Option<String>,
 }
 
@@ -684,21 +684,22 @@ impl AuthenticatedClient {
 
 /// `authorized_grant_types` 是否放行 `grant_type`。
 ///
-/// Java `validateGrantType`：`authorizedGrantTypes != null && !isEmpty() &&
-/// !contains(grantType)` 才拒绝——未配置即不限制（Spring `BaseClientDetails`
-/// 语义）。配置后按逗号拆分，逐项去空白后精确比对。
+/// Java `AbstractOAuth2TokenGranter.validateGrantType`：`authorizedGrantTypes`
+/// 非空且不含 `grantType` 才拒绝——但本仓库的 `OauthClientDetailsDto` 对 NULL
+/// 列直接 NPE（500），对空串 `split(",")` 得到 `[""]` 而拒绝一切 grant；
+/// 也就是说在 Java 上未配置的客户端行**发不出任何 token**。这里对 NULL /
+/// 空白同样按拒绝处理（fail-closed），而不是套用 Spring `BaseClientDetails`
+/// 的「未配置 = 不限制」——放行会让一行没配 grant 的客户端拿到所有 grant。
 ///
-/// 与本仓库 Java DTO 的两处有意差异：`OauthClientDetailsDto` 对 NULL 列会直接
-/// NPE（线上行不可能为 NULL，否则 Java 早已不可用），空串 `""` 会被 `split(",")`
-/// 拆成 `[""]` 而拒绝一切 grant；这里把 NULL / 空白统一按「未配置 = 不限制」
-/// 处理。逗号后的空白 Java 不剔除（`"password, refresh_token"` 里的
-/// `" refresh_token"` 永远匹配不上），这里剔除。
+/// 配置后按逗号拆分，逐项去空白后精确比对。逗号后的空白 Java 不剔除
+/// （`"password, refresh_token"` 里的 `" refresh_token"` 永远匹配不上），
+/// 这里剔除。
 pub fn client_may_use_grant(authorized_grant_types: Option<&str>, grant_type: &str) -> bool {
     let Some(list) = authorized_grant_types
         .map(str::trim)
         .filter(|l| !l.is_empty())
     else {
-        return true;
+        return false;
     };
     list.split(',')
         .map(str::trim)
@@ -1127,13 +1128,14 @@ mod client_auth_tests {
         assert!(constant_time_eq(b"", b""));
     }
 
-    /// 未配置 `authorized_grant_types`（NULL / 空 / 空白）= 不限制（Java
-    /// `validateGrantType` 的 `!= null && !isEmpty()` 前置条件）。
+    /// 未配置 `authorized_grant_types`（NULL / 空 / 空白）= 拒绝一切 grant
+    /// （Java `OauthClientDetailsDto` 对 NULL 是 NPE、对空串是空集合，两种
+    /// 情况都发不出 token；这里 fail-closed）。
     #[test]
-    fn grant_is_unrestricted_when_not_configured() {
+    fn grant_is_denied_when_not_configured() {
         for list in [None, Some(""), Some("   "), Some("\t")] {
             for grant in ["password", "client_credentials", "refresh_token"] {
-                assert!(client_may_use_grant(list, grant), "{list:?} / {grant}");
+                assert!(!client_may_use_grant(list, grant), "{list:?} / {grant}");
             }
         }
     }
