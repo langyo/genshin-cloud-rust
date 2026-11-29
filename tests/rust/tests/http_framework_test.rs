@@ -283,11 +283,11 @@ async fn method_not_allowed_is_spring_405_json() {
 async fn json_shape_mismatch_is_rewritten_to_spring_400() {
     setup();
 
-    // Wrong field type (number where a string is expected).
+    // Wrong field type (numbers where strings are expected).
     assert_register_rejection(
         post_json(
             Some("application/json"),
-            r#"{"username": 123, "password": "x"}"#,
+            r#"{"username": 123, "password": 456}"#,
         ),
         400,
         "Bad Request",
@@ -295,7 +295,7 @@ async fn json_shape_mismatch_is_rewritten_to_spring_400() {
     .await;
     // Missing required field.
     assert_register_rejection(
-        post_json(Some("application/json"), r#"{"password": "x"}"#),
+        post_json(Some("application/json"), r#"{"nickname": "n"}"#),
         400,
         "Bad Request",
     )
@@ -334,7 +334,7 @@ async fn malformed_json_is_spring_400_json() {
 async fn missing_json_content_type_is_spring_415_json() {
     setup();
 
-    let body = r#"{"username": "a", "password": "b"}"#;
+    let body = r#"{"username": "a"}"#;
     assert_register_rejection(post_json(None, body), 415, "Unsupported Media Type").await;
     assert_register_rejection(
         post_json(Some("text/plain"), body),

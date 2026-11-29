@@ -278,12 +278,17 @@ async fn issue_token(
 }
 
 /// SystemUserRole → Java `RoleEnum` code（前端 `RoleTypeEnum` 契约）。
-/// 契约代码保持 `MAP_NEIGUI`（前端按此字符串匹配），勿改。
+///
+/// 代码必须与 Java `RoleEnum`（`genshin-map-data-system-model` 的 `RoleEnum.java`）
+/// 逐字一致：`userRoles` 随登录 / 刷新响应发给前端，前端按 code 查权限掩码
+/// （`ROLE_MASK_MAP[role.code]`、`HIDDEN_FLAG_BINARY_MASK`），对不上的 code 得到
+/// `undefined` 掩码。`MAP_NEIGUI` 是测试打点员的历史名——Java 与前端
+/// （`RoleTypeEnum.MAP_BETA`，2026-04 起）都已改用 `MAP_BETA`，这里不再签发。
 fn role_code(role: _utils::types::SystemUserRole) -> String {
     match role {
         _utils::types::SystemUserRole::Admin => "ADMIN",
         _utils::types::SystemUserRole::MapManager => "MAP_MANAGER",
-        _utils::types::SystemUserRole::MapBeta => "MAP_NEIGUI",
+        _utils::types::SystemUserRole::MapBeta => "MAP_BETA",
         _utils::types::SystemUserRole::MapPunctuate => "MAP_PUNCTUATE",
         _utils::types::SystemUserRole::MapUser => "MAP_USER",
         _utils::types::SystemUserRole::Visitor => "VISITOR",
@@ -618,6 +623,187 @@ pub async fn oauth_password_login(
     ret
 }
 
+// ── OAuth 客户端鉴权（`/oauth/token` 的调用方凭据）────────────────────────
+//
+// Java 的令牌端点要求**每一类 grant** 都先过客户端鉴权：凭据来自
+// `Authorization: Basic base64(client_id:client_secret)` 或请求参数
+// `client_id` / `client_secret`（`allowFormAuthenticationForClients()`），对照
+// `oauth_client_details` 表校验。下面的类型与函数是这条链路里不含 HTTP 的部分；
+// 解析请求、按通道映射响应在 `routes::system::oauth`。
+
+/// 客户端凭据的来源通道。Java 对两个通道的鉴权失败给出**不同响应**（Basic →
+/// `BasicAuthenticationEntryPoint`，参数 → `OAuth2AuthenticationEntryPoint`），
+/// 因此鉴权结果之外还要把通道带回给路由层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCredentialsChannel {
+    /// `Authorization: Basic base64(client_id:client_secret)`
+    Basic,
+    /// 请求参数 `client_id` / `client_secret`（query / 表单 / multipart）
+    RequestParameter,
+}
+
+/// 请求携带的客户端凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCredentials {
+    pub client_id: String,
+    pub client_secret: String,
+    pub channel: ClientCredentialsChannel,
+}
+
+/// 客户端鉴权失败。两种失败都**拒绝签发**（fail-closed），区别只在运维语义：
+/// 凭据问题是普通的客户端错误，查询失败是需要告警的基础设施故障。
+#[derive(Debug)]
+pub enum OauthClientAuthError {
+    /// 客户端不存在、已逻辑删除、密钥错误，或存储的密钥不是本实现支持的编码。
+    InvalidCredentials,
+    /// `oauth_client_details` 查询失败（表不存在、连接错误、行无法反序列化……）。
+    /// 绝不能退化成「放行」：表缺失 / 空表意味着没人能登录，而不是人人都能登录。
+    Lookup(anyhow::Error),
+}
+
+/// 通过客户端鉴权的调用方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedClient {
+    pub client_id: String,
+    /// Java `OauthClientDetailsDto.getAuthorizedGrantTypes()` 的原始逗号串；
+    /// 未配置（NULL / 空白）表示不限制。
+    authorized_grant_types: Option<String>,
+}
+
+impl AuthenticatedClient {
+    /// 该客户端是否被允许使用 `grant_type`（见 [`client_may_use_grant`]）。
+    pub fn authorize_grant(&self, grant_type: &str) -> Result<(), String> {
+        if client_may_use_grant(self.authorized_grant_types.as_deref(), grant_type) {
+            Ok(())
+        } else {
+            // Java `AbstractOAuth2TokenGranter.validateGrantType` 的异常文案
+            Err(format!("Unauthorized grant type: {grant_type}"))
+        }
+    }
+}
+
+/// `authorized_grant_types` 是否放行 `grant_type`。
+///
+/// Java `validateGrantType`：`authorizedGrantTypes != null && !isEmpty() &&
+/// !contains(grantType)` 才拒绝——未配置即不限制（Spring `BaseClientDetails`
+/// 语义）。配置后按逗号拆分，逐项去空白后精确比对。
+///
+/// 与本仓库 Java DTO 的两处有意差异：`OauthClientDetailsDto` 对 NULL 列会直接
+/// NPE（线上行不可能为 NULL，否则 Java 早已不可用），空串 `""` 会被 `split(",")`
+/// 拆成 `[""]` 而拒绝一切 grant；这里把 NULL / 空白统一按「未配置 = 不限制」
+/// 处理。逗号后的空白 Java 不剔除（`"password, refresh_token"` 里的
+/// `" refresh_token"` 永远匹配不上），这里剔除。
+pub fn client_may_use_grant(authorized_grant_types: Option<&str>, grant_type: &str) -> bool {
+    let Some(list) = authorized_grant_types
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    else {
+        return true;
+    };
+    list.split(',')
+        .map(str::trim)
+        .any(|granted| granted == grant_type)
+}
+
+/// 拆出 Spring 委托式 PasswordEncoder 的 `{id}encoded` 两段。前缀必须位于串首
+/// （Spring `DelegatingPasswordEncoder.extractId` 取第一个 `{`）。
+fn delegating_encoder_parts(stored: &str) -> Option<(&str, &str)> {
+    if !stored.starts_with('{') {
+        return None;
+    }
+    let end = stored.find('}')?;
+    Some((&stored[1..end], &stored[end + 1..]))
+}
+
+/// 常数时间相等比较：长度差异并入累加器而不是提前返回，逐字节比较不短路。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = usize::from(a.get(i).copied().unwrap_or(0));
+        let y = usize::from(b.get(i).copied().unwrap_or(0));
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 校验客户端密钥，语义对齐 Spring
+/// `PasswordEncoderFactories.createDelegatingPasswordEncoder()`（Java
+/// `WebSecurityConfiguration` 的 `PasswordEncoder` bean，客户端密钥与用户口令
+/// 同一套编码）：
+///
+/// - `{noop}`：`NoOpPasswordEncoder`，密钥原文相等（这里用常数时间比较加固）；
+/// - `{bcrypt}`：`BCryptPasswordEncoder`，接受 `$2a$` / `$2b$` / `$2y$`；
+/// - 其余（无前缀、未知前缀、空串）一律判负。
+///
+/// 只支持这两种是有意的收敛：Spring 另登记了 sha256 / pbkdf2 / scrypt / argon2
+/// 等前缀，用到它们的客户端行在此处会被判为无效客户端（Java 对无前缀 /
+/// 未知前缀则是抛 `IllegalArgumentException` → 500）。部署前请确认客户端行的
+/// 密钥前缀是 `{noop}` 或 `{bcrypt}`（见 `deploy/README.md`）。
+///
+/// **阻塞**：`{bcrypt}` 分支是一次完整的 bcrypt 运算（默认 cost 12 约数百毫秒
+/// CPU），异步调用方须经 `spawn_blocking`，见 [`authenticate_oauth_client`]。
+pub fn verify_client_secret(raw_secret: &str, stored_secret: &str) -> bool {
+    let Some((scheme, encoded)) = delegating_encoder_parts(stored_secret) else {
+        return false;
+    };
+    match scheme {
+        "noop" => constant_time_eq(raw_secret.as_bytes(), encoded.as_bytes()),
+        "bcrypt" => bcrypt::verify(raw_secret, encoded).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 按 `client_id` 读取客户端鉴权所需的列（`ClientAuthRow` 投影）。
+///
+/// 软删除的行视为不存在——Java `BaseEntity.delFlag` 带 `@TableLogic`，
+/// MyBatis-Plus 的 `selectOne` 自动追加 `del_flag = false`，对应本仓库的
+/// `find_safety()`。查询错误原样上抛（保留原始 `DbErr`，只进服务端日志、
+/// 绝不回传客户端），由调用方 fail-closed。
+pub async fn load_oauth_client(
+    db: &DatabaseConnectionMap,
+    client_id: &str,
+) -> Result<Option<models::system::oauth_client_details::ClientAuthRow>> {
+    use _utils::db_operations::SafeEntityTrait;
+
+    use models::system::oauth_client_details::{ClientAuthRow, Column, Entity};
+
+    Entity::find_safety()
+        .filter(Column::ClientId.eq(client_id))
+        .into_partial_model::<ClientAuthRow>()
+        .one(&db.pg_conn)
+        .await
+        .map_err(anyhow::Error::new)
+}
+
+/// `/oauth/token` 的客户端鉴权：查行 → 校验密钥。失败一律返回
+/// [`OauthClientAuthError`]，绝不产出 [`AuthenticatedClient`]。
+///
+/// 密钥校验放进 `spawn_blocking`：bcrypt 是同步 CPU 运算，直接在 executor 线程
+/// 上跑会在并发登录时占住 worker。任务 panic / 被取消同样判负。
+pub async fn authenticate_oauth_client(
+    db: &DatabaseConnectionMap,
+    credentials: &ClientCredentials,
+) -> std::result::Result<AuthenticatedClient, OauthClientAuthError> {
+    let row = load_oauth_client(db, &credentials.client_id)
+        .await
+        .map_err(OauthClientAuthError::Lookup)?
+        .ok_or(OauthClientAuthError::InvalidCredentials)?;
+
+    let raw_secret = credentials.client_secret.clone();
+    let stored_secret = row.client_secret;
+    let verified =
+        tokio::task::spawn_blocking(move || verify_client_secret(&raw_secret, &stored_secret))
+            .await
+            .unwrap_or(false);
+    if !verified {
+        return Err(OauthClientAuthError::InvalidCredentials);
+    }
+    Ok(AuthenticatedClient {
+        client_id: row.client_id,
+        authorized_grant_types: row.authorized_grant_types,
+    })
+}
+
 /// 把请求中的 scope 字符串映射为 `OauthScopeType`。
 /// 当前仅支持 `all`（默认，大小写不敏感）；未知 scope 直接拒绝，避免
 /// 静默降级为全局权限。
@@ -852,4 +1038,220 @@ pub async fn oauth_refresh(
         env: Some(environment_id()),
         message: Some(String::new()),
     })
+}
+
+#[cfg(test)]
+mod client_auth_tests {
+    use super::*;
+
+    /// `bcrypt` crate 自带的公开测试向量（cost 4 / 5，跨实现可验）：不是任何
+    /// 环境的真实凭据。
+    const BCRYPT_PASSWORD: &str = "$2a$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96";
+    const BCRYPT_HORSE: &str = "$2b$04$EGdrhbKUv8Oc9vGiXX0HQOxSg445d458Muh7DAHskb6QbtCvdxcie";
+    const BCRYPT_2B05: &str = "$2b$05$HlFShUxTu4ZHHfOLJwfmCeDj/kuKFKboanXtDJXxCC7aIPTUgxNDe";
+
+    /// `{noop}`：原文相等即通过（NoOpPasswordEncoder），大小写与空白均敏感。
+    #[test]
+    fn noop_secret_requires_exact_match() {
+        assert!(verify_client_secret("test-secret", "{noop}test-secret"));
+        assert!(!verify_client_secret("Test-secret", "{noop}test-secret"));
+        assert!(!verify_client_secret("test-secret ", "{noop}test-secret"));
+        assert!(!verify_client_secret("wrong", "{noop}test-secret"));
+        // 密钥里带 `{` `}` `:` 等字符不被误拆：只认串首的第一个 `{id}`。
+        assert!(verify_client_secret("a{b}:c", "{noop}a{b}:c"));
+    }
+
+    /// `{bcrypt}`：三种 Spring 接受的版本前缀都能验，错口令判负。
+    #[test]
+    fn bcrypt_secret_verifies_all_spring_accepted_versions() {
+        assert!(verify_client_secret(
+            "password",
+            &format!("{{bcrypt}}{BCRYPT_PASSWORD}")
+        ));
+        assert!(verify_client_secret(
+            "correctbatteryhorsestapler",
+            &format!("{{bcrypt}}{BCRYPT_HORSE}")
+        ));
+        assert!(verify_client_secret(
+            "My S3cre7 P@55w0rd!",
+            &format!("{{bcrypt}}{BCRYPT_2B05}")
+        ));
+        assert!(!verify_client_secret(
+            "wrong",
+            &format!("{{bcrypt}}{BCRYPT_HORSE}")
+        ));
+    }
+
+    /// 无前缀 / 未知前缀 / 畸形编码一律判负（fail-closed）：Spring 对无前缀与
+    /// 未知 id 是抛异常（500），这里统一为「无效客户端」。
+    #[test]
+    fn unsupported_or_malformed_encoding_is_rejected() {
+        for stored in [
+            "",
+            "plain-secret",
+            "{noop",
+            "noop}test-secret",
+            "xx{noop}test-secret",
+            "{NOOP}test-secret",
+            "{sha256}abc",
+            "{argon2}abc",
+            "{bcrypt}",
+            "{bcrypt}not-a-bcrypt-hash",
+            "{bcrypt}$2a$04$truncated",
+        ] {
+            assert!(
+                !verify_client_secret("test-secret", stored),
+                "{stored:?} 必须被判负"
+            );
+        }
+    }
+
+    /// 委托式编码的 `{id}` 拆分：只认串首，到第一个 `}` 为止。
+    #[test]
+    fn delegating_encoder_parts_only_accepts_leading_id() {
+        assert_eq!(
+            delegating_encoder_parts("{noop}s{e}c"),
+            Some(("noop", "s{e}c"))
+        );
+        assert_eq!(delegating_encoder_parts("a{noop}c"), None);
+        assert_eq!(delegating_encoder_parts("{"), None);
+        assert_eq!(delegating_encoder_parts(""), None);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    /// 未配置 `authorized_grant_types`（NULL / 空 / 空白）= 不限制（Java
+    /// `validateGrantType` 的 `!= null && !isEmpty()` 前置条件）。
+    #[test]
+    fn grant_is_unrestricted_when_not_configured() {
+        for list in [None, Some(""), Some("   "), Some("\t")] {
+            for grant in ["password", "client_credentials", "refresh_token"] {
+                assert!(client_may_use_grant(list, grant), "{list:?} / {grant}");
+            }
+        }
+    }
+
+    /// 已配置：逗号列表逐项比对（大小写敏感、非子串匹配），不在列表里的 grant 拒绝。
+    #[test]
+    fn grant_must_be_listed_when_configured() {
+        let list = Some("client_credentials,password,refresh_token");
+        assert!(client_may_use_grant(list, "password"));
+        assert!(client_may_use_grant(list, "client_credentials"));
+        assert!(client_may_use_grant(list, "refresh_token"));
+        assert!(!client_may_use_grant(list, "authorization_code"));
+        assert!(!client_may_use_grant(list, "Password"));
+        assert!(!client_may_use_grant(list, "pass"));
+
+        let refresh_only = Some("refresh_token");
+        assert!(client_may_use_grant(refresh_only, "refresh_token"));
+        assert!(!client_may_use_grant(refresh_only, "password"));
+        assert!(!client_may_use_grant(refresh_only, "client_credentials"));
+    }
+
+    /// 逗号后的空白被剔除（与 Java DTO 的 `split(",")` 不剔除相反，见函数文档）。
+    #[test]
+    fn grant_list_tolerates_whitespace_around_commas() {
+        assert!(client_may_use_grant(
+            Some(" password , refresh_token "),
+            "refresh_token"
+        ));
+        assert!(client_may_use_grant(
+            Some(" password , refresh_token "),
+            "password"
+        ));
+        assert!(!client_may_use_grant(
+            Some(" password , "),
+            "client_credentials"
+        ));
+    }
+
+    /// `authorize_grant` 的错误文案与 Java `UnauthorizedClientException` 一致。
+    #[test]
+    fn authorize_grant_carries_java_error_text() {
+        let client = AuthenticatedClient {
+            client_id: "web".into(),
+            authorized_grant_types: Some("refresh_token".into()),
+        };
+        assert_eq!(
+            client.authorize_grant("password"),
+            Err("Unauthorized grant type: password".into())
+        );
+        assert_eq!(client.authorize_grant("refresh_token"), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod role_code_tests {
+    use strum::IntoEnumIterator as _;
+
+    use super::*;
+    use _utils::types::SystemUserRole;
+
+    /// `role_code` 与 Java `RoleEnum` 的 code 逐一对应。逐一枚举而不是抽样：
+    /// 任何一个 code 漂移都会让该角色在前端拿到 `undefined` 权限掩码。
+    #[test]
+    fn role_codes_match_java_role_enum() {
+        let cases = [
+            (SystemUserRole::Admin, "ADMIN"),
+            (SystemUserRole::MapManager, "MAP_MANAGER"),
+            (SystemUserRole::MapBeta, "MAP_BETA"),
+            (SystemUserRole::MapPunctuate, "MAP_PUNCTUATE"),
+            (SystemUserRole::MapUser, "MAP_USER"),
+            (SystemUserRole::Visitor, "VISITOR"),
+        ];
+        // 六个角色全部覆盖，没有漏掉的变体。
+        assert_eq!(cases.len(), SystemUserRole::iter().count());
+        for (role, expected) in cases {
+            assert_eq!(role_code(role), expected, "{role:?}");
+        }
+    }
+
+    /// `issue_token` 的响应以 `role_code` 填 `userRoles`：MapBeta 用户拿到
+    /// `["MAP_BETA"]`（不是历史名 `MAP_NEIGUI`）。登录与刷新两条签发路径都经
+    /// `role_code`，这里锁定签发端的最终输出。
+    #[tokio::test]
+    async fn issued_token_carries_map_beta_role_code() {
+        // JWT_SECRET 无默认值（Lazy 密钥在首次签发时读取）；本 crate 的单元测试
+        // 里只有本用例签发令牌，不存在并发读写该变量的用例。
+        // SAFETY: see above.
+        unsafe { std::env::set_var("JWT_SECRET", "functions-unit-test-secret-0123456789abcdef") };
+        // Redis 缺省：`issue_token` 跳过会话键写入；`pg_conn` 是未连接的占位连接
+        // （`DatabaseConnection::default()`），签发路径不触碰它。
+        let db = DatabaseConnectionMap {
+            pg_conn: sea_orm::DatabaseConnection::default(),
+            redis_conn: None,
+            minio_conn: None,
+        };
+        let user = models::system::sys_user::Model {
+            version: 1,
+            id: 7,
+            create_time: chrono::Utc::now().naive_utc(),
+            update_time: None,
+            creator_id: None,
+            updater_id: None,
+            del_flag: false,
+            username: "role-code-tester".into(),
+            password: String::new(),
+            nickname: None,
+            qq: None,
+            phone: None,
+            logo: None,
+            role_id: SystemUserRole::MapBeta,
+            access_policy: None,
+            remark: None,
+        };
+
+        let issued = issue_token(&db, &user).await.expect("issue token");
+        assert_eq!(issued.user_roles, vec!["MAP_BETA".to_owned()]);
+        assert_eq!(issued.user_id, 7);
+        assert!(!issued.access_token.is_empty());
+        assert!(!issued.refresh_token.is_empty());
+    }
 }
