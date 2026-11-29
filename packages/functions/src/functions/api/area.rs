@@ -270,7 +270,8 @@ fn visible_areas(
 
 /// Java `listArea` 的遍历分支：从 `root` 出发逐层取子地区（每层都带可见性
 /// 过滤——上级不可见时整棵子树同样不可达），直到没有新的子级。以 `seen`
-/// 记录已入列的地区，脏数据里的父子环不会让遍历死循环（Java 会挂死）。
+/// 记录已入列的地区：每个地区只返回一次，脏数据里的父子环（含指向自己的
+/// 根）不会让遍历死循环（Java 会挂死），也不会把同一地区重复追加。
 async fn list_descendants<F>(
     db: &sea_orm::DatabaseConnection,
     base: &F,
@@ -290,12 +291,13 @@ where
             .order_by_asc(area_model::Column::Id)
             .all(db)
             .await?;
-        frontier = level
-            .iter()
-            .map(|area| area.id)
-            .filter(|id| seen.insert(*id))
-            .collect();
-        result.extend(level);
+        frontier.clear();
+        for area in level {
+            if seen.insert(area.id) {
+                frontier.push(area.id);
+                result.push(area);
+            }
+        }
     }
     Ok(result)
 }
