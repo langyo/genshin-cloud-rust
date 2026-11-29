@@ -26,15 +26,11 @@ set lists
 # template below; declaring them here as well makes just refuse to parse the
 # file ("setting … is redefined") once `.just/` is staged.
 
-# Fallback definitions so this justfile parses on a fresh clone where the
-# staged .just/ recipes are absent (the import below is optional). The staged
-# template overrides these; both spellings resolve identically.
-python_cmd := if os_family() == "windows" {
-    if which("python") != "" { "python" } else { "python3" }
-} else {
-    if which("python3") != "" { "python3" } else { "python" }
-}
-_devtools := if which("celestia-devtools") != "" { "celestia-devtools" } else { python_cmd + " -m celestia_devtools" }
+# `python_cmd` / `_devtools` also come from the shared template: a local copy
+# is a second definition, which just rejects outright ("variable … has
+# multiple definitions"). The recipes below therefore spell the interpreter out
+# per call site instead of depending on a shared variable, so they keep working
+# on a fresh clone where `.just/` has not been staged yet.
 
 # Shared celestia-devtools recipes — NOT in git. Stage with: just fetch.
 # `import?` silently skips when absent, so this justfile parses pre-fetch.
@@ -50,17 +46,19 @@ default:
 
 # Initialize the development environment (devtools + cargo fetch + hooks).
 # `just ensure` installs celestia-devtools when missing (pip), so a fresh
-# clone needs nothing beyond python + cargo.
+# clone needs nothing beyond python + cargo — and the command below is
+# available once `ensure` has run, which is why no `python -m` fallback (or
+# shared `_devtools` variable) is needed here.
 init:
     just ensure
-    {{ _devtools }} init
+    celestia-devtools init
     cargo fetch
-    {{ _devtools }} hook install --force
+    celestia-devtools hook install --force
 
 # Install the celestia-devtools commit-msg hook (gitmoji convention).
 hooks:
     just ensure
-    {{ _devtools }} hook install --force
+    celestia-devtools hook install --force
 
 # ── build ────────────────────────────────────────────────────────────────────
 
@@ -104,7 +102,7 @@ test:
 # Prerequisites: a running backend + seeded regress_* accounts; the suite
 # self-skips unless REGRESSION_PASSWORD is exported. See tests/python/README.md.
 test-e2e:
-    {{ python_cmd }} tests/python/run_all.py
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} tests/python/run_all.py
 
 # ── bench ────────────────────────────────────────────────────────────────────
 
@@ -137,4 +135,4 @@ run *ARGS:
 #   just dev status       # check status
 #   just dev restart      # stop + start
 dev *ARGS='':
-    {{ python_cmd }} scripts/e2e/dev.py {{ARGS}}
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} scripts/e2e/dev.py {{ARGS}}
