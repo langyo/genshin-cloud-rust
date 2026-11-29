@@ -22,9 +22,9 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[C
 set unstable
 set lists
 
-# Repo definitions override the shared template's (imported above).
-set allow-duplicate-recipes
-set allow-duplicate-variables
+# `allow-duplicate-recipes` / `allow-duplicate-variables` come from the shared
+# template below; declaring them here as well makes just refuse to parse the
+# file ("setting … is redefined") once `.just/` is staged.
 
 # Fallback definitions so this justfile parses on a fresh clone where the
 # staged .just/ recipes are absent (the import below is optional). The staged
