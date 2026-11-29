@@ -1,6 +1,5 @@
 //! User invitation business logic — mirrors Java `SysUserInvitationService`.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use anyhow::Result;
@@ -20,7 +19,9 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{SysUserInvitationSmallVo, SysUserInvitationVo, wrapper::CommonResponse},
+    models::{
+        SysUserInvitationSmallVo, SysUserInvitationVo, audit_user_ids, wrapper::CommonResponse,
+    },
     types::{AccessPolicyList, InvitationSort, SystemUserRole},
 };
 
@@ -69,12 +70,16 @@ pub async fn do_list(
     let total = query.clone().count(db).await?;
     let offset = current.saturating_sub(1).saturating_mul(size);
     let items = query.limit(size).offset(offset).all(db).await?;
-    let creator_ids: HashSet<i64> = items.iter().filter_map(|inv| inv.creator_id).collect();
+    // Java SysUserInvitationController.listInvitation：对当前页记录各调一次
+    // appendUser（creatorId、updaterId）—— 前端邀请管理页按 users 显示创建者昵称。
+    let user_ids = audit_user_ids(&items, |inv| inv.creator_id, |inv| inv.updater_id);
     let record: Vec<SysUserInvitationVo> = items
         .into_iter()
         .map(|inv| SysUserInvitationVo {
+            version: inv.version,
             id: inv.id,
             create_time: inv.create_time.and_utc().timestamp_millis() as f64,
+            updater_id: inv.updater_id,
             update_time: inv
                 .update_time
                 .map(|t| t.and_utc().timestamp_millis() as f64),
@@ -87,7 +92,7 @@ pub async fn do_list(
         })
         .collect();
 
-    let users = crate::functions::api::sys_user_map(db, &creator_ids).await?;
+    let users = crate::functions::api::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
         "size": size as i64,

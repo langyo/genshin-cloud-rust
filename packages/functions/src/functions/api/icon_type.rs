@@ -13,7 +13,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        IconTypeAddRequest, IconTypeUpdateRequest,
+        IconTypeAddRequest, IconTypeUpdateRequest, audit_user_ids,
         icon_type::{IconTypeListRequest, IconTypeListResponse, IconTypeVO},
         wrapper::CommonResponse,
     },
@@ -131,12 +131,17 @@ pub async fn do_list(
         },
     }
 
+    // Java 侧没有 ORDER BY（PageAndTypeSearchDto：current=0、size=10）：不加
+    // 隐式排序，无参请求取到的行集才与 Java 一致。
     let total = query.clone().count(db).await? as i64;
     let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
+    let current = payload.page.current.unwrap_or(1).max(1);
     let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
 
     let items = query.limit(size).offset(offset).all(db).await?;
+    // Java IconTypeController.listIconType：对当前页记录各调一次 appendUser
+    //（creatorId、updaterId）。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
         arr.push(IconTypeVO {
@@ -148,18 +153,19 @@ pub async fn do_list(
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
             creator_id: it.creator_id,
             updater_id: it.updater_id,
-            del_flag: it.del_flag,
 
             name: it.name,
             parent_id: it.parent_id,
             is_final: it.is_final,
         });
     }
+    let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(IconTypeListResponse {
         total,
         size: size as i64,
         items: arr,
-    })))
+    }))
+    .with_users(users))
 }
 
 // 删除（Java deleteIconType：递归删除整棵子树 + 图标类型关联 + 父级 isFinal 重算）

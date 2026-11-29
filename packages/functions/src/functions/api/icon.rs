@@ -16,7 +16,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        IconAddRequest, IconListRequest, IconUpdateRequest,
+        IconAddRequest, IconListRequest, IconUpdateRequest, audit_user_ids,
         icon::{IconListResponse, IconVO},
         wrapper::CommonResponse,
     },
@@ -137,10 +137,13 @@ pub async fn do_list(
     if let Some(tag) = payload.tag {
         query = query.filter(icon_model::Column::Tag.like(format!("%{}%", escape_like(&tag))));
     }
-    // 按图标分类（icon_type_link）过滤：icon_id IN (SELECT icon_id FROM icon_type_link WHERE type_id IN ...)
-    // typeIdList 有值时恒执行过滤：空命中集也必须过滤（返回空页），
-    // 否则 `!icon_ids.is_empty()` 守卫会丢弃过滤条件而返回全量数据。
-    if let Some(type_ids) = payload.type_id_list {
+    // 按图标分类（icon_type_link）过滤，同 Java `IconMapper.selectPageIcon`：
+    // `typeIdList` 为 null **或空列表**都不联表、不过滤；非空时按分类过滤
+    //（icon_id IN (SELECT icon_id FROM icon_type_link WHERE type_id IN ...)），
+    // 且空命中集仍返回空页（不能因为结果为空就丢掉过滤条件回落成全量）。
+    if let Some(type_ids) = payload.type_id_list
+        && !type_ids.is_empty()
+    {
         let icon_ids: Vec<i64> = icon_type_link_model::Entity::find_safety()
             .filter(icon_type_link_model::Column::TypeId.is_in(type_ids))
             .all(&db.pg_conn)
@@ -153,26 +156,28 @@ pub async fn do_list(
 
     let total = query.clone().count(&db.pg_conn).await?;
 
-    let mut select = query;
-    if let Some(current) = payload.page.current
-        && let Some(size) = payload.page.size
-    {
-        let size = size.min(200);
-        let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
-        select = select.limit(size as u64).offset(offset);
-    }
+    // 分页（Java IconSearchDto：current=0、size=10）：分页参数缺省即取第 1 页
+    // 10 条。此前仅当 current 与 size 同时给出才分页 —— body 为空会返回全量
+    // 图标，却仍标 `size: 10`。Java 侧没有 ORDER BY，这里同样不加隐式排序，
+    // 无参请求取到的行集才与 Java 一致。
+    let current = payload.page.current.unwrap_or(1).max(1);
+    let size = payload.page.size.unwrap_or(10).min(200);
+    let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
 
-    let items = select.all(&db.pg_conn).await?;
+    let items = query
+        .limit(size as u64)
+        .offset(offset)
+        .all(&db.pg_conn)
+        .await?;
     let type_map = icon_type_map(&db.pg_conn).await?;
     let mut arr = Vec::with_capacity(items.len());
     for it in &items {
         arr.push(icon_to_vo(it, &type_map));
     }
-    // 前端图标管理页读取信封 users 显示创建者昵称（与 marker/history 一致）。
-    let creator_ids: std::collections::HashSet<i64> =
-        items.iter().filter_map(|it| it.creator_id).collect();
-    let users = super::sys_user_map(&db.pg_conn, &creator_ids).await?;
-    let size = payload.page.size.unwrap_or(10).min(200);
+    // Java IconController.listIcon：对当前页记录各调一次 appendUser（creatorId、
+    // updaterId）—— 前端图标管理页按 users 显示创建者昵称。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
+    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
     let resp = IconListResponse {
         total: total as i64,
         size: size as i64,
@@ -192,7 +197,14 @@ pub async fn do_get_single(
         .await?;
     let item = item.ok_or_else(|| DomainError::Business("Icon not found".into()))?;
     let type_map = icon_type_map(&db.pg_conn).await?;
-    Ok(CommonResponse::new(Ok(icon_to_vo(&item, &type_map))))
+    // Java IconController.getIcon 同样追加 users（该图标的创建者与最后编辑者）。
+    let user_ids = audit_user_ids(
+        std::slice::from_ref(&item),
+        |it| it.creator_id,
+        |it| it.updater_id,
+    );
+    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    Ok(CommonResponse::new(Ok(icon_to_vo(&item, &type_map))).with_users(users))
 }
 
 // 删除（软删除）

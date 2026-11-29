@@ -143,7 +143,6 @@ fn history_content_snapshot_passthrough() {
         update_time: None,
         creator_id: Some(46),
         updater_id: None,
-        del_flag: false,
         md5: Some("0123456789abcdef0123456789abcdef".into()),
         ipv4: None,
         t_id: 49232,
@@ -167,6 +166,31 @@ fn history_content_snapshot_passthrough() {
     assert_eq!(json["tid"], 49232, "t_id serializes as `tid`");
     assert_eq!(json["type"], 4, "historyType serializes as numeric `type`");
     assert_eq!(json["editType"], 2);
+    // Java `HistoryVo` field set — no `delFlag` on the wire.
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "content",
+            "createTime",
+            "creatorId",
+            "editType",
+            "id",
+            "ipv4",
+            "md5",
+            "tid",
+            "type",
+            "updateTime",
+            "updaterId",
+            "version",
+        ]
+    );
 
     let back: HistoryItemVO = serde_json::from_value(json).expect("deserialize HistoryItemVO");
     assert_eq!(back.content, SNAPSHOT);

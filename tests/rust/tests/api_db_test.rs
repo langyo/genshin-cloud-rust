@@ -1157,7 +1157,15 @@ async fn area_and_item_doc_business_assertions() {
     .data
     .expect("list ok");
     assert_eq!(list.total, 2, "two common items linked");
-    let names: Vec<&str> = list.items.iter().map(|i| i.item.name.as_str()).collect();
+    // Java ItemAreaPublicVo: `itemId` names the item (`id` is the link row —
+    // the mock-backed response_envelope test pins that mapping; here the two
+    // id sequences overlap numerically, so only itemId is asserted).
+    let item_ids: Vec<i64> = list.items.iter().map(|i| i.item_id).collect();
+    assert!(
+        item_ids.contains(&item_a) && item_ids.contains(&item_c),
+        "records are keyed by itemId, got {item_ids:?}"
+    );
+    let names: Vec<&str> = list.items.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"紫晶矿") && names.contains(&"日落果"));
     // The item table itself must be untouched by the add (no new rows created).
     let item_rows = item_model::Entity::find_safety()
@@ -1205,7 +1213,7 @@ async fn area_and_item_doc_business_assertions() {
     .data
     .expect("list ok");
     assert_eq!(list.total, 1, "delete must drop the link");
-    assert_eq!(list.items[0].item.id, item_c, "the surviving item is c");
+    assert_eq!(list.items[0].item_id, item_c, "the surviving item is c");
     assert_eq!(
         item_model::Entity::find_safety_by_id(item_a)
             .one(db)

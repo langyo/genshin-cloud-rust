@@ -181,7 +181,8 @@ pub struct ItemListRequest {
     pub page: Pagination,
 }
 
-/// 物品返回值 VO
+/// 物品返回值 VO（Java `ItemVo` 的字段集；Java VO 与前端契约都没有 `iconTag`，
+/// 旧 Rust 实现多出的该字段不再下发）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemVO {
@@ -196,7 +197,6 @@ pub struct ItemVO {
     pub default_refresh_time: i64,
     pub default_content: Option<String>,
     pub default_count: i32,
-    pub icon_tag: Option<String>,
     /// 图标 ID（远程 schema 列）
     pub icon_id: i64,
     pub icon_style_type: crate::types::IconStyleType,
@@ -210,9 +210,10 @@ pub struct ItemVO {
     /// 点位数量（`marker_item_link` 计数），Java `ItemVo.count`
     #[serde(default)]
     pub count: Option<i64>,
-    /// 点位数量分组（Java `ItemVo.countSplit`；暂未实现，恒为 null）
+    /// 点位数量分组，Java `ItemVo.countSplit`（`Map<Integer, Integer>`，字段
+    /// 初始化为空 map —— Java 恒输出 `{}` 而非 null；分组统计口径尚未实现）
     #[serde(default)]
-    pub count_split: Option<serde_json::Value>,
+    pub count_split: std::collections::BTreeMap<i64, i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,15 +226,43 @@ pub struct ItemListResponse {
     pub items: Vec<ItemVO>,
 }
 
-/// 公用物品 VO（`item_common` 列表）：ItemVO + itemId。
-/// 前端按 `itemId` 关联/操作公用物品，而 ItemVO 主键是 `id`。
+/// 公用物品 VO（Java `ItemAreaPublicVo`，`item_common` 列表 `record[]` 的
+/// 元素）。前端按 `itemId` 关联/操作公用物品。
+///
+/// 审计字段按 Java `ItemAreaPublicDto.withItemDto` 的合成口径：
+/// - `id` / `version` / `updaterId` / `updateTime` 取**关联行**
+///   （`item_area_public`，`id` 不是物品 ID）；
+/// - `creatorId` / `createTime` 取物品行（为空才回退关联行）；
+/// - Java VO 没有 `count` / `countSplit` / `iconTag`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemAreaPublicVo {
-    /// 物品 ID（与 ItemVO.id 一致）
+    /// 乐观锁（关联行）
+    pub version: i64,
+    /// 关联行 ID（`item_area_public.id`；物品 ID 见 `itemId`）
+    pub id: i64,
+    pub creator_id: Option<i64>,
+    pub create_time: f64,
+    /// 更新人（关联行）
+    pub updater_id: Option<i64>,
+    /// 更新时间（关联行）
+    pub update_time: Option<f64>,
+    /// 物品 ID
     pub item_id: i64,
-    #[serde(flatten)]
-    pub item: ItemVO,
+    pub name: String,
+    pub area_id: i64,
+    pub default_refresh_time: i64,
+    pub default_content: Option<String>,
+    pub default_count: i32,
+    /// 图标 ID
+    pub icon_id: i64,
+    pub icon_style_type: crate::types::IconStyleType,
+    pub hidden_flag: crate::types::HiddenFlag,
+    pub sort_index: i32,
+    pub special_flag: Option<i64>,
+    /// 所属物品类型（`item_type_link`）
+    #[serde(default)]
+    pub type_id_list: Vec<i64>,
 }
 
 /// 公用物品列表响应

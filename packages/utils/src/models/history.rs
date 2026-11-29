@@ -38,7 +38,11 @@ pub struct HistoryListRequest {
     pub page: Pagination,
 }
 
-/// 单条历史记录 VO
+/// 单条历史记录 VO（Java `HistoryVo` 的字段集：审计四字段 + `version`、
+/// `content`/`md5`、`tid`/`type`/`ipv4`/`editType`）。
+///
+/// Java VO 没有 `delFlag`（实体上该字段带 `@JsonIgnore`，列表查询本身也只取
+/// 未删除的行），这里不再下发。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItemVO {
@@ -48,7 +52,6 @@ pub struct HistoryItemVO {
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
-    pub del_flag: bool,
 
     /// MD5
     pub md5: Option<String>,

@@ -14,7 +14,7 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{CommonResponse, Pagination, SysUserVO},
+    models::{CommonResponse, Pagination, SysUserListVo, SysUserVO},
     text::escape_like,
     types::{AccessPolicyItemEnum, SystemUserRole, UserSort},
 };
@@ -406,7 +406,22 @@ pub async fn do_list(
     let total = query.clone().count(db).await?;
     let items = query.limit(size).offset(offset).all(db).await?;
 
-    let vos: Vec<SysUserVO> = items.into_iter().map(Into::into).collect();
+    // 记录形态 = Java `SysUserVo` 全字段（含 version / updaterId / updateTime）。
+    // Java `SysUserController.getUserList` 不追加 `users`。
+    let vos: Vec<SysUserListVo> = items
+        .into_iter()
+        .map(|m| {
+            let update_time = m.update_time;
+            let updater_id = m.updater_id;
+            let version = m.version;
+            SysUserListVo {
+                user: m.into(),
+                version,
+                updater_id,
+                update_time: update_time.map(|dt| dt.and_utc().timestamp_millis() as f64),
+            }
+        })
+        .collect();
     Ok(CommonResponse::new(Ok(
         serde_json::json!({"total": total, "size": size as i64, "record": vos}),
     )))

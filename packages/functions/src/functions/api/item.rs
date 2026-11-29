@@ -19,10 +19,8 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        item::{
-            ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemSort, ItemUpdateData, ItemVO,
-        },
-        wrapper::CommonResponse,
+        ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemSort, ItemUpdateData, ItemVO,
+        audit_user_ids, wrapper::CommonResponse,
     },
     text::escape_like,
 };
@@ -52,11 +50,12 @@ pub(crate) async fn marker_count_map(
     Ok(map)
 }
 
-pub(crate) fn item_to_vo(
+/// 实体行 → `ItemVO`（Java `ItemVo` 字段集），`/api/item` 列表与按 ID 查询
+/// 共用。`count` / `typeIdList` 取 Java `listItemById` 的口径：未统计、无
+/// 类型关联即 `null` / `[]`；`listItem` 调用点再把 `count` 填成实际关联数。
+pub(crate) fn item_to_wire_vo(
     it: &item_model::Model,
     type_map: &std::collections::HashMap<i64, Vec<i64>>,
-    icon_tag_map: &std::collections::HashMap<i64, String>,
-    count_map: &std::collections::HashMap<i64, i64>,
 ) -> ItemVO {
     ItemVO {
         version: it.version,
@@ -72,16 +71,30 @@ pub(crate) fn item_to_vo(
         default_refresh_time: it.default_refresh_time,
         default_content: it.default_content.clone(),
         default_count: it.default_count,
-        icon_tag: Some(icon_tag_map.get(&it.icon_id).cloned().unwrap_or_default()),
         icon_id: it.icon_id,
         icon_style_type: it.icon_style_type,
         hidden_flag: it.hidden_flag,
         sort_index: it.sort_index,
         special_flag: it.special_flag.map(|v| v as i64),
         type_id_list: type_map.get(&it.id).cloned().unwrap_or_default(),
-        count: count_map.get(&it.id).copied(),
-        count_split: None,
+        count: None,
+        count_split: Default::default(),
     }
+}
+
+/// `item_doc` 归档页的 VO 组装入口：在 [`item_to_wire_vo`] 之上带 `count`。
+///
+/// `icon_tag_map` 是历史参数：`ItemVO` 去掉非契约字段 `iconTag` 后它不再参与
+/// 输出，保留该参数只为兼容 `item_doc` 的调用点。
+pub(crate) fn item_to_vo(
+    it: &item_model::Model,
+    type_map: &std::collections::HashMap<i64, Vec<i64>>,
+    _icon_tag_map: &std::collections::HashMap<i64, String>,
+    count_map: &std::collections::HashMap<i64, i64>,
+) -> ItemVO {
+    let mut vo = item_to_wire_vo(it, type_map);
+    vo.count = count_map.get(&it.id).copied();
+    vo
 }
 
 // 批量更新物品（支持单条或多条）
@@ -280,55 +293,81 @@ pub async fn do_get_list(
             query = query.filter(Expr::col(item_model::Column::SpecialFlag).bit_and(sf).ne(0));
         }
     }
-    if let Some(type_list) = payload.type_id_list {
-        // 与 link 表联表以按类型进行筛选。
-        // typeIdList 有值时恒执行过滤：空命中集也必须过滤（返回空页），
-        // 否则 `!item_ids.is_empty()` 守卫会丢弃过滤条件而返回全量数据。
-        let ids = link_model::Entity::find_safety()
-            .filter(link_model::Column::TypeId.is_in(type_list))
-            .all(db)
-            .await?;
-        let item_ids: Vec<i64> = ids.into_iter().map(|l| l.item_id).collect();
-        query = query.filter(item_model::Column::Id.is_in(item_ids));
+    // 类型过滤同 Java `ItemMapper.selectPageItem`：
+    match payload.type_id_list {
+        // `typeIdList == null`：不联表、不过滤。
+        None => {},
+        // 空列表：Java 仍然 `LEFT JOIN item_type_link` 并要求 `itl.del_flag = false`
+        //（`IN (...)` 只在 size > 0 时追加）—— 即「至少有一条有效类型关联的
+        // 物品」。前端未选类型时提交的就是 `[]`，此前被当成空命中集而返回空页。
+        // 这里是全部有效关联，用子查询而不是 IN 列表，避免参数数量失控。
+        Some(type_list) if type_list.is_empty() => {
+            let live_links = sea_orm::sea_query::Query::select()
+                .column(link_model::Column::ItemId)
+                .from(link_model::Entity)
+                .and_where(link_model::Column::DelFlag.eq(false))
+                .to_owned();
+            query = query.filter(item_model::Column::Id.in_subquery(live_links));
+        },
+        // 非空：按类型过滤。命中集为空时必须返回空页（不能因为结果为空就丢掉
+        // 过滤条件回落成全量）—— 这是 #104/#106 定下的约定，保持不变。
+        Some(type_list) => {
+            let ids = link_model::Entity::find_safety()
+                .filter(link_model::Column::TypeId.is_in(type_list))
+                .all(db)
+                .await?;
+            let item_ids: Vec<i64> = ids.into_iter().map(|l| l.item_id).collect();
+            query = query.filter(item_model::Column::Id.is_in(item_ids));
+        },
     }
 
-    // sortIndex 排序（前端恒传 "sortIndex-"；取首个排序条件）
+    let total = query.clone().count(db).await?;
+
+    // 排序（Java ItemMapper.selectPageItem）：请求的排序键在前，恒以 `id ASC`
+    // 收尾作稳定键；未给 sort 时即 `ORDER BY id ASC`。此前未给 sort 时没有
+    // ORDER BY（行序随物理存储漂移），且缺 id 兜底键 —— 同 sort_index 的物品
+    // 翻页时会重复或丢失。
+    let mut select = query;
     if let Some(sorts) = payload.sort
         && let Some(sort) = sorts.first()
     {
-        query = match sort {
+        select = match sort {
             ItemSort::SortIndexDesc => {
-                query.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
+                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
             },
             ItemSort::SortIndexAsc => {
-                query.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc)
+                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc)
             },
         };
     }
+    select = select.order_by(item_model::Column::Id, sea_orm::Order::Asc);
 
     let size_raw = payload.page.size.unwrap_or(10);
     let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload.page.current.unwrap_or(1);
+    // `ExprTrait` 在本模块处于作用域内，`Ord::max` 需显式消歧。
+    let current = Ord::max(payload.page.current.unwrap_or(1), 1);
     let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
 
-    let total = query.clone().count(db).await?;
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = select.limit(size).offset(offset).all(db).await?;
     let type_map = type_id_map(db).await?;
     let count_map = marker_count_map(db).await?;
     let mut arr = Vec::with_capacity(items.len());
     for it in &items {
-        arr.push(item_to_vo(it, &type_map, &icon_tag_map, &count_map));
+        let mut vo = item_to_wire_vo(it, &type_map);
+        // Java listItem：withCount(markerItemLinkCount.getOrDefault(id, 0))
+        // —— 无点位关联即 0，不是 null。
+        vo.count = Some(count_map.get(&it.id).copied().unwrap_or(0));
+        arr.push(vo);
     }
     let resp = ItemListResponse {
         total: total as i64,
         size: size as i64,
         items: arr,
     };
-    // 前端物品管理页读取信封 users 显示创建者昵称（与 marker/history 一致）。
-    let creator_ids: std::collections::HashSet<i64> =
-        items.iter().filter_map(|it| it.creator_id).collect();
-    let users = super::sys_user_map(db, &creator_ids).await?;
+    // Java ItemController.listItemIdByType：对当前页记录各调一次 appendUser
+    //（creatorId、updaterId）—— 前端物品管理页按 users 显示创建者昵称。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
+    let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(resp)).with_users(users))
 }
 
@@ -426,23 +465,25 @@ pub async fn do_get_list_by_id(
         }
     }
     let db = &db.pg_conn;
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     // 可见性：不可见 flag 的物品对调用者如同不存在。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
-    let items = item_model::Entity::find_safety()
+    let mut items = item_model::Entity::find_safety()
         .filter(item_model::Column::Id.is_in(payload))
         .filter(item_model::Column::HiddenFlag.is_in(allowed))
         .all(db)
         .await?;
+    // Java listItemById：结果按 sortIndex 倒序（稳定排序）；`count` 不统计
+    //（恒为 null），所以这里不需要扫 marker_item_link。
+    items.sort_by_key(|it| std::cmp::Reverse(it.sort_index));
     let type_map = type_id_map(db).await?;
-    let count_map = marker_count_map(db).await?;
     let mut arr = Vec::with_capacity(items.len());
-    let creator_ids: std::collections::HashSet<i64> =
-        items.iter().filter_map(|it| it.creator_id).collect();
     for it in &items {
-        arr.push(item_to_vo(it, &type_map, &icon_tag_map, &count_map));
+        arr.push(item_to_wire_vo(it, &type_map));
     }
-    let users = super::sys_user_map(db, &creator_ids).await?;
+    // Java ItemController.listItemById：对结果各调一次 appendUser（creatorId、
+    // updaterId）—— 前端点位弹窗按 users 解析物品作者。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
+    let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 

@@ -4,8 +4,6 @@ use chrono::{TimeZone, Utc};
 
 use sea_orm::{QueryOrder, QuerySelect, prelude::*};
 
-use std::collections::HashSet;
-
 use _database::DatabaseConnectionMap;
 use _database::models::common::history as history_model;
 use _utils::db_operations::SafeEntityTrait;
@@ -13,8 +11,8 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        history::HistoryItemVO, history::HistoryListRequest, history::HistoryListResponse,
-        wrapper::CommonResponse,
+        audit_user_ids, history::HistoryItemVO, history::HistoryListRequest,
+        history::HistoryListResponse, wrapper::CommonResponse,
     },
 };
 
@@ -105,7 +103,9 @@ pub async fn do_get_list(
         query = query.filter(history_model::Column::TId.is_in(ids));
     }
 
-    // 排序
+    // 排序（Java HistoryService.listPage → PgsqlUtils.sortWrapper）：只应用
+    // 请求给出的排序键；未给出时 Java 没有 ORDER BY，这里同样不加隐式排序
+    // —— 否则无参请求取到的行集与 Java 不同，users 的 key 也随之不同。
     if let Some(sorts) = payload.sort {
         for s in sorts {
             match s {
@@ -117,23 +117,24 @@ pub async fn do_get_list(
                 },
             }
         }
-    } else {
-        query = query.order_by_desc(history_model::Column::UpdateTime);
     }
 
     // 统计总数
     let total = query.clone().count(&db.pg_conn).await?;
 
-    // 分页（apply a default limit when page params are missing to avoid
-    // loading the entire history table — it can have 400K+ rows)
+    // 分页（Java HistorySearchDto 继承 PageSearchDto：current=0、size=10）：
+    // 未传分页参数即取第 1 页 10 条 —— 同时避免无参请求把 40 万行以上的
+    // history 表整表读出。size 上限 200 为 Rust 侧的资源保护。
     let mut select = query;
-    let current = payload.page.current.unwrap_or(1);
-    let size = payload.page.size.unwrap_or(20).min(200);
+    let current = payload.page.current.unwrap_or(1).max(1);
+    let size = payload.page.size.unwrap_or(10).min(200);
     let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
     select = select.limit(size as u64).offset(offset);
 
     let items = select.all(&db.pg_conn).await?;
-    let creator_ids: HashSet<i64> = items.iter().filter_map(|it| it.creator_id).collect();
+    // Java HistoryController：对当前页记录各调一次 appendUser（creatorId、
+    // updaterId）—— users 同时覆盖创建者与最后编辑者。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
         arr.push(HistoryItemVO {
@@ -145,7 +146,6 @@ pub async fn do_get_list(
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
             creator_id: it.creator_id,
             updater_id: it.updater_id,
-            del_flag: it.del_flag,
             md5: it.md5,
             ipv4: it.ipv4,
             t_id: it.t_id,
@@ -155,7 +155,7 @@ pub async fn do_get_list(
         });
     }
 
-    let users = super::sys_user_map(&db.pg_conn, &creator_ids).await?;
+    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
     Ok(CommonResponse::new(Ok(HistoryListResponse {
         total: total as usize,
         size: size as usize,

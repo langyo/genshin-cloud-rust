@@ -103,6 +103,15 @@ path = "tests/jwks_rotation_test.rs"
 name = "wire_format"
 path = "tests/wire_format_test.rs"
 
+# Response-envelope wire tests. No DB: every list function of the envelope
+# domains (history / icon / icon_type / item / item_common / notice / user /
+# invitation) is driven against a scripted sea-orm `MockDatabase`, asserting
+# the Java `R` envelope (message "成功", `users` dictionary) and the
+# `PageListVo { record, total, size }` shape of a body-less request.
+[[test]]
+name = "response_envelope"
+path = "tests/response_envelope_test.rs"
+
 # Redis second-level BinaryMD5 cache test. Same GCS_TEST_DB gate plus a
 # reachable Redis (backend's redis_conn must be Some). Skips when either is
 # missing; CI's `integration` job provisions Postgres + Redis, so it runs

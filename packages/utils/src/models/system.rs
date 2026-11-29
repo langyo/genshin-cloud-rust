@@ -10,7 +10,52 @@ pub struct SysRoleVo {
     pub id: i64,
     pub name: String,
     pub code: String,
-    pub sort: i64,
+    /// 角色层级。Java `SysRoleController` 以 `CglibUtil.copy(RoleEnum → SysRoleVo)`
+    /// 组装 VO，cglib BeanCopier 不拷贝 `int → Integer` 的属性，所以线上这个
+    /// 字段**恒为 `null`**（键存在）；列表本身已按层级排好。前端排序把缺省
+    /// 值当 0 处理，`null` 不改变顺序。
+    pub sort: Option<i64>,
+}
+
+/// 用户精简 VO（Java `SysUserSmallVo`）：响应信封 `users` 的值形态，以用户
+/// id 为 key（前端 `Record<string, SysUserSmallVo>`）。
+///
+/// 六个字符串字段**恒在**（Java Jackson 默认输出 null），**没有 id 字段**
+/// —— key 即用户 id。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SysUserSmallVo {
+    /// 用户名
+    pub username: Option<String>,
+    /// 昵称
+    pub nickname: Option<String>,
+    /// QQ
+    pub qq: Option<String>,
+    /// 手机号
+    pub phone: Option<String>,
+    /// 头像链接
+    pub logo: Option<String>,
+    /// 备注
+    pub remark: Option<String>,
+}
+
+/// 用户列表记录（`POST /system/user/info/userList` 的 `record[]`，Java
+/// `SysUserVo` 的完整字段集）。
+///
+/// [`SysUserVO`] 同时是 JWT / Redis 会话缓存的载荷，不能为了列表给它加
+/// 字段；列表 VO 以 flatten 承载它，再补 Java 有、缓存载荷不需要的审计
+/// 三字段（前端用户表的「修改时间」列读 `updateTime`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SysUserListVo {
+    #[serde(flatten)]
+    pub user: SysUserVO,
+    /// 乐观锁
+    pub version: i64,
+    /// 更新人
+    pub updater_id: Option<i64>,
+    /// 更新时间（毫秒时间戳，Java `Timestamp` 的 `NUMBER_INT` 形态）
+    pub update_time: Option<f64>,
 }
 
 /// `roleId` 按 Java 契约序列化为**数字**（前端 `roleMap.get(roleId)` 用数字 id 匹配）。
@@ -163,14 +208,18 @@ pub struct SysActionLogVo {
     pub extra_data: Option<serde_json::Value>,
 }
 
-/// 用户邀请 VO（对齐前端 `SysUserInvitationVo`；时间字段为毫秒时间戳）
+/// 用户邀请 VO（Java `SysUserInvitationVo` 的字段集；时间字段为毫秒时间戳）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SysUserInvitationVo {
+    /// 乐观锁
+    pub version: i64,
     /// ID
     pub id: i64,
     /// 创建时间
     pub create_time: f64,
+    /// 更新人 ID
+    pub updater_id: Option<i64>,
     /// 更新时间
     pub update_time: Option<f64>,
     /// 创建人 ID
@@ -196,4 +245,111 @@ pub struct SysUserInvitationSmallVo {
     pub code: String,
     /// 用户名
     pub username: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_vo() -> SysUserVO {
+        SysUserVO {
+            id: 7,
+            username: "yuanshen".into(),
+            nickname: Some("空荧".into()),
+            qq: None,
+            phone: None,
+            logo: None,
+            role_id: SystemUserRole::MapUser,
+            access_policy: Default::default(),
+            remark: None,
+        }
+    }
+
+    /// 对象的键集（字典序）。`serde_json::Value` 的 Map 不保证插入序，所以只
+    /// 断言键集而不断言顺序；线上字节序由结构体字段序决定。
+    fn sorted_keys(wire: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Java `SysUserSmallVo`：恰好六个字符串字段，null 原样输出，没有 id。
+    #[test]
+    fn small_vo_wire_is_the_java_six_field_shape() {
+        let wire = serde_json::to_value(SysUserSmallVo {
+            username: Some("yuanshen".into()),
+            nickname: Some("空荧".into()),
+            ..Default::default()
+        })
+        .expect("serialize small vo");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "username": "yuanshen",
+                "nickname": "空荧",
+                "qq": null,
+                "phone": null,
+                "logo": null,
+                "remark": null,
+            })
+        );
+        assert_eq!(
+            sorted_keys(&wire),
+            ["logo", "nickname", "phone", "qq", "remark", "username"]
+        );
+    }
+
+    /// 用户列表记录 = `SysUserVO` 的字段 + 审计三字段（Java `SysUserVo`）。
+    #[test]
+    fn list_vo_carries_the_java_audit_fields() {
+        let wire = serde_json::to_value(SysUserListVo {
+            user: user_vo(),
+            version: 3,
+            updater_id: Some(1),
+            update_time: Some(1_699_999_999_999.0),
+        })
+        .expect("serialize list vo");
+        assert_eq!(
+            sorted_keys(&wire),
+            [
+                "accessPolicy",
+                "id",
+                "logo",
+                "nickname",
+                "phone",
+                "qq",
+                "remark",
+                "roleId",
+                "updateTime",
+                "updaterId",
+                "username",
+                "version",
+            ]
+        );
+        assert_eq!(wire["roleId"], 4);
+        assert_eq!(wire["version"], 3);
+        assert_eq!(wire["updaterId"], 1);
+        assert_eq!(wire["updateTime"], 1_699_999_999_999.0);
+    }
+
+    /// 角色列表的 `sort` 恒为 `null`（键在），其余三字段照常。
+    #[test]
+    fn role_vo_serializes_sort_as_null() {
+        let wire = serde_json::to_value(SysRoleVo {
+            id: 0,
+            name: "系统管理员".into(),
+            code: "ADMIN".into(),
+            sort: None,
+        })
+        .expect("serialize role vo");
+        assert_eq!(
+            wire,
+            serde_json::json!({"id": 0, "name": "系统管理员", "code": "ADMIN", "sort": null})
+        );
+    }
 }
