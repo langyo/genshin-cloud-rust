@@ -68,7 +68,7 @@ server {
 
 ## 五、OAuth 客户端行（全新库必做）
 
-`/oauth/token` 的每一类 grant（登录、刷新、client_credentials）都先校验
+`/oauth/token` 的每一类 grant（登录、刷新、`client_credentials`）都先校验
 **OAuth 客户端**凭据，对照 `oauth_client_details` 表（对齐 Java
 `clients.withClientDetails(...)`）。与 Java 共用的线上库里这张表已存在、行由
 Java 侧维护——此时什么都不用做。表缺失或没有可用客户端行时，**所有登录一律
@@ -82,9 +82,9 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
    cargo run --bin init_db -- --check   # 可选：漂移检测（只读）
    ```
 
-2. **写入客户端行**：`client_id` / `client_secret` 必须与前端构建时的
+1. **写入客户端行**：`client_id` / `client_secret` 必须与前端构建时的
    `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致。密钥按 Spring
-   委托式 PasswordEncoder 编码，生产建议 `{bcrypt}`：
+   委托式 `PasswordEncoder` 编码，生产建议 `{bcrypt}`：
 
    ```bash
    # 生成 bcrypt 哈希（$2a$ / $2b$ / $2y$ 均可）
@@ -105,7 +105,7 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
    `authorized_grant_types` 须包含实际使用的 grant；不在列表里的 grant 返回 400
    `unauthorized_client`。`{noop}<明文>` 也受支持，仅限一次性环境。
 
-3. **上线前自查**（与 Java 共用库时同样建议做）：本后端只认 `{noop}` 与
+1. **上线前自查**（与 Java 共用库时同样建议做）：本后端只认 `{noop}` 与
    `{bcrypt}` 两种前缀，其它前缀（如 `{sha256}`）或无前缀的行会被判为无效
    客户端。下面的查询只看前缀，不输出密钥：
 

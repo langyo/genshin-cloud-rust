@@ -87,22 +87,26 @@ socket.io-client 换成原生 `WebSocket` + 本文的 token 约定是受控改�
 ## 2026-10-23 决策
 
 - **最终决策：socket.io 兼容模式（路径 2）**——维护者已确认：Rust 后端补
+
 socket.io 兼容端点（含握手鉴权），前端保持 socket.io-client，不再迁移裸 WS。
 本节取代上文「建议」（推荐路径 1）与 2026-10-22 更新中「取舍仍开放」的表述。
 
 - 已按路径 1 准备的前端迁移（`map_register_v3` PR #168，裸 WS + `?token=` +
+
 Ping/Pong，含 15 个单测）已撤回关闭，代码保留在 fork 分支
 `feat/raw-ws-client` 备查。
 
 ## 2026-10-23 实现落地（#155）
 
 - Rust 后端经 `socketioxide`（协议 v5 / EIO=4，开箱支持 `socket.io-client`
+
 4.x）在 `WS_SOCKETIO_PATH`（默认 `/socket.io`）提供 Socket.IO 兼容通道：
 鉴权与裸 WS 同规则（`WS_AUTH_REQUIRED` / token 双通道 / 主体一致性）；事件
 以 `message` 事件、字符串载荷（`W<T>` 信封 JSON）推送；`rttcheck` 按 Java
 语义回显时间戳；裸 WS `/ws/{userId}` 保留作过渡。
 
 - 前端跟进（一行）：socket.io 连接 query 附带 `token`；未附带期间部署侧可
+
 设 `WS_AUTH_REQUIRED=false`（Java 网关 pass-filter 等价）。裸 `/ws` 端点与
 `WS_AUTH_REQUIRED` 逃生阀在新通道稳定后再决定去留。
 
@@ -115,20 +119,24 @@ Ping/Pong，含 15 个单测）已撤回关闭，代码保留在 fork 分支
 501 Not Implemented）。本节取代「2026-10-23 实现落地」中的默认路径。
 
 - **Java 侧事实**：`application-base.yml` → `socketio.context: /ws`；网关
+
 路由 `Path=/ws,/ws/**` → `lb:ws://api-ws`；`SocketIOConfiguration` 在握手
 缺 `userId` URL 参数时断开，并实现 `rttcheck`。
 
 - **前端连接形态**：`io(origin, { path: '/ws', query: { userId },
+
 transports: ['websocket'] })`（socket.io-client 4.x），即 engine.io 请求
 `/ws/?EIO=4&transport=websocket&userId=…`；`VITE_WS_BASE` 以 `/ws` 结尾。
 
 - **新默认**：`WS_SOCKETIO_PATH` 的默认值由 `/socket.io` 改为 `/ws`（未设置
+
 或空白即默认；规整为以 `/` 开头、不以 `/` 结尾；至少一个路径段且不含
 `?` / `#` / 空白，否则启动报错；生效路径在启动日志中打印为
 `Socket.IO context path: …`）。**恢复旧默认**：设 `WS_SOCKETIO_PATH=/socket.io`
 ——仍使用旧路径的部署在升级时显式设置即可，客户端无需改动。
 
 - **与裸端点的共存**：socketioxide 自身只按路径前缀分流，直接挂在 `/ws`
+
 会把 `GET /ws/{userId}` 一并吞掉。因此在 Socket.IO 层外侧加了一个按请求
 分流的上下文层（`routes/socketio.rs`，判定是纯函数 `target`）：
 
@@ -143,11 +151,13 @@ transports: ['websocket'] })`（socket.io-client 4.x），即 engine.io 请求
      路径段判定，`/wsfoo` 不属于 `/ws`）。
 
 - **`GET /ws/` 裸探测**（报告场景 `ws.endpoint.probe`）：上下文本体即
+
 engine.io 端点，不带 engine.io 参数的探测由 engine.io 应答 **400 + JSON**
 （`{"code":"0","message":"Transport unknown"}`）——与 Java 对同一探测的
 400 + JSON 一致，不落入未知路由的兜底响应。
 
 - **握手鉴权不放宽（有意偏离）**：通道换了路径，鉴权规则与 2026-10-23 决策
+
 完全相同——`WS_AUTH_REQUIRED` 默认开启，token 经握手 URL 的 `?token=` 或
 `Authorization: Bearer` 头传入，必须与 `userId` 一致，匿名身份拒绝，失败
 一律断开。报告场景 `ws.handshake.without-token`（Java 经网关 pass-filter
@@ -157,12 +167,14 @@ socket.io 的 CONNECT 确认先于应用层鉴权（与 Java 的 connect listene
 断开同理），被拒的身份收不到任何推送。
 
 - **分层位置（未变）**：上下文层由组合根（`main`）经 `routes::socketio_layer`
+
 包在 `router()` 外侧，engine.io 应答（101 升级、轮询、400 探测）不经过
 路由内的 60 秒超时、CORS、安全响应头与访问日志层——与此前 `/socket.io`
 的部署行为相同。WebSocket 传输不受 CORS 约束；若将来要启用跨域轮询，需把
 该层移入路由的中间件栈。
 
 - **测试**：`routes/socketio.rs` 单测覆盖路径解析与分流矩阵；
+
 `tests/rust/tests/http_layer_test.rs` 以 oneshot 驱动完整装配（`/ws/` 上的
 engine.io 握手与 `/ws/<sid>/` 上的升级请求、101 升级透传、裸探测 400、裸端点
 不受影响、鉴权开/关两种形态的握手、`WS_SOCKETIO_PATH` 覆盖）；

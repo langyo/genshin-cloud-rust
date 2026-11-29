@@ -212,7 +212,7 @@ Java `dev-single` reference (Jackson 2.12 request semantics):
 
 - **`PUT /api/marker/single`** stores `markerCreatorId = current user` (Java
   fix of 2026-08-13) instead of the request value; **`POST
-  /api/marker/single`** keeps the stored `markerTitle` / `position` /
+  /api/marker/single`** keeps the stored ``markerTitle`` / `position` /
   `hiddenFlag` when the body omits them, leaves the item links untouched for
   an omitted or `null` `itemList` (Java `saveMarkers`; an explicit list,
   including `[]`, still replaces them), and a missing `id` answers
@@ -281,7 +281,7 @@ still reporting `size: 10`, and `POST /api/history/get/list` defaulted to 20.
 
 - **Implicit ordering**: queries that Java issues without ORDER BY (history,
 
-icon, icon_type, notice) no longer get a Rust-invented sort, so a body-less
+icon, `icon_type`, notice) no longer get a Rust-invented sort, so a body-less
 
 request returns the same rows as Java; `POST /api/item/get/list` gained the
 
@@ -311,7 +311,7 @@ list as no filter, like Java. Contract in the
 
 - **Element field sets**: dropped the fields the Java VOs do not have —
 
-`delFlag` (history, icon_type) and `iconTag` (item); `countSplit` is always
+`delFlag` (history, `icon_type`) and `iconTag` (item); `countSplit` is always
 
 `{}` and the item list reports `count: 0` when nothing is linked; user list
 

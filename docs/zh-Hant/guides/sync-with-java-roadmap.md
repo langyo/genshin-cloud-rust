@@ -110,7 +110,7 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 - **Java 業務校驗與原文案一併移植**（`DomainError::Business`，即 HTTP 200 +
   信封；介面返回的文案與 Java 逐字一致，以下保留 Java 原文的簡體字）：
   area 的 `父节点不能为空` / `指定的父节点无效` / `地区名称不能为空` /
-  `地区代码不能为空` / `地区不存在`；marker_link 的 `无效的关联节点ID`
+  `地区代码不能为空` / `地区不存在`；`marker_link` 的 `无效的关联节点ID`
   （端點缺省 / null / ≤ 0）/ `不能将点位关联到自身` / `关联数据不可为空`；
   device 的 `用户ID不能为空`；invitation 的 `邀请码不能为空` / `用户名不能为空` /
   `错误的邀请码，请重试`；score 的 `无效的时间范围` / `无效的时间颗粒度`。
@@ -188,7 +188,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 `size: 10`，`POST /api/history/get/list` 預設取 20 條。
 
-- **隱式排序**：Java 沒有 ORDER BY 的查詢（history、icon、icon_type、
+- **隱式排序**：Java 沒有 ORDER BY 的查詢（history、icon、`icon_type`、
 
 公告）不再附加 Rust 自擬的排序，無參請求取到的行集與 Java 一致；
 `POST /api/item/get/list` 補上 Java 的 `ORDER BY …, id ASC` 穩定鍵，
@@ -208,7 +208,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 不過濾。契約見 [API 參考概覽](./api-reference.md#列表過濾的-typeidlist)。
 
-- **元素欄位集**：去掉 Java VO 沒有的 `delFlag`（history、icon_type）與
+- **元素欄位集**：去掉 Java VO 沒有的 `delFlag`（history、`icon_type`）與
 
 `iconTag`（item）；`countSplit` 恆為 `{}`，物品列表的 `count` 無關聯時
 
@@ -220,6 +220,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 `ItemAreaPublicVo`（`id` 是關聯行 ID，不再是物品 ID）。
 
 - **角色列表**：`GET /system/role/list` 的 `sort` 恆為 `null`（Java
+
 `CglibUtil.copy` 不拷貝 `int → Integer` 的屬性），測試打點員的 `code` 由
 
 `MAP_NEIGUI` 改為 Java `RoleEnum.MAP_BETA`（前端 `RoleTypeEnum` 按此

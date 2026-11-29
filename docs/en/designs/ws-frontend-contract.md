@@ -107,12 +107,14 @@ transition window while a raw-WS frontend build is still in use.
 ## 2026-10-23 decision
 
 - **Final decision: socket.io-compatible mode (path 2)** — confirmed by the
+
 maintainer: the Rust backend adds a socket.io-compatible endpoint (including
 handshake auth) and the frontend keeps socket.io-client; the raw-WS migration
 (path 1) is dropped. This supersedes the "Recommendation" above (which
 favored path 1) and the "stays open" wording in the 2026-10-22 update.
 
 - The frontend migration prepared for path 1 (`map_register_v3` PR #168: raw
+
 WS + `?token=` + Ping/Pong, with 15 unit tests) has been withdrawn and
 closed; the code remains on the fork branch `feat/raw-ws-client` for
 reference.
@@ -120,6 +122,7 @@ reference.
 ## 2026-10-23 implementation landed (#155)
 
 - The Rust backend serves a Socket.IO-compatible channel via `socketioxide`
+
 (protocol v5 / EIO=4, works with `socket.io-client` 4.x out of the box) at
 `WS_SOCKETIO_PATH` (default `/socket.io`). Auth follows the raw-WS rules
 (`WS_AUTH_REQUIRED` / dual token channels / subject consistency); events are
@@ -128,6 +131,7 @@ JSON); `rttcheck` echoes timestamps per the Java semantics; the raw WS
 endpoint remains as a transition crutch.
 
 - Frontend follow-up (one line): include `token` in the socket.io connection
+
 query — until then deployments can run with `WS_AUTH_REQUIRED=false` (the
 Java gateway pass-filter equivalent). Whether to retire the raw `/ws`
 endpoint and the escape hatch will be revisited once the new channel is
@@ -145,14 +149,17 @@ supersedes the default path of the "2026-10-23 implementation landed" section
 above.
 
 - **Java facts**: `application-base.yml` → `socketio.context: /ws`; gateway
+
 route `Path=/ws,/ws/**` → `lb:ws://api-ws`; `SocketIOConfiguration` disconnects
 handshakes without a `userId` URL param and implements `rttcheck`.
 
 - **Frontend connection shape**: `io(origin, { path: '/ws', query: { userId },
+
 transports: ['websocket'] })` (socket.io-client 4.x), i.e. engine.io requests
 to `/ws/?EIO=4&transport=websocket&userId=…`; `VITE_WS_BASE` ends with `/ws`.
 
 - **New default**: the default of `WS_SOCKETIO_PATH` changes from `/socket.io`
+
 to `/ws` (unset or blank means the default; the value is normalized to start
 with `/` and not end with `/`; it needs at least one path segment and no
 `?`, `#` or whitespace, otherwise startup fails; the effective path is printed
@@ -161,6 +168,7 @@ at startup as `Socket.IO context path: …`). **Keeping the old default**: set
 set it explicitly when upgrading; clients need no change.
 
 - **Coexistence with the raw endpoint**: socketioxide dispatches on a path
+
 prefix alone, so mounting it at `/ws` would swallow `GET /ws/{userId}` as
 well. A context layer therefore sits outside the Socket.IO layer and routes
 per request (`routes/socketio.rs`; the decision is the pure function
@@ -180,12 +188,14 @@ per request (`routes/socketio.rs`; the decision is the pure function
      under `/ws`).
 
 - **Bare `GET /ws/` probe** (report scenario `ws.endpoint.probe`): the context
+
 root is the engine.io endpoint, so a probe without engine.io params is
 answered by engine.io with **400 + JSON**
 (`{"code":"0","message":"Transport unknown"}`) — the same 400 + JSON Java
 gives the same probe, instead of the unknown-route fallback.
 
 - **Handshake auth is not relaxed (deliberate deviation)**: the channel moved
+
 to a new path, the auth rules are exactly those of the 2026-10-23 decision —
 `WS_AUTH_REQUIRED` is on by default, the token comes from the `?token=` on
 the handshake URL or the `Authorization: Bearer` header, it must match
@@ -199,6 +209,7 @@ same way Java's connect listener disconnects after the fact); a rejected
 identity never receives a push.
 
 - **Layering (unchanged)**: the composition root (`main`) wraps `router()` in
+
 the context layer through `routes::socketio_layer`, so engine.io responses
 (the 101 upgrade, polling, the 400 probe) do not pass through the router's
 60 s timeout, CORS, security headers or access log — the same behaviour the
@@ -207,6 +218,7 @@ enabling cross-origin polling later would require moving the layer into the
 router's middleware stack.
 
 - **Tests**: unit tests in `routes/socketio.rs` cover path resolution and the
+
 dispatch matrix; `tests/rust/tests/http_layer_test.rs` drives the full
 assembly oneshot (the engine.io handshake on `/ws/` and the upgrade request
 on `/ws/<sid>/`, pass-through of the 101 upgrade, the bare 400 probe, the raw

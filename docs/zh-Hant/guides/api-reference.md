@@ -72,7 +72,7 @@ HTTP 訪問日誌在 info 級輸出 method、path、status 與耗時（target `g
 
 ## 請求體約定與業務校驗
 
-area / marker / marker_link / device / invitation / score 域的 JSON 請求體按
+area / marker / `marker_link` / device / invitation / score 域的 JSON 請求體按
 Java（Jackson 2.12）語義解析，Java 後端接受的請求體這裡同樣接受：
 
 - 欄位缺省與顯式 `null` 等價；未知欄位忽略；
@@ -84,7 +84,7 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
 `{error:true, errorStatus:500, message}` 返回 Java 原文案（保留簡體字）：
 `父节点不能为空`、`指定的父节点无效`、`地区名称不能为空`、`地区代码不能为空`、
 `地区不存在`（area）；`无效的关联节点ID`（端點缺省 / null / 非正數）、
-`不能将点位关联到自身`、`关联数据不可为空`（marker_link）；
+`不能将点位关联到自身`、`关联数据不可为空`（`marker_link`）；
 `该点位已更新，请重新提交`（點位更新缺 id 或版本過期）；`用户ID不能为空`
 （device 列表）；`邀请码不能为空`、`用户名不能为空`、`错误的邀请码，请重试`
 （invitation）；`无效的时间范围`、`无效的时间颗粒度`（score）。
