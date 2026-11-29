@@ -126,10 +126,10 @@ with Java's precedence:
 
 The secret is verified the way Spring's delegating `PasswordEncoder` does it:
 `{noop}` and `{bcrypt}` (`$2a$` / `$2b$` / `$2y$`) are supported; no prefix or
-any other prefix is an invalid client. When `authorized_grant_types` is
-populated and does not list the requested grant, the endpoint answers 400
-`unauthorized_client`. A failing lookup (missing table, connection error)
-never issues a token (fail closed).
+any other prefix is an invalid client. When `authorized_grant_types` does
+not list the requested grant — or is not configured at all — the endpoint
+answers 400 `unauthorized_client`. A failing lookup (missing table,
+connection error) never issues a token (fail closed).
 
 | Case | Status | Body |
 | --- | --- | --- |
@@ -265,11 +265,14 @@ Behaviour notes per endpoint:
 - `POST /api/area/get/{id}` carries the same `users` map.
 - `POST /api/area/update`: fields the body omits keep their stored value
   (Java `BeanUtils.copyNotNull`); `version` is optional.
+- `PUT /api/area/add` copies the public items (`item_area_public`) into the
+  new area (Java `createArea`).
 - `PUT /api/marker/single`: `markerCreatorId` is always the caller (Java fix
   of 2026-08-13). `POST /api/marker/single`: an omitted `markerTitle` /
-  `position` / `hiddenFlag` keeps the stored value; an omitted or `null`
-  `itemList` leaves the item links untouched, while an explicit list
-  (including `[]`) replaces them.
+  `position` / `hiddenFlag` / `picture` / `pictureCreatorId` keeps the
+  stored value; an omitted or `null` `itemList` leaves the item links
+  untouched, while an explicit list (including `[]`) replaces them. The
+  history row, the marker row and the item links commit in one transaction.
 - `POST /api/marker/get/id`, `/get/list_byinfo`, `/get/list_byid` and
   `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
   null elements.

@@ -210,13 +210,21 @@ Java `dev-single` reference (Jackson 2.12 request semantics):
   whose only child moved away becomes a leaf again — it used to stay
   non-final forever.
 
+- **`PUT /api/area/add`** copies the public items (`item_area_public`) into
+  the new area (Java `createArea`); the copies are new item rows without
+  type links, as in Java.
+
 - **`PUT /api/marker/single`** stores `markerCreatorId = current user` (Java
   fix of 2026-08-13) instead of the request value; **`POST
   /api/marker/single`** keeps the stored ``markerTitle`` / `position` /
-  `hiddenFlag` when the body omits them, leaves the item links untouched for
+  `hiddenFlag` / `picture` / `pictureCreatorId` when the body omits them,
+  leaves the item links untouched for
   an omitted or `null` `itemList` (Java `saveMarkers`; an explicit list,
   including `[]`, still replaces them), and a missing `id` answers
-  `该点位已更新，请重新提交` instead of a 422.
+  `该点位已更新，请重新提交` instead of a 422. The history row, the marker
+  row and the item links commit in one transaction (Java `@Transactional`),
+  so an update rejected by the stale-version check leaves no history behind;
+  the same holds for the tweak endpoint.
 
 - **ID lists** (`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`,
   bare `list_byid` arrays, `marker_link/delete` ids) accept numeric strings
@@ -242,8 +250,7 @@ still referenced cannot be deleted); too-long area names answer 200 +
 `请求失败` instead of a 500.
 
 Follow-ups still open after this wave: area update ignores the client
-`version` (Java answers `data:false` on a stale version); `createArea` does
-not copy the public items (`item_area_public`) into the new area.
+`version` (Java answers `data:false` on a stale version).
 
 ## 2026-11 response-envelope wave (Java → Rust dual-environment diff)
 

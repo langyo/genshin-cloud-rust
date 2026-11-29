@@ -169,11 +169,17 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
   `recalculateAreaIsFinal(parentId, true)`）：唯一子级被挪走的旧父级会重新
   变成末端——此前它会永远停留在非末端。
 
+- **`PUT /api/area/add`**：把公共物品（`item_area_public`）复制进新地区
+  （Java `createArea`）；与 Java 一致，复制品是不带类型关联的新物品行。
+
 - **`PUT /api/marker/single`**：`markerCreatorId` 恒写当前登录用户（Java
   2026-08-13 修复），请求值被忽略。**`POST /api/marker/single`**：未携带的
-  `markerTitle` / `position` / `hiddenFlag` 保持原值；`itemList` 缺省 / null
+  `markerTitle` / `position` / `hiddenFlag` / `picture` / `pictureCreatorId`
+  保持原值；`itemList` 缺省 / null
   不动现有关联（Java `saveMarkers`，显式列表含 `[]` 才全量替换）；`id` 缺省
-  返回 `该点位已更新，请重新提交`，不再是 422。
+  返回 `该点位已更新，请重新提交`，不再是 422。history 行、点位行与物品关联
+  在同一事务内提交（Java `@Transactional`），被乐观锁拒绝的更新不会留下
+  history；tweak 端点同理。
 
 - **ID 列表**（`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`、
   `list_byid` 的裸数组、`marker_link/delete` 的 ids）接受数字字符串，列表内
@@ -195,10 +201,8 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
 `itemList` 缺省、地区不存在时的更新 / 删除——Java 均为 NPE 500；图标仍被
 引用时禁止删除的完整性守卫；地区名过长时返回 200 + `请求失败` 而非 500。
 
-本轮之后仍未闭合的跟进项：`users` 字典助手不含软删用户（Java
-`selectUserWithDelete` 包含）；地区更新不校验客户端 `version`（Java 对过期
-版本返回 `data:false`）；`createArea` 不会把公共物品（`item_area_public`）
-复制进新地区。
+本轮之后仍未闭合的跟进项：地区更新不校验客户端 `version`（Java 对过期
+版本返回 `data:false`）。
 
 ## 2026-11 信封对齐波次（Java → Rust 双环境比对）
 

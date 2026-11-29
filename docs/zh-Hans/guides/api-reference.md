@@ -99,10 +99,13 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
 - `POST /api/area/get/{id}`：带同样的 `users` 字典。
 - `POST /api/area/update`：请求体未携带的字段保持库中原值（Java
   `BeanUtils.copyNotNull`）；`version` 可选。
+- `PUT /api/area/add`：把公共物品（`item_area_public`）复制进新地区
+  （Java `createArea`）。
 - `PUT /api/marker/single`：`markerCreatorId` 恒为调用者（Java 2026-08-13
   修复）。`POST /api/marker/single`：未携带的 `markerTitle` / `position` /
-  `hiddenFlag` 保持原值；`itemList` 缺省或为 `null` 时不动现有关联，显式
-  提交的列表（含 `[]`）才全量替换。
+  `hiddenFlag` / `picture` / `pictureCreatorId` 保持原值；`itemList` 缺省或为
+  `null` 时不动现有关联，显式提交的列表（含 `[]`）才全量替换。history 行、
+  点位行与物品关联在同一事务内提交。
 - `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 与
   `DELETE /api/marker_link/delete`：ID 列表接受数字字符串，列表内的 null
   元素跳过。
@@ -264,7 +267,7 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 
 密钥按 Spring 委托式 `PasswordEncoder` 校验：支持 `{noop}` 与 `{bcrypt}`
 （`$2a$` / `$2b$` / `$2y$`）；无前缀或其它前缀一律判为无效客户端。
-`authorized_grant_types` 已配置且不含所请求的 grant 时返回 400
+`authorized_grant_types` 不含所请求的 grant、或根本未配置时，一律返回 400
 `unauthorized_client`。查询失败（表缺失、连接故障）一律拒绝签发（fail-closed）。
 
 | 情形 | 状态码 | 响应体 |
