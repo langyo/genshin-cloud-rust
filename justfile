@@ -22,9 +22,9 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[C
 set unstable
 set lists
 
-# Repo definitions override the shared template's (imported above).
-set allow-duplicate-recipes
-set allow-duplicate-variables
+# `allow-duplicate-recipes` / `allow-duplicate-variables` come from the shared
+# template below; declaring them here as well makes just refuse to parse the
+# file ("setting … is redefined") once `.just/` is staged.
 
 # Fallback definitions so this justfile parses on a fresh clone where the
 # staged .just/ recipes are absent (the import below is optional). The staged
@@ -40,12 +40,8 @@ _devtools := if which("celestia-devtools") != "" { "celestia-devtools" } else { 
 # `import?` silently skips when absent, so this justfile parses pre-fetch.
 import? "./.just/celestia-devtools.just"
 
-# Stage shared celestia-devtools recipes into .just/ (gitignored).
-# Source order: explicit URL arg → local pip bundle (offline) → GitHub raw.
-# curl honors HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars automatically.
-fetch URL='':
-    {{ if os_family() == "windows" { "python" } else { "python3" } }} -c "import os; os.makedirs('.just', exist_ok=True)"
-    {{ if URL != "" { "curl -fsSL " + URL + " -o .just/celestia-devtools.just" } else if which("celestia-devtools") != "" { "celestia-devtools fetch-just" } else { "curl -fsSL https://raw.githubusercontent.com/celestia-island/celestia-devtools/dev/src/celestia_devtools/common.just -o .just/celestia-devtools.just" } }}
+# `fetch` comes from the shared template above: a local copy would shadow it and
+# its fallback URL drifts (the `justfile drift` hygiene gate fails on one).
 
 default:
     @just --list
