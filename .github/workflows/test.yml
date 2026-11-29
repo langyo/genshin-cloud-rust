@@ -182,7 +182,9 @@ jobs:
       # oauth_client_details 行，回归套件与 seed_accounts.py 以 Basic 头携带。
       OAUTH_CLIENT_ID: parity-e2e-client
       OAUTH_CLIENT_SECRET: parity-e2e-client-secret-ci-only
-      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py
+      # test_ws_socketio.py exercises the Socket.IO channel at its default `/ws`
+      # context (WS_SOCKETIO_PATH unset, WS_AUTH_REQUIRED default true).
+      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py,test_ws_socketio.py
 
     steps:
       - name: Checkout code
@@ -207,8 +209,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      # aiohttp: the async python-socketio client's websocket transport is built
+      # on it (test_ws_socketio.py); python-socketio alone only brings the sync
+      # websocket-client, which the asyncio client cannot use.
       - name: Install python deps
-        run: pip install "websockets>=14" "python-socketio>=5" psycopg2-binary
+        run: pip install "websockets>=14" "python-socketio>=5" "aiohttp>=3" psycopg2-binary
 
       - name: Build server (debug)
         run: cargo build -p _router --bin _router
