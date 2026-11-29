@@ -859,35 +859,14 @@ async fn item_list_with_sort_appends_the_id_tiebreak() {
     );
 }
 
-fn item_type_link_row(id: i64, type_id: i64, item_id: i64) -> item_type_link::Model {
-    item_type_link::Model {
-        version: 1,
-        id,
-        create_time: ts(2),
-        update_time: Some(ts(3)),
-        creator_id: None,
-        updater_id: None,
-        del_flag: false,
-        type_id,
-        item_id,
-    }
-}
-
-/// 跑一次物品列表并返回执行过的 SQL。`matched_links` 是类型过滤查询的命中行
-///（只在请求了非空类型列表时才会有这一次查询）。
-async fn item_list_sql(
-    type_id_list: Option<Vec<i64>>,
-    matched_links: Vec<item_type_link::Model>,
-) -> Vec<String> {
-    let mut mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres);
-    if type_id_list.as_ref().is_some_and(|list| !list.is_empty()) {
-        mock = mock.append_query_results([matched_links]);
-    }
-    let mock = mock
+/// 跑一次空页的物品列表并返回执行过的 SQL。类型过滤是子查询，不再预取
+/// 命中行；语句序列恒为 count + page + type map + count map。
+async fn item_list_sql(type_id_list: Option<Vec<i64>>) -> Vec<String> {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[count_row(0)]])
         .append_query_results([Vec::<item_model::Model>::new()])
         .append_query_results([Vec::<item_type_link::Model>::new()])
-        .append_query_results([Vec::<marker_item_link::Model>::new()]);
+        .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
     let db = db_map(mock);
     let payload = ItemFilterRequest {
         type_id_list,
@@ -904,13 +883,14 @@ const LIVE_ITEM_TYPE_LINKS: &str =
 
 /// Java `ItemMapper.selectPageItem` 的三个分支：`typeIdList` 缺省不过滤；空
 /// 列表 = 至少有一条有效类型关联的物品（LEFT JOIN + `itl.del_flag = false`，
-/// 此前被当成空命中集而返回空页）；非空按类型过滤，且命中集为空仍是空页。
+/// 此前被当成空命中集而返回空页）；非空按类型过滤——过滤是子查询，命中集为空
+/// 时子查询不返回任何行，天然还是空页，不会回落成全量。
 #[tokio::test]
 async fn item_list_type_filter_follows_the_java_branches() {
     // The page is empty in every branch, so no users query runs:
     // count + page + type map + count map.
     // absent → no join, no filter
-    let sql = item_list_sql(None, vec![]).await;
+    let sql = item_list_sql(None).await;
     assert_eq!(sql.len(), 4, "{sql:?}");
     assert!(
         !sql[0].contains("item_type_link") && !sql[1].contains("item_type_link"),
@@ -918,7 +898,7 @@ async fn item_list_type_filter_follows_the_java_branches() {
     );
 
     // [] → items owning at least one live type link; total honours the same filter
-    let sql = item_list_sql(Some(vec![]), vec![]).await;
+    let sql = item_list_sql(Some(vec![])).await;
     assert_eq!(
         sql.len(),
         4,
@@ -927,27 +907,74 @@ async fn item_list_type_filter_follows_the_java_branches() {
     assert!(sql[0].contains(LIVE_ITEM_TYPE_LINKS), "count: {}", sql[0]);
     assert!(sql[1].contains(LIVE_ITEM_TYPE_LINKS), "page: {}", sql[1]);
 
-    // [5] with a match → the matched item ids filter the page
-    let sql = item_list_sql(Some(vec![5]), vec![item_type_link_row(1, 5, 42)]).await;
-    assert_eq!(
-        sql.len(),
-        5,
-        "matches + count + page + type map + count map: {sql:?}"
-    );
-    assert!(
-        sql[0].contains(r#""item_type_link"."type_id" IN (5)"#),
-        "{}",
-        sql[0]
-    );
-    assert!(sql[2].contains(r#""item"."id" IN (42)"#), "{}", sql[2]);
+    // [5] → the same subquery, narrowed to the requested types, filters the
+    // count and the page alike; no matched ids are prefetched.
+    let sql = item_list_sql(Some(vec![5])).await;
+    assert_eq!(sql.len(), 4, "count + page + type map + count map: {sql:?}");
+    for statement in &sql[..2] {
+        assert!(
+            statement.contains(
+                LIVE_ITEM_TYPE_LINKS
+                    .replace("WHERE", "WHERE \"item_type_link\".\"type_id\" IN (5) AND")
+                    .as_str()
+            ),
+            "type filter is a subquery: {statement}"
+        );
+        assert!(!statement.contains("1 = 2"), "{statement}");
+    }
+}
 
-    // [5] without a match → still an empty page, never the full list
-    let sql = item_list_sql(Some(vec![5]), vec![]).await;
-    assert!(
-        sql[2].contains("1 = 2"),
-        "a non-empty list with zero matches must stay an empty page: {}",
-        sql[2]
+/// Java `ItemService.listItem` 的 `count`：调用者可见且未删除的点位里的
+/// `MarkerItemLink.count` 合计（一条带 marker 连接与 hidden_flag 可见过滤的
+/// 聚合查询），没有可见关联即 0。
+#[tokio::test]
+async fn item_list_count_sums_link_counts_of_visible_markers() {
+    let counts = vec![BTreeMap::from([
+        ("item_id".to_string(), 42_i64.into()),
+        ("total".to_string(), 6_i64.into()),
+    ])];
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(2)]])
+        .append_query_results([[item_row(42, 30, None, None), item_row(43, 20, None, None)]])
+        .append_query_results([Vec::<item_type_link::Model>::new()])
+        .append_query_results([counts]);
+    let db = db_map(mock);
+
+    let resp = item::do_get_list(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        item_filter_request(),
+    )
+    .await
+    .expect("item list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    let record = &wire["data"]["record"];
+    assert_eq!(
+        record[0]["count"], 6,
+        "sum of the link counts of the visible markers"
     );
+    assert_eq!(
+        record[1]["count"], 0,
+        "no visible link → Java getOrDefault(id, 0)"
+    );
+
+    let sql = sql_log(db);
+    let count_sql = &sql[3];
+    for fragment in [
+        r#"INNER JOIN "marker""#,
+        r#""marker_item_link"."marker_id" = "marker"."id""#,
+        r#"SUM("marker_item_link"."count")"#,
+        r#""marker_item_link"."del_flag" = FALSE"#,
+        r#""marker"."del_flag" = FALSE"#,
+        r#""marker"."hidden_flag" IN (0, 1, 3)"#,
+        r#"GROUP BY "marker_item_link"."item_id""#,
+    ] {
+        assert!(
+            count_sql.contains(fragment),
+            "{fragment} missing: {count_sql}"
+        );
+    }
 }
 
 /// Java `listItemById`：结果按 sortIndex 倒序，`count` 不统计（恒 null）。

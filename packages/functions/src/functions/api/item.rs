@@ -4,14 +4,14 @@ use anyhow::Result;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ExprTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
 use _database::{
     DatabaseConnectionMap, models::area::item_area_public as common_item_model,
     models::item::item as item_model, models::item::item_type as item_type_model,
-    models::item::item_type_link as link_model,
+    models::item::item_type_link as link_model, models::marker::marker as marker_model,
     models::marker::marker_item_link as marker_link_model,
 };
 use _utils::{
@@ -38,7 +38,9 @@ pub(crate) async fn type_id_map(
     Ok(map)
 }
 
-/// 全部 `marker_item_link` 的 item_id → 关联数（Java `ItemVo.count`）。
+/// 全部 `marker_item_link` 的 item_id → 关联数（关联行数，不看点位可见性）。
+/// 只供 `item_doc` 的二进制导出使用；HTTP 列表的 `count` 见
+/// [`visible_marker_count_map`]。
 pub(crate) async fn marker_count_map(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<std::collections::HashMap<i64, i64>> {
@@ -48,6 +50,39 @@ pub(crate) async fn marker_count_map(
         *map.entry(l.item_id).or_default() += 1;
     }
     Ok(map)
+}
+
+/// Java `ItemService.listItem` 的 `ItemVo.count`：物品在**调用者可见且未删除**
+/// 的点位里的 `MarkerItemLink.count` 合计——是数量之和而不是关联行数，隐藏 /
+/// 测试服点位与已删点位都不计入。
+pub(crate) async fn visible_marker_count_map(
+    db: &sea_orm::DatabaseConnection,
+    allowed_hidden_flags: &[i32],
+) -> Result<std::collections::HashMap<i64, i64>> {
+    #[derive(sea_orm::FromQueryResult)]
+    struct CountRow {
+        item_id: i64,
+        total: i64,
+    }
+    let rows = marker_link_model::Entity::find()
+        .select_only()
+        .column(marker_link_model::Column::ItemId)
+        .column_as(marker_link_model::Column::Count.sum(), "total")
+        .join(
+            JoinType::InnerJoin,
+            marker_link_model::Relation::MarkerId.def(),
+        )
+        .filter(marker_link_model::Column::DelFlag.eq(false))
+        .filter(marker_model::Column::DelFlag.eq(false))
+        .filter(marker_model::Column::HiddenFlag.is_in(allowed_hidden_flags.to_vec()))
+        .group_by(marker_link_model::Column::ItemId)
+        .into_model::<CountRow>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.item_id, row.total))
+        .collect())
 }
 
 /// 实体行 → `ItemVO`（Java `ItemVo` 字段集），`/api/item` 列表与按 ID 查询
@@ -271,8 +306,8 @@ pub async fn do_get_list(
     let db = &db.pg_conn;
     // 可见性（Java listItem 的 hiddenFlagList）：按调用者角色过滤。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
-    let mut query =
-        item_model::Entity::find_safety().filter(item_model::Column::HiddenFlag.is_in(allowed));
+    let mut query = item_model::Entity::find_safety()
+        .filter(item_model::Column::HiddenFlag.is_in(allowed.clone()));
 
     if let Some(area_ids) = payload.area_id_list
         && !area_ids.is_empty()
@@ -312,12 +347,15 @@ pub async fn do_get_list(
         // 非空：按类型过滤。命中集为空时必须返回空页（不能因为结果为空就丢掉
         // 过滤条件回落成全量）—— 这是 #104/#106 定下的约定，保持不变。
         Some(type_list) => {
-            let ids = link_model::Entity::find_safety()
-                .filter(link_model::Column::TypeId.is_in(type_list))
-                .all(db)
-                .await?;
-            let item_ids: Vec<i64> = ids.into_iter().map(|l| l.item_id).collect();
-            query = query.filter(item_model::Column::Id.is_in(item_ids));
+            // 用子查询而不是把命中的 item_id 拼成 IN 列表：命中集可能成千上万，
+            // 绑定参数会撞 sqlx 的 65535 上限。软删的关联与 find_safety 同口径排除。
+            let matched = sea_orm::sea_query::Query::select()
+                .column(link_model::Column::ItemId)
+                .from(link_model::Entity)
+                .and_where(link_model::Column::TypeId.is_in(type_list))
+                .and_where(link_model::Column::DelFlag.eq(false))
+                .to_owned();
+            query = query.filter(item_model::Column::Id.in_subquery(matched));
         },
     }
 
@@ -350,12 +388,12 @@ pub async fn do_get_list(
 
     let items = select.limit(size).offset(offset).all(db).await?;
     let type_map = type_id_map(db).await?;
-    let count_map = marker_count_map(db).await?;
+    let count_map = visible_marker_count_map(db, &allowed).await?;
     let mut arr = Vec::with_capacity(items.len());
     for it in &items {
         let mut vo = item_to_wire_vo(it, &type_map);
         // Java listItem：withCount(markerItemLinkCount.getOrDefault(id, 0))
-        // —— 无点位关联即 0，不是 null。
+        // —— 调用者可见点位里的关联数量合计，无关联即 0，不是 null。
         vo.count = Some(count_map.get(&it.id).copied().unwrap_or(0));
         arr.push(vo);
     }
