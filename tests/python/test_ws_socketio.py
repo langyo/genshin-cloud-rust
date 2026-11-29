@@ -150,12 +150,18 @@ def context_endpoint():
     check("GET /ws/ probe is 400 with a JSON error body",
           st == 400 and isinstance(pr, dict) and "message" in pr, f"st={st} {str(pr)[:120]}")
 
-    # 共存：`GET /ws/{userId}`（无 engine.io 参数）仍落在路由的裸 WS 端点
-    # （非升级请求 → WS 提取器的 400 纯文本），不被 Socket.IO 吞成 engine.io 的
-    # JSON 400。握手鉴权矩阵（401 / 403）见 test_ws_res.py。
-    st, pr = call("GET", f"/ws/{PUNC_ID}")
+    # 共存：`GET /ws/{userId}`（无 engine.io 参数）仍落在路由的裸 WS 端点，
+    # 不被 Socket.IO 吞成 engine.io 的 JSON 400（"Transport unknown"，带 `code`）。
+    # 非升级请求由 WS 提取器以 400 拒绝，框架层把这类纯文本 4xx 改写成 Spring
+    # 形状的 JSON 错误体（带请求路径 `path`）。握手鉴权矩阵（401 / 403）见
+    # test_ws_res.py。
+    raw_path = f"/ws/{PUNC_ID}"
+    st, pr = call("GET", raw_path)
+    from_router = not isinstance(pr, dict) or (
+        "code" not in pr and pr.get("path") == raw_path
+    )
     check("raw endpoint /ws/{userId} is not swallowed by Socket.IO",
-          st == 400 and not isinstance(pr, dict), f"st={st} {str(pr)[:120]}")
+          st == 400 and from_router, f"st={st} {str(pr)[:120]}")
 
 
 async def polling_flow():
