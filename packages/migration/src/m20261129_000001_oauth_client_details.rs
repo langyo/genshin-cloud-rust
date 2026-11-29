@@ -68,16 +68,10 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    /// 逆操作：删表。客户端行是运维写入的部署凭据，回滚即丢弃——仅面向
-    /// dev 环境重来（`_migration down`），生产库不对本迁移执行 down。
-    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let schema = _database::default_schema();
-        manager
-            .get_connection()
-            .execute_unprepared(&format!(
-                r#"DROP TABLE IF EXISTS "{schema}"."oauth_client_details""#
-            ))
-            .await?;
+    /// 不回滚：在共享库上这张表由 Java 建立，行是运维写入的客户端凭据，
+    /// 本迁移从未拥有它（`up` 对已存在的表本是 no-op）——删表会连带丢弃
+    /// 凭据，让两个后端都无法登录。
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
         Ok(())
     }
 }
