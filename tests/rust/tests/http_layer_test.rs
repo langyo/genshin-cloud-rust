@@ -491,7 +491,8 @@ async fn expired_refresh_and_foreign_tokens_share_the_same_401() {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(b"another-http-layer-secret-0123456789abcdef"),
+            &EncodingKey::from_secret(b"another-http-layer-secret-0123456789abcdef")
+                .expect("foreign HMAC key"),
         )
         .expect("sign with a foreign key")
     };

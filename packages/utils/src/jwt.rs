@@ -17,16 +17,24 @@ use rsa::{
 use crate::errors::DomainError;
 use crate::models::SysUserVO;
 
+/// HMAC key pair for `secret`. jsonwebtoken 12 returns a `Result` here because
+/// it rejects an empty secret; `jwt_secret_raw` already guarantees a non-empty
+/// value (and `main` refuses to start with a missing or short one), so an
+/// error means the environment is unusable and failing fast is right.
+fn hmac_keys(secret: &str) -> (EncodingKey, DecodingKey) {
+    let encoding = EncodingKey::from_secret(secret.as_bytes())
+        .expect("JWT_SECRET must not be empty (see .env.example)");
+    let decoding = DecodingKey::from_secret(secret.as_bytes())
+        .expect("JWT_SECRET must not be empty (see .env.example)");
+    (encoding, decoding)
+}
+
 pub static JWT_SECRET: Lazy<(EncodingKey, DecodingKey)> = Lazy::new(|| {
-    // jsonwebtoken v10 requires an explicit process-level CryptoProvider.
+    // jsonwebtoken requires an explicit process-level CryptoProvider.
     // Install the rust_crypto (ring-based) provider before any JWT operation.
     let _ = DEFAULT_PROVIDER.install_default();
 
-    let key = jwt_secret_raw();
-    (
-        EncodingKey::from_secret(key.as_bytes()),
-        DecodingKey::from_secret(key.as_bytes()),
-    )
+    hmac_keys(&jwt_secret_raw())
 });
 
 /// The raw JWT secret (env `JWT_SECRET`, **required**). There is deliberately
@@ -118,8 +126,7 @@ static JWT_KEYS: Lazy<JwtKeys> = Lazy::new(|| {
     let _ = DEFAULT_PROVIDER.install_default();
 
     let hmac = jwt_secret_raw();
-    let encoding_hmac = EncodingKey::from_secret(hmac.as_bytes());
-    let decoding_hmac = DecodingKey::from_secret(hmac.as_bytes());
+    let (encoding_hmac, decoding_hmac) = hmac_keys(&hmac);
 
     let Some(pem) = jwt_rsa_private_key_pem() else {
         return JwtKeys {
