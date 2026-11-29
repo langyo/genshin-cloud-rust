@@ -70,6 +70,36 @@ localhost defaults shown above. MinIO access/secret keys are required when
 the object-storage path is exercised. See `.env.example` and the root
 `README.md` for the complete variable reference.
 
+## OAuth client row (prerequisite for logging in locally)
+
+Every grant on `/oauth/token` requires **OAuth client** credentials (the Java
+Spring OAuth2 contract) and verifies them against the `oauth_client_details`
+table. The table is created by migration `m20261129_000001_oauth_client_details`
+(`cargo run --bin init_db`), but the migration never seeds a client: on a fresh
+database nobody can log in until a client row exists.
+
+Put one client pair in `.env`, using the same values as the frontend's
+`VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` (obviously fake values are
+fine for local use):
+
+```env
+OAUTH_CLIENT_ID=<fake-client-id>
+OAUTH_CLIENT_SECRET=<fake-client-secret>
+```
+
+With these set, `just dev` seeds the matching row right after the migrations
+(`scripts/init_db.py`; idempotent, never done in `--check` mode). To do it by
+hand:
+
+```bash
+OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
+  python scripts/seed_oauth_client.py
+```
+
+The script only writes to loopback databases and stores the secret `{noop}`-
+encoded — local and CI only. Production client rows are documented in
+`deploy/README.md`.
+
 ## Local docker-compose stack
 
 `dev.compose.yml` brings up the three stateful services the backend needs.

@@ -117,11 +117,6 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
 - `POST /api/score/data` 與 `POST /api/score/generate`：查詢範圍對齊到 +08:00
   日曆日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
 
-## 鑑權
-
-除少量公開端點外，所有路由經 `ExtractAuthInfo` 中間件提取 JWT 中的 `AuthInfo`，
-業務函數據此做權限判定。鑑權細節見 `packages/utils/src/jwt.rs`。
-
 ## HTTP 框架層約定
 
 以下行為與具體業務域無關，由路由棧統一施加（`packages/router/src/framework.rs`
@@ -180,3 +175,113 @@ axum 拒絕文案只寫入服務端日誌（WARN，target `genshin_cloud::framew
 業務層錯誤不走這條規則：`RouteError` 的 R 包裝與 OAuth 錯誤體本身已是 JSON，
 原樣返回；鑑權的 401 / 403 與 408 超時也不改寫。`/cdn` 代理不掛這層改寫
 ——它的響應體屬於上游，原樣透傳。
+
+## 響應信封
+
+除 OAuth、`*_doc` 二進制與可觀測性端點外，所有接口都返回 Java `R<T>` 的
+同構信封（`CommonResponse`，`packages/utils/src/models/wrapper.rs`）：
+
+```json
+{"error": false, "errorStatus": 200, "errorData": null, "message": "成功", "data": null, "users": {}, "time": "2026-11-13T09:14:37"}
+```
+
+- 成功：`message` 恆為「成功」，`errorStatus` 為 200。
+
+- 失敗：HTTP 200 + `error: true`（業務異常 `errorStatus` 500、參數校驗
+  501），`message` 為業務文案；鑑權失敗走真實的 401 / 403 狀態碼。
+
+- `users`：`{"<用戶 id>": SysUserSmallVo}`，值固定為 `username` /
+  `nickname` / `qq` / `phone` / `logo` / `remark` 六個字符串欄位（可為
+  null，沒有 `id`）。只有下表中的端點填充它，取數範圍是當前返回記錄的
+  **建立者 ∪ 最後編輯者**，且**含軟刪用戶**（Java `selectUserWithDelete`）。
+
+- 列表端點的 `data` 為 Java `PageListVo`：`{"record": [], "total": 0,
+  "size": 10}`。未傳分頁參數即第 1 頁 10 條，`size` 是每頁條數（上限
+  200）；公告列表例外，`size` 是當前頁的記錄數。
+
+| 填充 `users` 的端點 | 取數記錄 |
+| --- | --- |
+| `POST /api/history/get/list` | 當前頁歷史記錄 |
+| `POST /api/icon/get/list`、`POST /api/icon/get/single/{iconId}` | 當前頁 / 單個圖標 |
+| `POST /api/icon_type/get/list` | 當前頁圖標分類 |
+| `POST /api/item/get/list`、`POST /api/item/get/list_byid` | 當前頁 / 命中的物品 |
+| `POST /api/notice/get/list` | 當前頁公告 |
+| `POST /system/invitation/list` | 當前頁邀請 |
+| `POST /api/marker/get/list_byinfo`、`/list_byid`、`/page` | 返回的點位 |
+
+上表之外的端點目前 `users` 恆為 `{}`：`item_common` 與用戶列表在 Java 側
+同樣不填充；其餘（如 `item_type`、area 系）屬於已知差距，見
+[Java 同步路線圖](./sync-with-java-roadmap.md)。
+
+## 列表過濾的 `typeIdList`
+
+`POST /api/item/get/list` 與 `POST /api/icon/get/list` 的 `typeIdList` 語義同
+Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
+
+| 請求 | 物品列表 | 圖標列表 |
+| --- | --- | --- |
+| 欄位缺省 | 不過濾 | 不過濾 |
+| `[]` | 仍與 `item_type_link` 聯表且要求關聯未刪除：只返回**至少有一條有效類型關聯**的物品 | 不過濾 |
+| `[t, …]` | 至少命中一個類型的記錄；命中集為空返回空頁 | 同左 |
+
+## 鑑權
+
+除少量公開端點外，所有路由經 `ExtractAuthInfo` 中間件提取 JWT 中的 `AuthInfo`，
+業務函數據此做權限判定。鑑權細節見 `packages/utils/src/jwt.rs`。
+
+公開端點（對齊 Java 網關 `pass-filter`）：`/oauth/token`、`/.well-known/jwks.json`、
+`/system/invitation/info`、`/system/invitation/consume`、`/system/user/register/qq`、
+`/health`、`/metrics`。
+
+### 受保護端點的拒絕口徑（對齊 Java 網關）
+
+| 請求 | 狀態碼 | 響應體 | `WWW-Authenticate` |
+| --- | --- | --- | --- |
+| 無 `Authorization` 頭訪問 `/api/**` | 401 | 空 | `Bearer` |
+| 無 `Authorization` 頭訪問其餘受保護路徑（`/system/**` 等） | 403 | 空 | 無 |
+| `Authorization` 頭存在但令牌無效 / 過期 / 已撤銷 | 401 | 空 | `Bearer error="invalid_token", error_description="Invalid or expired token", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1"` |
+| 令牌有效但角色低於端點門檻 | 403 | 空 | 無 |
+
+這些都是**空體、無 `Content-Type`** 的響應（Java `response.setComplete()` 形態），
+與業務層的 `DomainError::BadRequest` / `Forbidden`（400 / 403 + R 包裝）不同。
+前兩行分別來自 Java 的資源伺服器入口點（`/api/**` 的 `.authenticated()`，在網關
+過濾器之前執行）與網關 `TokenConvertFilter`；無效令牌的文案固定，不回顯內部
+解碼細節。
+
+> 與 Java 的有意差異：Java 網關對受保護路徑上的 `Basic` 頭直接放行
+> （`TokenConvertFilter` 的 `token.contains("Basic")`）；本倉庫一律要求有效 Bearer。
+
+### `/oauth/token` 的客戶端鑑權
+
+每一類 grant（`password` / `refresh_token` / `client_credentials`）都先校驗
+**OAuth 客戶端**憑據，對照 `oauth_client_details` 表（Java
+`clients.withClientDetails(...)`）。憑據可經兩種通道攜帶，優先級同 Java：
+
+1. 請求參數 `client_id` / `client_secret`（query、`application/x-www-form-urlencoded`
+   或 multipart 表單；Java `allowFormAuthenticationForClients()`）；
+1. `Authorization: Basic base64(client_id:client_secret)`（管理前端的登入與刷新
+   都用它）。
+
+密鑰按 Spring 委託式 `PasswordEncoder` 校驗：支持 `{noop}` 與 `{bcrypt}`
+（`$2a$` / `$2b$` / `$2y$`）；無前綴或其它前綴一律判為無效客戶端。
+`authorized_grant_types` 已配置且不含所請求的 grant 時返回 400
+`unauthorized_client`。查詢失敗（表缺失、連接故障）一律拒絕簽發（fail-closed）。
+
+| 情形 | 狀態碼 | 響應體 |
+| --- | --- | --- |
+| 未攜帶客戶端憑據 | 401 | Spring Boot 預設錯誤體 `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}`，另帶 `WWW-Authenticate: Basic realm="oauth2/client"` |
+| Basic 通道：客戶端不存在 / 密鑰錯誤 | 401 | 同上（不暴露 client_id 是否存在） |
+| 請求參數通道：客戶端不存在 / 密鑰錯誤 | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| 缺少 `grant_type`（含把表單字段放進 JSON 體的情況） | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
+| 不支持的 grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| 客戶端未獲授權使用該 grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+
+令牌端點的成功響應帶 `Cache-Control: no-store`、`Pragma: no-cache` 與
+`Content-Type: application/json;charset=UTF-8`，不帶 `Expires`；錯誤響應是
+OAuth2 錯誤體（同樣 no-store）。JSON 體**不**被當作參數源（與 Java 的
+`request.getParameter` 一致）：前端的刷新把參數放在 query 裡，不受影響。
+
+客戶端行的部署方式見 `deploy/README.md`；本地 / CI 用
+`scripts/seed_oauth_client.py` 播種假憑據。登入與刷新響應裡的 `userRoles` 是
+Java `RoleEnum` 的 code（`ADMIN` / `MAP_MANAGER` / `MAP_BETA` / `MAP_PUNCTUATE` /
+`MAP_USER` / `VISITOR`），前端按它查權限掩碼。

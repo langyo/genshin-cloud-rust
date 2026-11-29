@@ -162,6 +162,78 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 版本返回 `data:false`）；`createArea` 不會把公共物品（`item_area_public`）
 複製進新地區。
 
+## 2026-11 信封對齊波次（Java → Rust 雙環境比對）
+
+以 2026-11-13 的 Java → Rust 雙環境比對報告為輸入，對照 Java 源碼逐端點
+
+復核響應信封、`users` 字典與列表 `data` 形態後補齊的差異（信封契約詳見
+
+[API 參考概覽](./api-reference.md#響應信封)）：
+
+- **成功 `message`**：`CommonResponse` 成功信封的 `message` 由空串改為
+
+Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的業務文案。
+
+- **`users` 取數口徑**：統一為 Java `UserAppenderService` —— 當前返回
+
+記錄的**建立者 ∪ 最後編輯者**（此前多數端點只取建立者，公告列表取的是
+
+過濾後的全集），且不再過濾軟刪用戶（Java `selectUserWithDelete`）。
+
+新接入 `POST /api/icon/get/single/{iconId}` 與 `POST /api/icon_type/get/list`。
+
+- **列表預設分頁**：無參請求統一為第 1 頁 10 條（Java `PageSearchDto`）。
+
+此前 `POST /api/icon/get/list` 在分頁參數缺省時返回全量圖標卻標
+
+`size: 10`，`POST /api/history/get/list` 預設取 20 條。
+
+- **隱式排序**：Java 沒有 ORDER BY 的查詢（history、icon、icon_type、
+
+公告）不再附加 Rust 自擬的排序，無參請求取到的行集與 Java 一致；
+`POST /api/item/get/list` 補上 Java 的 `ORDER BY …, id ASC` 穩定鍵，
+`POST /api/item/get/list_byid` 按 `sortIndex` 倒序。公告列表實現 Java 的
+
+多鍵比較器排序（此前恆按 `sortIndex` 倒序並忽略請求的 `sort`），並修正
+
+`channels: []`、`getValid: false`、空白 `title` 的過濾語義。
+
+- **`typeIdList` 過濾**：`POST /api/item/get/list` 在 `typeIdList: []`（前端
+
+未選類型時的預設請求）時返回空頁；Java 此時仍與 `item_type_link` 聯表並
+
+要求關聯未刪除。現為：缺省不過濾、`[]` 取至少有一條有效類型關聯的物品、
+
+非空按類型過濾（命中集為空仍是空頁）；圖標列表的空列表同 Java 視為
+
+不過濾。契約見 [API 參考概覽](./api-reference.md#列表過濾的-typeidlist)。
+
+- **元素欄位集**：去掉 Java VO 沒有的 `delFlag`（history、icon_type）與
+
+`iconTag`（item）；`countSplit` 恆為 `{}`，物品列表的 `count` 無關聯時
+
+為 0；用戶列表與邀請列表記錄補齊 Java `SysUserVo` / `SysUserInvitationVo`
+
+的全欄位（`version` / `updaterId` / `updateTime`）；
+`POST /api/item_common/get/list` 的記錄改為 Java
+
+`ItemAreaPublicVo`（`id` 是關聯行 ID，不再是物品 ID）。
+
+- **角色列表**：`GET /system/role/list` 的 `sort` 恆為 `null`（Java
+`CglibUtil.copy` 不拷貝 `int → Integer` 的屬性），測試打點員的 `code` 由
+
+`MAP_NEIGUI` 改為 Java `RoleEnum.MAP_BETA`（前端 `RoleTypeEnum` 按此
+
+查權限掩碼表）。
+
+本波次未處理、留待跟進：`item_type` 的兩個列表端點在 Java 側同樣填充
+
+`users`；各分頁域 200 條的 `size` 上限會截斷前端按 500 條/頁發起的全量
+
+同步（Java 無上限）；用戶列表的 `username` 與邀請列表的 `code` /
+`username` 在 Java 側是模糊匹配；公告的 `transformer`（HTML → Unity
+富文本）尚未實現。
+
 ## 跟進事項
 
 - 上述差距項排入迭代 backlog（見根目錄 `PLAN.md`），

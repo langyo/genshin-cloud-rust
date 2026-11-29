@@ -50,6 +50,33 @@ JWT_SECRET=<openssl rand -base64 48>
 > 本地 docker-compose 環境下有合理默認值。完整變量清單與默認值見根
 > `README.md` 的「環境變量」章節與 `.env.example`。
 
+## OAuth 客戶端行（本地登入的前置）
+
+`/oauth/token` 的每一類 grant 都要求 **OAuth 客戶端**憑據（Java Spring OAuth2
+契約），對照 `oauth_client_details` 表校驗。表由遷移
+`m20261129_000001_oauth_client_details` 建（`cargo run --bin init_db`），但遷移
+**不播種**客戶端行——全新庫上沒有任何客戶端，登入一律 401。
+
+在 `.env` 裏設置一對客戶端憑據，取值與前端 `.env` 的
+`VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 相同（本地用明顯的假值
+即可）：
+
+```env
+OAUTH_CLIENT_ID=<fake-client-id>
+OAUTH_CLIENT_SECRET=<fake-client-secret>
+```
+
+配置後 `just dev` 的初始化步驟（`scripts/init_db.py`）會在遷移之後自動寫入
+匹配的行（冪等；`--check` 模式不寫）。也可以手動執行：
+
+```bash
+OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
+  python scripts/seed_oauth_client.py
+```
+
+該腳本只往 loopback 庫寫、以 `{noop}` 編碼存儲，僅供本地 / CI；生產客戶端行
+的寫法見 `deploy/README.md`。
+
 ## 本地依賴（docker-compose）
 
 倉庫根目錄的 `dev.compose.yml`（**僅用於本地，非生產**）一鍵啓動三個服務：

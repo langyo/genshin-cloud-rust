@@ -9,7 +9,7 @@
 
 | 套件 | 覆盖面 |
 | --- | --- |
-| `test_a_auth.py` | oauth/token 密码模式（正确/错误口令、不存在用户）、refresh_token 轮换与复用、client_credentials 访客态、jwks、网关层 401、五角色登录 |
+| `test_a_auth.py` | oauth/token 客户端鉴权（无凭据 / 错误密钥 → 401、JSON 体 → invalid_request、令牌响应头）、密码模式（正确/错误口令、不存在用户）、refresh_token 轮换与复用、client_credentials 访客态、jwks、网关层 401/403、五角色登录与 `userRoles` 角色码 |
 | `test_b_base.py` | area / icon_type / icon（urlVariants 合并语义）/ item_type / item（copy、乐观锁）/ item_common 的 CRUD 与写权限矩阵 |
 | `test_c_marker.py` | 点位建/查/改/删、tweak 批量替换、extra 特殊载荷往返、hiddenFlag 角色可见性矩阵 |
 | `test_d_link.py` | 点位联动：建组、跨组合并、list 与 graph 一致性、按组删除、自环拒绝、权限门 |
@@ -30,6 +30,18 @@
 area 列表非空），全新空库上会以「数据不足」的形式失败——属预期。
 
 1. **后端**：本地启动（默认监听 `http://127.0.0.1:8101`）。
+1. **OAuth 客户端**：`/oauth/token` 的每一类 grant 都要求 OAuth **客户端**凭据
+   （Java Spring OAuth2 契约，对照 `oauth_client_details` 表校验）。设置
+   `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` 并播种匹配的行（表由迁移
+   `m20261129_000001_oauth_client_details` 建，先跑 `cargo run --bin init_db`）：
+
+   ```bash
+   OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
+     python scripts/seed_oauth_client.py   # 幂等 upsert，密钥以 {noop} 编码入库
+   ```
+
+   本地 / CI 用明显的假值即可；该脚本拒绝写非 loopback 的库（生产客户端行的
+   写法见 `deploy/README.md`）。
 1. **种子账号**：库中须预先存在 6 个 `regress_*` 账号，口令一致且等于
 
 `REGRESSION_PASSWORD`：
@@ -38,7 +50,7 @@ area 列表非空），全新空库上会以「数据不足」的形式失败—
 | --- | --- |
 | `regress_admin` | admin (0) |
 | `regress_manager` | MAP_MANAGER (1) |
-| `regress_beta` | MAP_NEIGUI (2) |
+| `regress_beta` | MAP_BETA (2) |
 | `regress_punctuate` | MAP_PUNCTUATE (3) |
 | `regress_user` | MAP_USER (4) |
 | `regress_newuser` | MAP_USER (4)，注册重复名断言的目标账号 |
@@ -51,12 +63,14 @@ area 列表非空），全新空库上会以「数据不足」的形式失败—
 幂等可重跑：
 
 ```bash
-REGRESSION_PASSWORD=... python tests/python/seed_accounts.py
+REGRESSION_PASSWORD=... OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... \
+  python tests/python/seed_accounts.py
 # 管理员账号可用 INIT_ADMIN_USERNAME / INIT_ADMIN_PASSWORD 覆盖（默认
 # admin/admin123，即 init_db 播种的 dev admin）
 ```
 
-CI（`test.yml` 的 `Python e2e` job）即按此流程在一次性容器里跑全套件。
+CI（`test.yml` 的 `Python e2e` job）即按此流程在一次性容器里跑全套件
+（迁移 → `seed_oauth_client.py` → `seed_demo.py` → 起后端 → `seed_accounts.py` → 套件）。
 手工写库的参考写法（`password` 列为 bcrypt 密文，与 `REGRESSION_PASSWORD`
 对应）：
 
@@ -74,23 +88,30 @@ CI（`test.yml` 的 `Python e2e` job）即按此流程在一次性容器里跑�
 | --- | --- |
 | `REGRESSION_BASE` | 后端地址，默认 `http://127.0.0.1:8101` |
 | `REGRESSION_PASSWORD` | **必设**。regress_* 六账号的统一口令 |
+| `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | **必设**。调用 `/oauth/token` 时携带的 OAuth 客户端凭据（Basic 头），须与 `oauth_client_details` 里的行匹配（`scripts/seed_oauth_client.py`） |
 | `REGRESSION_SUITES` | 逗号分隔的套件白名单（缺省全跑）。CI 用它跳过依赖 dev 量级数据的 `test_e_docs` |
 
 **为何凭据走环境变量**：本套件曾对共享开发库运行，该口令属真实凭据。
 按仓库敏感信息红线（AGENTS.md §8），任何真实口令/密钥一律禁止入库，因此
 `common.PASSWORD` 只从 `REGRESSION_PASSWORD` 读取、无默认值；未设置时各套
-件打印 `skipped: set REGRESSION_PASSWORD` 并以 0 退出（自跳过）。
+件打印 `skipped: set REGRESSION_PASSWORD` 并以 0 退出（自跳过）。OAuth 客户端
+凭据同理（`common.CLIENT_ID` / `CLIENT_SECRET`）：`OAUTH_CLIENT_ID` /
+`OAUTH_CLIENT_SECRET` 缺失时各套件同样自跳过，`seed_accounts.py` 则明确报错
+退出 1（口令已配置而客户端凭据缺失属于配置不完整）。
 
 ## 运行方式
 
 ```bash
 # 全量（自动发现本目录全部 test_*.py，按文件名排序执行）
-REGRESSION_PASSWORD=... python tests/python/run_all.py
+REGRESSION_PASSWORD=... OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... \
+  python tests/python/run_all.py
 
 # 单套件
-REGRESSION_PASSWORD=... python tests/python/test_a_auth.py
+REGRESSION_PASSWORD=... OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... \
+  python tests/python/test_a_auth.py
 ```
 
 依赖：Python 3.10+ 标准库即可；`test_ws_res.py` 需要 `pip install "websockets>=14"`、
 `test_ws_socketio.py` 需要 `pip install "python-socketio>=5" aiohttp`（AsyncClient 的
-websocket 与轮询传输都依赖 `aiohttp`；任一未安装时该套件自跳过）。
+websocket 与轮询传输都依赖 `aiohttp`；任一未安装时该套件自跳过），
+`scripts/seed_oauth_client.py` 需要 `pip install psycopg2-binary`。

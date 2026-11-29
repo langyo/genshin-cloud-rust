@@ -82,7 +82,75 @@ Mounted under `/system/*`, these are the administration and account surface.
 | Invitation | `/system/invitation` | Invitation-code generation, consumption, listing. |
 | Archive | `/system/archive` | Per-user save-slot archives (get/put/save/rename/restore/delete). |
 | Action log | `/system/action_log` | Audit log of administrative actions. |
-| OAuth | `/oauth/token` | OAuth2 token issuance (JWT + JWKS, RS256 or HS256; grants: password, QQ, refresh_token, client_credentials). |
+| OAuth | `/oauth/token` | OAuth2 token issuance (JWT + JWKS, RS256 or HS256; grants: password, QQ, refresh_token, client_credentials). Every grant first authenticates the OAuth **client** against `oauth_client_details` — see [Authentication](#authentication) below. |
+
+## Authentication
+
+Public endpoints (Java gateway `pass-filter`): `/oauth/token`,
+`/.well-known/jwks.json`, `/system/invitation/info`,
+`/system/invitation/consume`, `/system/user/register/qq`, `/health`, `/metrics`.
+
+### How protected endpoints reject (Java gateway parity)
+
+| Request | Status | Body | `WWW-Authenticate` |
+| --- | --- | --- | --- |
+| No `Authorization` header on `/api/**` | 401 | empty | `Bearer` |
+| No `Authorization` header on any other protected path (`/system/**`, …) | 403 | empty | none |
+| `Authorization` header present but the token is invalid / expired / revoked | 401 | empty | `Bearer error="invalid_token", error_description="Invalid or expired token", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1"` |
+| Valid token but the role is below the endpoint's threshold | 403 | empty | none |
+
+All of these carry an **empty body and no `Content-Type`** (the Java
+`response.setComplete()` shape), unlike the business-level
+`DomainError::BadRequest` / `Forbidden` responses (400 / 403 + R envelope). The
+first two rows come from two different Java components: the resource-server
+entry point (`.authenticated()` on `/api/**`, which runs before the gateway
+filters) and the gateway `TokenConvertFilter`. The invalid-token message is
+fixed and never echoes internal decoding details.
+
+> Deliberate deviation: the Java gateway lets a `Basic` header through on
+> protected paths (`TokenConvertFilter`'s `token.contains("Basic")`); this
+> backend requires a valid bearer on every protected path instead.
+
+### Client authentication on `/oauth/token`
+
+Every grant (`password` / `refresh_token` / `client_credentials`) first
+authenticates the OAuth **client** against the `oauth_client_details` table
+(Java `clients.withClientDetails(...)`). Credentials travel on two channels,
+with Java's precedence:
+
+1. request parameters `client_id` / `client_secret` (query,
+   `application/x-www-form-urlencoded` or multipart form — Java
+   `allowFormAuthenticationForClients()`);
+1. `Authorization: Basic base64(client_id:client_secret)` (what the admin
+   frontend sends for login and refresh).
+
+The secret is verified the way Spring's delegating `PasswordEncoder` does it:
+`{noop}` and `{bcrypt}` (`$2a$` / `$2b$` / `$2y$`) are supported; no prefix or
+any other prefix is an invalid client. When `authorized_grant_types` is
+populated and does not list the requested grant, the endpoint answers 400
+`unauthorized_client`. A failing lookup (missing table, connection error)
+never issues a token (fail closed).
+
+| Case | Status | Body |
+| --- | --- | --- |
+| No client credentials | 401 | Spring Boot default error body `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}` plus `WWW-Authenticate: Basic realm="oauth2/client"` |
+| Basic channel: unknown client / wrong secret | 401 | same as above (does not reveal whether the client_id exists) |
+| Request-parameter channel: unknown client / wrong secret | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| Missing `grant_type` (including form fields sent inside a JSON body) | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
+| Unsupported grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| Client not authorized for that grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+
+Successful token responses carry `Cache-Control: no-store`, `Pragma: no-cache`
+and `Content-Type: application/json;charset=UTF-8`, and no `Expires`; error
+responses are OAuth2 error bodies (also no-store). A JSON body is **not** a
+parameter source (same as Java's `request.getParameter`): the frontend's
+refresh sends its parameters in the query string and is unaffected.
+
+How to provision client rows is documented in `deploy/README.md`; local and CI
+setups seed fake credentials with `scripts/seed_oauth_client.py`. `userRoles` in
+login and refresh responses are the Java `RoleEnum` codes (`ADMIN` /
+`MAP_MANAGER` / `MAP_BETA` / `MAP_PUNCTUATE` / `MAP_USER` / `VISITOR`), which
+the frontend uses to look up permission masks.
 
 ## Observability
 
@@ -216,6 +284,74 @@ Behaviour notes per endpoint:
 - `POST /api/score/data` and `POST /api/score/generate`: the requested range
   is aligned to +08:00 calendar days (start of the first day through
   23:59:59 of the last one, Java `calculateSpan`).
+
+## Response envelope
+
+Every endpoint except OAuth, the `*_doc` binary exports and the observability
+
+probes answers with the Java `R<T>` envelope (`CommonResponse`,
+
+`packages/utils/src/models/wrapper.rs`):
+
+```json
+{"error": false, "errorStatus": 200, "errorData": null, "message": "成功", "data": null, "users": {}, "time": "2026-11-13T09:14:37"}
+```
+
+- **Success**: `message` is always 「成功」 and `errorStatus` is 200.
+
+- **Failure**: HTTP 200 with `error: true` (business exception
+
+`errorStatus` 500, validation 501) and the business text in `message`;
+
+authentication failures use the real 401 / 403 status codes.
+
+- **`users`**: `{"<user id>": SysUserSmallVo}`. The value is always the six
+
+string fields `username` / `nickname` / `qq` / `phone` / `logo` / `remark`
+
+(nullable, no `id`). Only the endpoints listed below fill it, with the
+
+**creator ∪ last editor of the returned records**, **including soft-deleted
+
+users** (Java `selectUserWithDelete`).
+
+- **List endpoints** answer with the Java `PageListVo`:
+
+`{"record": [], "total": 0, "size": 10}`. A body-less request is page 1 of
+
+10 and `size` is the page size (capped at 200); the notice list is the
+
+exception — its `size` is the number of records on the current page.
+
+| Endpoints that fill `users` | Records used |
+| --- | --- |
+| `POST /api/history/get/list` | history records on the current page |
+| `POST /api/icon/get/list`, `POST /api/icon/get/single/{iconId}` | icons on the current page / the single icon |
+| `POST /api/icon_type/get/list` | icon types on the current page |
+| `POST /api/item/get/list`, `POST /api/item/get/list_byid` | items on the current page / the matched items |
+| `POST /api/notice/get/list` | notices on the current page |
+| `POST /system/invitation/list` | invitations on the current page |
+| `POST /api/marker/get/list_byinfo`, `/list_byid`, `/page` | the returned markers |
+
+Every endpoint outside the table currently leaves `users` as `{}`: Java does
+
+not fill it for `item_common` or the user list either; the rest (such as
+
+`item_type` and the area endpoints) are known gaps tracked in the
+
+[Java Sync Roadmap](./sync-with-java-roadmap.md).
+
+## The `typeIdList` list filter
+
+`POST /api/item/get/list` and `POST /api/icon/get/list` give `typeIdList` the
+
+Java semantics (`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`):
+
+| Request | Item list | Icon list |
+| --- | --- | --- |
+| field absent | no filter | no filter |
+| `[]` | still joins `item_type_link` and requires a live link: only items owning **at least one live type link** | no filter |
+| `[t, …]` | records matching at least one of the types; zero matches → empty page | same |
 
 ## Notes on parity
 

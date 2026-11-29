@@ -241,11 +241,106 @@ nonexistent area on update/delete; the icon-deletion guard (an icon that is
 still referenced cannot be deleted); too-long area names answer 200 +
 `请求失败` instead of a 500.
 
-Follow-ups still open after this wave: the `users` map helper skips
-soft-deleted users (Java `selectUserWithDelete` includes them); area update
-ignores the client `version` (Java answers `data:false` on a stale version);
-`createArea` does not copy the public items (`item_area_public`) into the
-new area.
+Follow-ups still open after this wave: area update ignores the client
+`version` (Java answers `data:false` on a stale version); `createArea` does
+not copy the public items (`item_area_public`) into the new area.
+
+## 2026-11 response-envelope wave (Java → Rust dual-environment diff)
+
+Input: the 2026-11-13 Java → Rust dual-environment comparison report. The
+
+response envelope, the `users` dictionary and the list `data` shapes were
+
+re-checked endpoint by endpoint against the Java source and closed (the
+
+envelope contract is described in the [API reference](./api-reference.md#response-envelope)):
+
+- **Success `message`**: a successful `CommonResponse` now carries the fixed
+
+Java `Codes.SUCCESS` text 「成功」 instead of an empty string; error
+
+envelopes keep their own business text.
+
+- **`users` collection rule**: aligned with Java `UserAppenderService` — the
+
+**creator ∪ last editor of the returned records** (most endpoints only took
+
+the creator before, and the notice list took the whole filtered set), and the
+
+lookup no longer filters soft-deleted users (Java `selectUserWithDelete`).
+
+`POST /api/icon/get/single/{iconId}` and `POST /api/icon_type/get/list` now
+
+attach `users` as well.
+
+- **Default paging**: a body-less request is page 1 of 10 everywhere (Java
+
+`PageSearchDto`). `POST /api/icon/get/list` used to return every icon while
+
+still reporting `size: 10`, and `POST /api/history/get/list` defaulted to 20.
+
+- **Implicit ordering**: queries that Java issues without ORDER BY (history,
+
+icon, icon_type, notice) no longer get a Rust-invented sort, so a body-less
+
+request returns the same rows as Java; `POST /api/item/get/list` gained the
+
+Java `ORDER BY …, id ASC` tiebreaker and `POST /api/item/get/list_byid` sorts
+
+by `sortIndex` descending. The notice list implements Java's multi-key
+
+comparator sort (it used to sort by `sortIndex` descending regardless of the
+
+requested `sort`) and fixes the filter semantics of `channels: []`,
+
+`getValid: false` and blank `title`.
+
+- **`typeIdList` filter**: `POST /api/item/get/list` answered an empty page
+
+for `typeIdList: []` (the frontend's default request when no type is picked),
+
+where Java still joins `item_type_link` and requires a live link. Now: absent →
+
+no filter, `[]` → items owning at least one live type link, non-empty → the
+
+type filter (zero matches stays an empty page); the icon list treats an empty
+
+list as no filter, like Java. Contract in the
+
+[API reference](./api-reference.md#the-typeidlist-list-filter).
+
+- **Element field sets**: dropped the fields the Java VOs do not have —
+
+`delFlag` (history, icon_type) and `iconTag` (item); `countSplit` is always
+
+`{}` and the item list reports `count: 0` when nothing is linked; user list
+
+and invitation list records carry the full Java `SysUserVo` /
+
+`SysUserInvitationVo` field sets (`version` / `updaterId` / `updateTime`);
+`POST /api/item_common/get/list` records are the Java
+
+`ItemAreaPublicVo` (its `id` is the link-row id, not the item id).
+
+- **Role list**: `GET /system/role/list` always emits `sort: null` (Java's
+
+`CglibUtil.copy` skips `int → Integer` properties), and the beta tester's
+
+`code` changed from `MAP_NEIGUI` to the Java `RoleEnum.MAP_BETA` (the
+
+frontend's `RoleTypeEnum` looks its permission mask up by this string).
+
+Not in this wave, tracked as follow-ups: both `item_type` list endpoints fill
+
+`users` in Java as well; the 200-row `size` cap of every paginated domain
+
+truncates the frontend's 500-row full sync requests (Java has no cap); the
+
+user list's `username` and the invitation list's `code` / `username` are
+
+fuzzy matches in Java; the notice `transformer` (HTML → Unity rich text) is
+
+not implemented.
 
 ## Follow-ups
 
