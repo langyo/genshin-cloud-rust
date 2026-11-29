@@ -1,0 +1,1226 @@
+//! Write-path validation parity tests — Java `@RequestBody` semantics for the
+//! area / marker / marker_link / device / invitation / score domains.
+//!
+//! Three layers, in order:
+//!
+//! 1. **Wire shapes** (no DB): the request bodies Java accepts — missing
+//!    fields, explicit `null`, numeric strings, unknown fields — parse into the
+//!    request models, while the shapes Jackson rejects still fail
+//!    deserialization (the router then rejects the request, as Spring does).
+//! 2. **Function-level guards** (mock connection with no canned rows): the Java
+//!    business validations run *before* any query and surface the exact Chinese
+//!    messages through `DomainError::Business`; the HTTP layer turns a body that
+//!    used to be a 422 extractor rejection into the Java 200 + envelope.
+//! 3. **DB-backed** (gated on `GCS_TEST_DB`, like the other `*_db` suites): the
+//!    SQL-level behaviours — Java `listArea` traversal / ordering, the `users`
+//!    map, merge-on-update for areas, marker create/update with minimal bodies,
+//!    and linkage create / read / delete. Rows are created under the `cstream_`
+//!    / `CSTREAM_` prefix and hard-deleted afterwards, so the suite never drops
+//!    or truncates existing tables and can run against a shared database.
+
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{Request, StatusCode, header},
+};
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use _database::DatabaseConnectionMap;
+use _database::models::{
+    area::area as area_model, area::item_area_public as iap_model,
+    common::history as history_model, item::item as item_model, marker::marker as marker_model,
+    marker::marker_item_link as mil_model, marker::marker_linkage as linkage_model,
+    system::sys_user as sys_user_model, tag::tag as tag_model,
+};
+use _functions::functions::api::{
+    area as area_fns, marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
+};
+use _functions::functions::system::{device as device_fns, invitation as invitation_fns};
+use _utils::{
+    db_operations::SafeEntityTrait,
+    errors::DomainError,
+    jwt::AuthInfo,
+    models::{
+        AreaListResponse, CommonResponse, MarkerVO, SysUserVO,
+        area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
+        marker::MarkerUpdateData,
+        marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
+    },
+    types::{AccessPolicyList, HiddenFlag, IconStyleType, SystemUserRole},
+};
+
+const TEST_JWT_SECRET: &str = "write-validation-test-secret-0123456789abcd";
+
+fn stub_auth(id: i64, role: SystemUserRole) -> AuthInfo {
+    let now = chrono::Utc::now();
+    AuthInfo {
+        info: SysUserVO {
+            id,
+            username: "cstream_stub".into(),
+            nickname: None,
+            qq: None,
+            phone: None,
+            logo: None,
+            role_id: role,
+            access_policy: AccessPolicyList(vec![]),
+            remark: None,
+        },
+        created_at: now,
+        expires_at: now + chrono::Duration::days(1),
+    }
+}
+
+/// 从 `anyhow::Error` 里取出业务文案（非 Business 错误即测试失败）。
+fn business_message(err: anyhow::Error) -> String {
+    match err.downcast_ref::<DomainError>() {
+        Some(DomainError::Business(message)) => message.clone(),
+        _ => panic!("expected a business error, got {err:?}"),
+    }
+}
+
+/// 未预置任何查询结果的 mock 连接：任何 SQL 都会失败——被测的守卫必须在
+/// 触库之前返回。
+fn mock_map() -> DatabaseConnectionMap {
+    DatabaseConnectionMap {
+        pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
+        redis_conn: None,
+        minio_conn: None,
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: Value) -> T {
+    serde_json::from_value(body).expect("request body must parse")
+}
+
+fn must_be_rejected<T: serde::de::DeserializeOwned>(body: Value) {
+    assert!(
+        serde_json::from_value::<T>(body.clone()).is_err(),
+        "must be rejected: {body}"
+    );
+}
+
+fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Wire shapes — area
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 地区新增 / 修改共用 Java `AreaVo`：每个字段都可空（缺省与 null 等价），
+/// 数字字符串按数值强制转换，未知字段被忽略。
+#[test]
+fn area_request_bodies_follow_jackson_semantics() {
+    // 报告里的 422 场景：新增缺 parentId / 修改缺 version，Jackson 都接受
+    let minimal: AreaAddRequest = parse(json!({"name": "n", "code": "c"}));
+    assert_eq!(minimal.parent_id, None);
+    assert_eq!(minimal.id, None);
+    assert_eq!(minimal.version, None);
+    assert_eq!(minimal.hidden_flag, None);
+    assert_eq!(minimal.sort_index, None);
+
+    let update: AreaUpdateRequest =
+        parse(json!({"id": 1, "name": "n", "code": "c", "parentId": -1}));
+    assert_eq!(
+        update.version, None,
+        "update body without version must parse"
+    );
+    assert_eq!(update.parent_id, Some(-1));
+
+    let nulled: AreaAddRequest =
+        parse(json!({"parentId": null, "hiddenFlag": null, "iconId": null}));
+    assert_eq!(nulled.parent_id, None);
+    assert_eq!(nulled.hidden_flag, None);
+    assert_eq!(nulled.icon_id, None);
+
+    let coerced: AreaAddRequest = parse(json!({
+        "id": "7", "version": "2", "parentId": " 12 ", "iconId": "3",
+        "sortIndex": 40.0, "specialFlag": 1.9, "hiddenFlag": "1",
+        "isFinal": true, "iconTag": "tag", "creatorId": 99, "unknownField": [1],
+    }));
+    assert_eq!(coerced.id, Some(7));
+    assert_eq!(coerced.version, Some(2));
+    assert_eq!(coerced.parent_id, Some(12));
+    assert_eq!(coerced.icon_id, Some(3));
+    assert_eq!(coerced.sort_index, Some(40));
+    assert_eq!(coerced.special_flag, Some(1));
+    assert_eq!(coerced.hidden_flag, Some(HiddenFlag::Hidden));
+
+    // Jackson 同样拒绝的形态（Spring 400）——Rust 只需拒绝，不需要构造响应体
+    must_be_rejected::<AreaAddRequest>(json!({"name": "n", "code": "c", "parentId": "abc"}));
+    must_be_rejected::<AreaAddRequest>(json!({"parentId": {}}));
+    must_be_rejected::<AreaAddRequest>(json!({"parentId": []}));
+    must_be_rejected::<AreaAddRequest>(json!({"parentId": true}));
+    must_be_rejected::<AreaAddRequest>(json!({"parentId": 1e300}));
+    must_be_rejected::<AreaAddRequest>(json!({"sortIndex": 3_000_000_000i64}));
+    must_be_rejected::<AreaAddRequest>(json!({"hiddenFlag": 9}));
+}
+
+/// 地区列表（Java `AreaSearchVo`）：isTraverse / parentId 都可空。
+#[test]
+fn area_list_request_follows_jackson_semantics() {
+    let empty: AreaListRequest = parse(json!({}));
+    assert_eq!(
+        (empty.is_traverse, empty.parent_id, empty.hidden_flag),
+        (None, None, None)
+    );
+
+    let req: AreaListRequest = parse(json!({"isTraverse": null, "parentId": "-1"}));
+    assert_eq!((req.is_traverse, req.parent_id), (None, Some(-1)));
+
+    // 前端 area store 的固定形态
+    let req: AreaListRequest = parse(json!({"parentId": -1, "isTraverse": true}));
+    assert_eq!((req.is_traverse, req.parent_id), (Some(true), Some(-1)));
+
+    must_be_rejected::<AreaListRequest>(json!({"parentId": "root"}));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Wire shapes — marker link
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn marker_link_request_bodies_follow_jackson_semantics() {
+    // 端点缺省 / null：不再 422，而是由函数层按「无效的关联节点ID」返回
+    let links: Vec<MarkerLinkage> = parse(json!([{}]));
+    assert_eq!((links[0].from_id, links[0].to_id), (None, None));
+    let links: Vec<MarkerLinkage> = parse(json!([{"fromId": null, "toId": 5}]));
+    assert_eq!((links[0].from_id, links[0].to_id), (None, Some(5)));
+
+    let links: Vec<MarkerLinkage> = parse(json!([{
+        "fromId": "12", "toId": 7.0, "linkAction": "TRIGGER", "path": [], "groupId": "g",
+    }]));
+    assert_eq!((links[0].from_id, links[0].to_id), (Some(12), Some(7)));
+
+    let del: MarkerLinkDeleteRequest = parse(json!({"groupIds": ["g"], "ids": ["1", null, 2]}));
+    assert_eq!(del.group_ids, Some(vec!["g".to_string()]));
+    assert_eq!(del.ids, Some(vec![1, 2]));
+    let del: MarkerLinkDeleteRequest = parse(json!({}));
+    assert_eq!((del.group_ids, del.ids), (None, None));
+
+    let list: MarkerLinkListRequest = parse(json!({}));
+    assert_eq!((list.is_traverse, list.group_ids), (None, None));
+
+    must_be_rejected::<MarkerLinkage>(json!({"fromId": "abc", "toId": 1}));
+    must_be_rejected::<MarkerLinkage>(json!({"fromId": 1, "toId": true}));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Function-level guards (no canned rows: any query fails)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Java createArea / updateArea：父节点、名称、代码守卫在任何查询之前执行。
+#[tokio::test]
+async fn area_guards_run_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+
+    // bi.area.missing-parentId-rejected / scenario.boundary.area-add-empty
+    let err = area_fns::do_add(&map, auth.clone(), parse(json!({"name": "n", "code": "c"})))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "父节点不能为空");
+    let err = area_fns::do_add(&map, auth.clone(), parse(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "父节点不能为空");
+
+    // 新增请求体回显了与 parentId 相同的 id（Java createArea 的自环判定）
+    let err = area_fns::do_add(
+        &map,
+        auth.clone(),
+        parse(json!({"id": 7, "parentId": 7, "name": "n", "code": "c"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "指定的父节点无效");
+
+    // 名称 / 代码守卫（父节点校验之后）
+    let err = area_fns::do_add(
+        &map,
+        auth.clone(),
+        parse(json!({"code": "c", "parentId": -1})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "地区名称不能为空");
+    let err = area_fns::do_add(
+        &map,
+        auth.clone(),
+        parse(json!({"name": "n", "parentId": -1})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "地区代码不能为空");
+
+    // 修改：缺 parentId / 自环 / 缺 id
+    let err = area_fns::do_update(
+        &map,
+        auth.clone(),
+        parse(json!({"id": 7, "name": "n", "code": "c"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "父节点不能为空");
+    // bi.area.self-loop-rejected / invariant.area.self-parent
+    let err = area_fns::do_update(
+        &map,
+        auth.clone(),
+        parse(json!({"id": 7, "parentId": 7, "name": "n", "code": "c"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "指定的父节点无效");
+    let err = area_fns::do_update(
+        &map,
+        auth,
+        parse(json!({"name": "n", "code": "c", "parentId": -1})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "地区不存在");
+}
+
+/// Java checkLinkList：端点校验先于任何查询。
+#[tokio::test]
+async fn marker_link_validation_runs_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::MapPunctuate);
+
+    // 报告里的 invariant.link.create / ws.marker-linked：请求体 [{}]（点位 id
+    // 缺省）在 Java 侧是「无效的关联节点ID」而不是 400
+    let err = marker_link_fns::do_link(&map, auth.clone(), parse(json!([{}])))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的关联节点ID");
+    let err =
+        marker_link_fns::do_link(&map, auth.clone(), parse(json!([{"fromId": 0, "toId": 0}])))
+            .await
+            .unwrap_err();
+    assert_eq!(business_message(err), "无效的关联节点ID");
+    let err = marker_link_fns::do_link(&map, auth, parse(json!([])))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "关联数据不可为空");
+}
+
+/// 点位更新缺 id：Java 是 NPE 500，本实现归入乐观锁分支的同一条文案，
+/// 而不是提取器 422。
+#[tokio::test]
+async fn marker_update_without_id_is_a_business_error() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::MapPunctuate);
+    let err = marker_fns::do_update_single(&map, auth, parse(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "该点位已更新，请重新提交");
+}
+
+/// Java searchPage：userId 必填；updateDevice：id 缺省 → `data:false`。
+#[tokio::test]
+async fn device_list_requires_user_id_and_update_is_idempotent() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+
+    // inventory.device.searchPage / scenario.paging.device-default
+    let err = device_fns::do_list(&map, auth.clone(), None, None, None, None, None, 10, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "用户ID不能为空");
+
+    let updated = device_fns::do_update(&map, auth, None, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.data,
+        Some(false),
+        "missing id answers data:false like Java"
+    );
+}
+
+/// Java checkInvitation：code、username 守卫在任何查询之前执行。
+#[tokio::test]
+async fn invitation_info_validates_code_and_username() {
+    let map = mock_map();
+    let ip: std::net::SocketAddr = "192.0.2.1:40000".parse().unwrap();
+
+    // inventory.invitation.checkInvitation
+    let err = invitation_fns::do_info_public(&map, ip, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "邀请码不能为空");
+    let err = invitation_fns::do_info_public(&map, ip, Some("  ".into()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "邀请码不能为空");
+    let err = invitation_fns::do_info_public(&map, ip, Some("C-1".into()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "用户名不能为空");
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let err = invitation_fns::do_info(&map, auth, None, Some("u".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "邀请码不能为空");
+}
+
+/// Java validateData：时间范围先于颗粒度校验，在任何查询之前执行。
+#[tokio::test]
+async fn score_range_validation_runs_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let t = 1_762_992_000_000.0;
+
+    // inventory.score.getData
+    let err = score_fns::do_get_score_data(&map, auth.clone(), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的时间范围");
+    let err = score_fns::do_get_score_data(&map, auth.clone(), Some(t), None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的时间范围");
+    let err = score_fns::do_get_score_data(&map, auth.clone(), Some(t), Some(t), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的时间颗粒度");
+
+    let err = score_fns::do_generate_score(&map, auth, None, Some(t), None, Some("DAY"))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的时间范围");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. HTTP layer — the public invitation endpoint end to end
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 与 http_layer_test 相同的进程级准备：rustls CryptoProvider + JWT secret
+/// （router() 组装 CDN 客户端、鉴权中间件都会用到）。
+fn setup() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // SAFETY: 本 binary 的所有测试写入同一个值。
+    unsafe { std::env::set_var("JWT_SECRET", TEST_JWT_SECRET) };
+}
+
+/// 注入真实监听器会提供的 ConnectInfo（/invitation/info 的限流按对端 IP 计数）。
+fn with_connect_info(req: Request<Body>) -> Request<Body> {
+    let (mut parts, body) = req.into_parts();
+    parts.extensions.insert(ConnectInfo(
+        "192.0.2.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    Request::from_parts(parts, body)
+}
+
+async fn post_json(uri: &str, body: &str) -> (StatusCode, Value) {
+    let app = _router::routes::router(std::sync::Arc::new(mock_map()))
+        .await
+        .expect("failed to assemble router");
+    let resp = app
+        .oneshot(with_connect_info(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("build request"),
+        ))
+        .await
+        .expect("call router");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let value = serde_json::from_slice(&bytes).expect("body is JSON");
+    (status, value)
+}
+
+/// `POST /system/invitation/info` 缺邀请码：Java 是 HTTP 200 +
+/// `{error:true, errorStatus:500, message:"邀请码不能为空", data:null}`，
+/// 不再是提取器的 422 text/plain。
+#[tokio::test]
+async fn invitation_info_with_empty_body_answers_business_error() {
+    setup();
+
+    let (status, body) = post_json("/system/invitation/info", "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["error"], json!(true));
+    assert_eq!(body["errorStatus"], json!(500));
+    assert_eq!(body["message"], json!("邀请码不能为空"));
+    assert_eq!(body["data"], Value::Null);
+
+    let (status, body) = post_json("/system/invitation/info", r#"{"code": "C-1"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["message"], json!("用户名不能为空"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. DB-backed behaviours (GCS_TEST_DB)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn add_area(map: &DatabaseConnectionMap, auth: &AuthInfo, body: Value) -> i64 {
+    area_fns::do_add(map, auth.clone(), parse(body))
+        .await
+        .expect("area add")
+        .data
+        .expect("area id")
+}
+
+async fn area_ids(map: &DatabaseConnectionMap, auth: &AuthInfo, body: Value) -> Vec<i64> {
+    let listed: CommonResponse<AreaListResponse> =
+        area_fns::do_list(map, auth.clone(), parse(body))
+            .await
+            .expect("area list");
+    listed
+        .data
+        .expect("area list payload")
+        .0
+        .iter()
+        .map(|a| a.id)
+        .collect()
+}
+
+async fn add_marker(map: &DatabaseConnectionMap, auth: &AuthInfo, body: Value) -> i64 {
+    marker_fns::do_add_single(map, auth.clone(), parse(body))
+        .await
+        .expect("marker add")
+        .data
+        .expect("marker id")
+}
+
+async fn load_markers(
+    map: &DatabaseConnectionMap,
+    auth: &AuthInfo,
+    ids: Vec<i64>,
+) -> CommonResponse<Vec<MarkerVO>> {
+    marker_fns::do_get_list_by_id(map, auth.clone(), ids)
+        .await
+        .expect("marker list_byid")
+}
+
+/// 与 api_db_test 相同的外键剥离建表语句，但带 `IF NOT EXISTS`：CI 的全新库
+/// 由此建表；已有表的库上则是空操作（绝不 drop / truncate 既有表）。
+fn create_table_if_not_exists<E>(entity: E) -> String
+where
+    E: EntityTrait,
+{
+    let schema = sea_orm::Schema::new(sea_orm::DbBackend::Postgres);
+    let mut stmt = schema.create_table_from_entity(entity);
+    stmt.if_not_exists();
+    let sql = stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder);
+    regex_lite::Regex::new(
+        r#",(?:\s)*CONSTRAINT "fk-[^"]+" FOREIGN KEY \([^)]+\) REFERENCES (?:"[^"]+"\.)?"[^"]+" \([^)]+\)"#,
+    )
+    .expect("static regex")
+    .replace_all(&sql, "")
+    .into_owned()
+}
+
+async fn test_db() -> Option<sea_orm::DatabaseConnection> {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
+        return None;
+    }
+    match _database::connect_db_map().await {
+        Ok(map) => Some(map.pg_conn),
+        Err(e) => {
+            eprintln!("skipped: connect_db_map failed: {e}");
+            None
+        },
+    }
+}
+
+async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    let schema = _database::default_schema();
+    db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+        .await?;
+    for ddl in [
+        create_table_if_not_exists(sys_user_model::Entity),
+        create_table_if_not_exists(area_model::Entity),
+        create_table_if_not_exists(tag_model::Entity),
+        create_table_if_not_exists(item_model::Entity),
+        create_table_if_not_exists(history_model::Entity),
+        create_table_if_not_exists(marker_model::Entity),
+        create_table_if_not_exists(mil_model::Entity),
+        create_table_if_not_exists(linkage_model::Entity),
+        create_table_if_not_exists(iap_model::Entity),
+    ] {
+        db.execute_unprepared(&ddl).await?;
+    }
+    Ok(())
+}
+
+/// 清掉本套件遗留 / 刚创建的全部 `cstream_` 行（硬删除，含软删行）。
+async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    // 其他 DB 套件会重建 marker 表（自增 id 从头开始）却留下自己的
+    // marker_item_link / marker_linkage 行：本套件新建的点位一旦复用了这些
+    // id，就会「继承」别人的旧关联（CI 的 DB integration job 在同一个库里顺序
+    // 跑全部目标，必然撞上）。指向不存在 / 已删除点位的关联是任何读路径都
+    // 触达不到的垃圾数据（产品删除点位时总是连同关联一起处理），一并清掉。
+    let live_markers: Vec<i64> = marker_model::Entity::find()
+        .select_only()
+        .column(marker_model::Column::Id)
+        .filter(marker_model::Column::DelFlag.eq(false))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let stale_links = mil_model::Entity::delete_many();
+    let stale_linkages = linkage_model::Entity::delete_many();
+    if live_markers.is_empty() {
+        stale_links.exec(db).await?;
+        stale_linkages.exec(db).await?;
+    } else {
+        stale_links
+            .filter(mil_model::Column::MarkerId.is_not_in(&live_markers))
+            .exec(db)
+            .await?;
+        stale_linkages
+            .filter(
+                sea_orm::Condition::any()
+                    .add(linkage_model::Column::FromId.is_not_in(&live_markers))
+                    .add(linkage_model::Column::ToId.is_not_in(&live_markers)),
+            )
+            .exec(db)
+            .await?;
+    }
+
+    let users: Vec<i64> = sys_user_model::Entity::find()
+        .filter(sys_user_model::Column::Username.starts_with("cstream_"))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|u| u.id)
+        .collect();
+    if !users.is_empty() {
+        let markers: Vec<i64> = marker_model::Entity::find()
+            .filter(marker_model::Column::CreatorId.is_in(&users))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        if !markers.is_empty() {
+            linkage_model::Entity::delete_many()
+                .filter(
+                    sea_orm::Condition::any()
+                        .add(linkage_model::Column::FromId.is_in(&markers))
+                        .add(linkage_model::Column::ToId.is_in(&markers)),
+                )
+                .exec(db)
+                .await?;
+            mil_model::Entity::delete_many()
+                .filter(mil_model::Column::MarkerId.is_in(&markers))
+                .exec(db)
+                .await?;
+            marker_model::Entity::delete_many()
+                .filter(marker_model::Column::Id.is_in(markers))
+                .exec(db)
+                .await?;
+        }
+        history_model::Entity::delete_many()
+            .filter(history_model::Column::CreatorId.is_in(&users))
+            .exec(db)
+            .await?;
+        let item_ids: Vec<i64> = item_model::Entity::find()
+            .filter(item_model::Column::Name.starts_with("cstream_"))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        if !item_ids.is_empty() {
+            // 公共物品引用先于物品删除（item_area_public.item_id 外键指向 item）。
+            iap_model::Entity::delete_many()
+                .filter(iap_model::Column::ItemId.is_in(&item_ids))
+                .exec(db)
+                .await?;
+            mil_model::Entity::delete_many()
+                .filter(mil_model::Column::ItemId.is_in(&item_ids))
+                .exec(db)
+                .await?;
+            item_model::Entity::delete_many()
+                .filter(item_model::Column::Id.is_in(item_ids))
+                .exec(db)
+                .await?;
+        }
+        area_model::Entity::delete_many()
+            .filter(area_model::Column::Code.starts_with("CSTREAM_"))
+            .exec(db)
+            .await?;
+        sys_user_model::Entity::delete_many()
+            .filter(sys_user_model::Column::Id.is_in(users))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 仅保留本套件创建的地区 id（共享库上还有其他数据），保持原顺序。
+fn only<'a>(ids: &'a [i64], mine: &'a [i64]) -> Vec<&'a i64> {
+    ids.iter().filter(|id| mine.contains(id)).collect()
+}
+
+/// SQL 层行为对齐 Java：listArea 的遍历 / 排序 / 可见性、users 字典、
+/// 修改时「缺省字段保持原值」，以及点位 / 关联的最小请求体写入链路。
+#[tokio::test]
+async fn area_marker_link_write_paths_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let now = chrono::Utc::now().naive_utc();
+    let run = format!("cstream_{}", now.and_utc().timestamp_millis() % 100_000_000);
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set(
+            _utils::bcrypt::generate_storage_password("cstream-test-password")
+                .expect("hash test password"),
+        ),
+        nickname: Set(Some("cstream".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed cstream user")
+    .last_insert_id;
+
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    // ── 地区树：root(-1) → child → grand；root 下另有 Beta 地区；
+    //    orphan 挂在不存在的父级上（Java 的遍历永远到不了它）────────────
+    let root = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_root"), "code": "CSTREAM_ROOT", "parentId": -1,
+            "sortIndex": 1, "specialFlag": 3,
+        }),
+    )
+    .await;
+    let child = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_child"), "code": "CSTREAM_CHILD", "parentId": root,
+            "sortIndex": 5,
+        }),
+    )
+    .await;
+    let grand = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_grand"), "code": "CSTREAM_GRAND", "parentId": child,
+            "sortIndex": 5,
+        }),
+    )
+    .await;
+    let orphan = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_orphan"), "code": "CSTREAM_ORPHAN",
+            "parentId": 987_654_321, "sortIndex": 9,
+        }),
+    )
+    .await;
+    let beta = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_beta"), "code": "CSTREAM_BETA", "parentId": root,
+            "sortIndex": 1, "hiddenFlag": 2,
+        }),
+    )
+    .await;
+    let mine = [root, child, grand, orphan, beta];
+
+    // 遍历（前端固定形态）：从 -1 可达的全部地区，sortIndex 降序且稳定
+    let traversed = area_fns::do_list(
+        &map,
+        admin.clone(),
+        parse(json!({"parentId": -1, "isTraverse": true})),
+    )
+    .await
+    .expect("area list");
+    let ids: Vec<i64> = traversed
+        .data
+        .as_ref()
+        .expect("area list payload")
+        .0
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(
+        only(&ids, &mine),
+        vec![&child, &grand, &root, &beta],
+        "traverse: reachable areas only, sortIndex desc (stable)"
+    );
+    assert!(
+        !ids.contains(&orphan),
+        "ghost-parent areas are unreachable, like Java"
+    );
+
+    // users 字典（Java UserAppenderService）：创建人 = 更新人 = 当前用户
+    let user_key = user_id.to_string();
+    assert_eq!(
+        traversed.users[user_key.as_str()]["username"],
+        json!(run),
+        "area list carries the users map"
+    );
+
+    // 可见性（hiddenFlagList）：MAP_MANAGER 等级看不到 Beta(2) 地区
+    let manager = stub_auth(user_id, SystemUserRole::MapManager);
+    let ids = area_ids(&map, &manager, json!({"parentId": -1, "isTraverse": true})).await;
+    assert_eq!(only(&ids, &mine), vec![&child, &grand, &root]);
+
+    // 非遍历：仅直接子级（parent_id 精确相等，含 -1 的根地区）
+    let ids = area_ids(&map, &admin, json!({"parentId": -1, "isTraverse": false})).await;
+    assert_eq!(
+        only(&ids, &mine),
+        vec![&root],
+        "direct children of the root"
+    );
+    let ids = area_ids(&map, &admin, json!({"parentId": root, "isTraverse": false})).await;
+    assert_eq!(only(&ids, &mine), vec![&child, &beta]);
+
+    // isTraverse 缺省：Java 为 NPE 500，本实现保留旧行为（返回全部可见地区）
+    let ids = area_ids(&map, &admin, json!({})).await;
+    assert_eq!(only(&ids, &mine).len(), 5);
+
+    // 单个地区：users 字典 + Java 文案「地区不存在」
+    let got = area_fns::do_get(&map, admin.clone(), root)
+        .await
+        .expect("area get");
+    assert_eq!(
+        got.data.as_ref().expect("area").special_flag,
+        3,
+        "specialFlag set on add is stored"
+    );
+    assert_eq!(got.users[user_key.as_str()]["username"], json!(run));
+    let err = area_fns::do_get(&map, admin.clone(), 987_654_321)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "地区不存在");
+
+    // ── 修改：请求体不带 version / hiddenFlag / sortIndex / specialFlag ──
+    // bi.area.parent-change / invariant.area.isFinal-override 这类最小请求体
+    // 必须被接受；缺省字段保持原值（Java BeanUtils.copyNotNull）。
+    let update: AreaUpdateRequest = parse(json!({
+        "id": root, "parentId": -1, "name": format!("{run}_root_v2"), "code": "CSTREAM_ROOT",
+    }));
+    assert_eq!(
+        area_fns::do_update(&map, admin.clone(), update)
+            .await
+            .expect("area update")
+            .data,
+        Some(true)
+    );
+    let got = area_fns::do_get(&map, admin.clone(), root)
+        .await
+        .expect("area get after update")
+        .data
+        .expect("area");
+    assert_eq!(got.name, format!("{run}_root_v2"));
+    assert_eq!(
+        got.special_flag, 3,
+        "missing specialFlag keeps the stored value"
+    );
+    assert_eq!(
+        got.sort_index, 1,
+        "missing sortIndex keeps the stored value"
+    );
+    assert_eq!(got.hidden_flag, HiddenFlag::Visible);
+    assert!(!got.is_final, "root still has children");
+
+    // 父级变更：grand 从 child 挪到 root，旧父级按剩余子级重算末端标志
+    let moved: AreaUpdateRequest = parse(json!({
+        "id": grand, "parentId": root, "name": format!("{run}_grand"), "code": "CSTREAM_GRAND",
+    }));
+    area_fns::do_update(&map, admin.clone(), moved)
+        .await
+        .expect("move area to another parent");
+    let child_vo = area_fns::do_get(&map, admin.clone(), child)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert!(child_vo.is_final, "old parent becomes a leaf again");
+    let grand_vo = area_fns::do_get(&map, admin.clone(), grand)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(grand_vo.parent_id, root);
+    let root_vo = area_fns::do_get(&map, admin.clone(), root)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert!(!root_vo.is_final, "new parent is no longer a leaf");
+
+    let err = area_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({"id": root, "parentId": root, "name": "x", "code": "y"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "指定的父节点无效");
+    let err = area_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({"id": 987_654_321, "parentId": -1, "name": "x", "code": "y"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "地区不存在");
+
+    // ── 点位：最小请求体新增（缺 hiddenFlag / markerTitle / position /
+    //    markerCreatorId），markerCreatorId 恒为当前用户（Java createMarker）──
+    let item_id = item_model::Entity::insert(item_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(Some(user_id)),
+        del_flag: Set(false),
+        name: Set(format!("{run}_item")),
+        area_id: Set(child),
+        default_refresh_time: Set(0),
+        default_content: Set(None),
+        default_count: Set(1),
+        icon_id: Set(0),
+        icon_style_type: Set(IconStyleType::Default),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+        special_flag: Set(Some(0)),
+    })
+    .exec(&db)
+    .await
+    .expect("seed cstream item")
+    .last_insert_id;
+
+    // ── Java createArea：公共物品（item_area_public）复制进每个新建地区 ──
+    iap_model::Entity::insert(iap_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        item_id: Set(item_id),
+    })
+    .exec(&db)
+    .await
+    .expect("mark cstream item public");
+    let with_commons = add_area(
+        &map,
+        &admin,
+        json!({
+            "name": format!("{run}_common"), "code": "CSTREAM_COMMON", "parentId": -1,
+        }),
+    )
+    .await;
+    let copies = item_model::Entity::find_safety()
+        .filter(item_model::Column::AreaId.eq(with_commons))
+        .all(&db)
+        .await
+        .expect("items in the new area");
+    assert_eq!(
+        copies.len(),
+        1,
+        "the public item is copied into the new area"
+    );
+    assert_eq!(copies[0].name, format!("{run}_item"));
+    assert_ne!(copies[0].id, item_id, "the copy is a new row");
+    // 撤销公共标记：后面的地区不应再带出复制品。
+    iap_model::Entity::delete_many()
+        .filter(iap_model::Column::ItemId.eq(item_id))
+        .exec(&db)
+        .await
+        .expect("unmark public");
+    item_model::Entity::delete_many()
+        .filter(item_model::Column::Id.eq(copies[0].id))
+        .exec(&db)
+        .await
+        .expect("drop the copy");
+    area_model::Entity::delete_many()
+        .filter(area_model::Column::Id.eq(with_commons))
+        .exec(&db)
+        .await
+        .expect("drop the area");
+
+    let punctuate = stub_auth(user_id, SystemUserRole::MapPunctuate);
+    let m1 = add_marker(
+        &map,
+        &punctuate,
+        json!({"itemList": [{"itemId": item_id, "count": 1}]}),
+    )
+    .await;
+    let m2 = add_marker(
+        &map,
+        &punctuate,
+        json!({
+            "markerTitle": format!("{run}_m2"), "position": "1,2", "hiddenFlag": null,
+            "itemList": null, "markerCreatorId": 123_456,
+        }),
+    )
+    .await;
+    assert!(m1 > 0 && m2 > 0 && m1 != m2);
+
+    // 空列表 / 负数 ID：Java 200 + data: []（不再 422）
+    assert!(
+        load_markers(&map, &admin, vec![])
+            .await
+            .data
+            .expect("empty list")
+            .is_empty()
+    );
+    assert!(
+        load_markers(&map, &admin, vec![-1])
+            .await
+            .data
+            .expect("empty list")
+            .is_empty()
+    );
+
+    let loaded = load_markers(&map, &admin, vec![m1, m2]).await;
+    let vos = loaded.data.expect("markers");
+    assert_eq!(vos.len(), 2);
+    assert_eq!(loaded.users[user_key.as_str()]["username"], json!(run));
+    let vo1 = vos.iter().find(|v| v.id == m1).expect("m1");
+    let vo2 = vos.iter().find(|v| v.id == m2).expect("m2");
+    assert_eq!(
+        vo1.marker_creator_id, user_id,
+        "markerCreatorId is the caller (Java fix)"
+    );
+    assert_eq!(
+        vo2.marker_creator_id, user_id,
+        "request markerCreatorId is ignored"
+    );
+    assert_eq!(
+        (vo1.hidden_flag, vo1.position.as_str()),
+        (HiddenFlag::Visible, "0,0")
+    );
+    assert_eq!(
+        (vo2.hidden_flag, vo2.position.as_str()),
+        (HiddenFlag::Visible, "1,2")
+    );
+    assert_eq!(vo1.item_list.len(), 1);
+    assert!(
+        vo2.item_list.is_empty(),
+        "itemList: null is an empty list, not a 500"
+    );
+    let v1_version = vo1.version;
+
+    // 按地区 / 物品检索点位 ID（searchMarkerId）：经 marker_item_link 映射，
+    // m2 此刻没有关联任何物品（itemList: null），所以只命中 m1
+    let by_area = marker_fns::do_get_id(&map, admin.clone(), parse(json!({"areaIdList": [child]})))
+        .await
+        .expect("marker ids by area")
+        .data
+        .expect("ids");
+    assert_eq!(by_area, sorted(vec![m1]));
+    let by_item =
+        marker_fns::do_get_id(&map, admin.clone(), parse(json!({"itemIdList": [item_id]})))
+            .await
+            .expect("marker ids by item")
+            .data
+            .expect("ids");
+    assert_eq!(by_item, by_area);
+
+    // ── 修改：不带 version / hiddenFlag / position（保持原值）──────────
+    let update: MarkerUpdateData = parse(json!({
+        "id": m2, "markerTitle": format!("{run}_m2_v2"),
+        "itemList": [{"itemId": item_id, "count": 2}],
+    }));
+    assert_eq!(
+        marker_fns::do_update_single(&map, punctuate.clone(), update)
+            .await
+            .expect("marker update")
+            .data,
+        Some(true)
+    );
+    let vo2 = load_markers(&map, &admin, vec![m2])
+        .await
+        .data
+        .expect("markers")
+        .remove(0);
+    let expected_title = format!("{run}_m2_v2");
+    assert_eq!(vo2.marker_title.as_deref(), Some(expected_title.as_str()));
+    assert_eq!(
+        vo2.hidden_flag,
+        HiddenFlag::Visible,
+        "missing hiddenFlag keeps the stored value"
+    );
+    assert_eq!(
+        vo2.position, "1,2",
+        "missing position keeps the stored value"
+    );
+    assert!(vo2.version > v1_version);
+    assert_eq!(vo2.item_list[0].count, 2);
+    // m2 关联上物品后，按地区检索同时命中两个点位
+    let by_area = marker_fns::do_get_id(&map, admin.clone(), parse(json!({"areaIdList": [child]})))
+        .await
+        .expect("marker ids by area after update")
+        .data
+        .expect("ids");
+    assert_eq!(by_area, sorted(vec![m1, m2]));
+
+    // 不带 itemList（或 itemList: null）的局部更新不得动现有关联——否则一份
+    // 只想改说明的请求会悄悄抹掉点位的全部物品（Java saveMarkers 对 null 不删除）
+    for body in [
+        json!({"id": m2, "content": "cstream touched"}),
+        json!({"id": m2, "content": "cstream touched", "itemList": null}),
+    ] {
+        assert_eq!(
+            marker_fns::do_update_single(&map, punctuate.clone(), parse(body.clone()))
+                .await
+                .expect("touch marker without itemList")
+                .data,
+            Some(true)
+        );
+        let vo2 = load_markers(&map, &admin, vec![m2])
+            .await
+            .data
+            .expect("markers")
+            .remove(0);
+        assert_eq!(vo2.item_list.len(), 1, "links kept for {body}");
+        assert_eq!(vo2.item_list[0].count, 2, "links kept for {body}");
+        assert_eq!(vo2.content.as_deref(), Some("cstream touched"));
+    }
+
+    // 乐观锁冲突（bi.marker.stale-version / invariant.marker.version-conflict）
+    let stale: MarkerUpdateData =
+        parse(json!({"id": m2, "version": 1, "markerTitle": "x", "itemList": []}));
+    let err = marker_fns::do_update_single(&map, punctuate.clone(), stale)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "该点位已更新，请重新提交");
+
+    // ── 关联：bi.link.create / bi.link.read-back / bi.link.delete-group ──
+    let links: Vec<MarkerLinkage> =
+        parse(json!([{"fromId": m1, "toId": m2, "linkAction": "TRIGGER", "path": []}]));
+    let group = marker_link_fns::do_link(&map, punctuate.clone(), links)
+        .await
+        .expect("link markers")
+        .data
+        .expect("group id");
+    assert_eq!(group.len(), 32, "Java returns a 32-char fast uuid");
+
+    let groups =
+        marker_link_fns::do_get_list(&map, admin.clone(), parse(json!({"groupIds": [group]})))
+            .await
+            .expect("linkage list")
+            .data
+            .expect("groups");
+    let edges = groups[group.as_str()]
+        .as_array()
+        .expect("edges of the new group");
+    assert_eq!(edges.len(), 1);
+    let endpoints: Vec<i64> = [
+        edges[0]["fromId"].as_i64().expect("endpoint id"),
+        edges[0]["toId"].as_i64().expect("endpoint id"),
+    ]
+    .to_vec();
+    assert_eq!(sorted(endpoints), sorted(vec![m1, m2]));
+
+    let err = marker_link_fns::do_link(&map, punctuate.clone(), parse(json!([{}])))
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "无效的关联节点ID");
+    let err = marker_link_fns::do_link(
+        &map,
+        punctuate.clone(),
+        parse(json!([{"fromId": m1, "toId": m1}])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "不能将点位关联到自身");
+
+    let deleted =
+        marker_link_fns::do_delete(&map, punctuate.clone(), parse(json!({"groupIds": [group]})))
+            .await
+            .expect("delete linkage group")
+            .data
+            .expect("delete result");
+    let deleted_markers: Vec<i64> = deleted["markers"]
+        .as_array()
+        .expect("markers")
+        .iter()
+        .map(|v| v.as_i64().expect("marker id"))
+        .collect();
+    assert_eq!(deleted["groups"], json!([group]));
+    assert!(deleted_markers.contains(&m1) && deleted_markers.contains(&m2));
+
+    // ── 删除点位：Java 对存在 / 不存在的 id 都返回 true ──
+    assert_eq!(
+        marker_fns::do_delete(&map, punctuate.clone(), m1)
+            .await
+            .expect("delete marker")
+            .data,
+        Some(true)
+    );
+    assert_eq!(
+        marker_fns::do_delete(&map, punctuate, m1)
+            .await
+            .expect("delete missing marker")
+            .data,
+        Some(true)
+    );
+
+    // ── 删除地区：Java「地区不存在」文案 ──
+    let err = area_fns::do_delete(&map, admin, 987_654_321)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "地区不存在");
+
+    // ── 收尾：本套件的行必须全部清掉（共享库上不留 cstream_ 残留）──────
+    cleanup(&db).await.expect("cleanup cstream rows");
+    let leftover_users = sys_user_model::Entity::find()
+        .filter(sys_user_model::Column::Username.starts_with("cstream_"))
+        .count(&db)
+        .await
+        .expect("count leftover users");
+    assert_eq!(leftover_users, 0, "no cstream users left behind");
+    let leftover_areas = area_model::Entity::find()
+        .filter(area_model::Column::Code.starts_with("CSTREAM_"))
+        .count(&db)
+        .await
+        .expect("count leftover areas");
+    assert_eq!(leftover_areas, 0, "no cstream areas left behind");
+    let leftover_items = item_model::Entity::find()
+        .filter(item_model::Column::Name.starts_with("cstream_"))
+        .count(&db)
+        .await
+        .expect("count leftover items");
+    assert_eq!(leftover_items, 0, "no cstream items left behind");
+}

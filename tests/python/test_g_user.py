@@ -50,12 +50,17 @@ st2, pr2 = call("GET", f"/system/user/info/{UID_USER}", token=admin)
 # roleId 4 == MAP_USER（_utils::types::SystemUserRole 枚举数值，schema 常量）
 check("role escalation blocked", (pr2.get("data") or {}).get("roleId") == 4, str(pr2.get("data"))[:120])
 
+# The wrong old password is derived from the regression password (never a
+# literal credential); the request is rejected before `newPassword` matters.
+wrong_old = f"wrong-{PASSWORD}"
 st, pr = call("POST", "/system/user/update_password", token=user_t,
-              body={"userId": UID_USER, "oldPassword": "wrong_pw", "newPassword": "NewPass#1"})
+              body={"userId": UID_USER, "oldPassword": wrong_old, "newPassword": f"{PASSWORD}9aZ"})
 check("wrong old password rejected", isinstance(pr, dict) and pr.get("error") is True, str(pr)[:150])
 
+# The rejection here must come from the "other user" rule, so the new password
+# itself is policy-valid (the regression password).
 st, pr = call("POST", "/system/user/update_password", token=user_t,
-              body={"userId": UID_BETA, "oldPassword": PASSWORD, "newPassword": "x"})
+              body={"userId": UID_BETA, "oldPassword": PASSWORD, "newPassword": PASSWORD})
 check("password change for other user rejected", st in (401, 403) or (isinstance(pr, dict) and pr.get("error")), f"st={st}")
 
 section("G-1 register (MANAGER+)")
@@ -67,7 +72,7 @@ check("register 200 (or already exists from prior run)",
 st, pr = call("POST", "/system/user/register", token=manager, body={
     "username": "regress_newuser", "password": PASSWORD})
 check("duplicate username rejected", isinstance(pr, dict) and pr.get("error") is True, str(pr)[:120])
-st, pr = call("POST", "/system/user/register", token=user_t, body={"username": "x", "password": "y"})
+st, pr = call("POST", "/system/user/register", token=user_t, body={"username": "forbidden_user", "password": PASSWORD})
 check("MAP_USER register forbidden", st == 403, f"st={st}")
 
 section("G-3 role/list + device")

@@ -82,7 +82,75 @@ Mounted under `/system/*`, these are the administration and account surface.
 | Invitation | `/system/invitation` | Invitation-code generation, consumption, listing. |
 | Archive | `/system/archive` | Per-user save-slot archives (get/put/save/rename/restore/delete). |
 | Action log | `/system/action_log` | Audit log of administrative actions. |
-| OAuth | `/oauth/token` | OAuth2 token issuance (JWT + JWKS, RS256 or HS256; grants: password, QQ, refresh_token, client_credentials). |
+| OAuth | `/oauth/token` | OAuth2 token issuance (JWT + JWKS, RS256 or HS256; grants: password, QQ, refresh_token, client_credentials). Every grant first authenticates the OAuth **client** against `oauth_client_details` — see [Authentication](#authentication) below. |
+
+## Authentication
+
+Public endpoints (Java gateway `pass-filter`): `/oauth/token`,
+`/.well-known/jwks.json`, `/system/invitation/info`,
+`/system/invitation/consume`, `/system/user/register/qq`, `/health`, `/metrics`.
+
+### How protected endpoints reject (Java gateway parity)
+
+| Request | Status | Body | `WWW-Authenticate` |
+| --- | --- | --- | --- |
+| No `Authorization` header on `/api/**` | 401 | empty | `Bearer` |
+| No `Authorization` header on any other protected path (`/system/**`, …) | 403 | empty | none |
+| `Authorization` header present but the token is invalid / expired / revoked | 401 | empty | `Bearer error="invalid_token", error_description="Invalid or expired token", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1"` |
+| Valid token but the role is below the endpoint's threshold | 403 | empty | none |
+
+All of these carry an **empty body and no `Content-Type`** (the Java
+`response.setComplete()` shape), unlike the business-level
+`DomainError::BadRequest` / `Forbidden` responses (400 / 403 + R envelope). The
+first two rows come from two different Java components: the resource-server
+entry point (`.authenticated()` on `/api/**`, which runs before the gateway
+filters) and the gateway `TokenConvertFilter`. The invalid-token message is
+fixed and never echoes internal decoding details.
+
+> Deliberate deviation: the Java gateway lets a `Basic` header through on
+> protected paths (`TokenConvertFilter`'s `token.contains("Basic")`); this
+> backend requires a valid bearer on every protected path instead.
+
+### Client authentication on `/oauth/token`
+
+Every grant (`password` / `refresh_token` / `client_credentials`) first
+authenticates the OAuth **client** against the `oauth_client_details` table
+(Java `clients.withClientDetails(...)`). Credentials travel on two channels,
+with Java's precedence:
+
+1. request parameters `client_id` / `client_secret` (query,
+   `application/x-www-form-urlencoded` or multipart form — Java
+   `allowFormAuthenticationForClients()`);
+1. `Authorization: Basic base64(client_id:client_secret)` (what the admin
+   frontend sends for login and refresh).
+
+The secret is verified the way Spring's delegating `PasswordEncoder` does it:
+`{noop}` and `{bcrypt}` (`$2a$` / `$2b$` / `$2y$`) are supported; no prefix or
+any other prefix is an invalid client. When `authorized_grant_types` does
+not list the requested grant — or is not configured at all — the endpoint
+answers 400 `unauthorized_client`. A failing lookup (missing table,
+connection error) never issues a token (fail closed).
+
+| Case | Status | Body |
+| --- | --- | --- |
+| No client credentials | 401 | Spring Boot default error body `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}` plus `WWW-Authenticate: Basic realm="oauth2/client"` |
+| Basic channel: unknown client / wrong secret | 401 | same as above (does not reveal whether the client_id exists) |
+| Request-parameter channel: unknown client / wrong secret | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| Missing `grant_type` (including form fields sent inside a JSON body) | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
+| Unsupported grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| Client not authorized for that grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+
+Successful token responses carry `Cache-Control: no-store`, `Pragma: no-cache`
+and `Content-Type: application/json;charset=UTF-8`, and no `Expires`; error
+responses are OAuth2 error bodies (also no-store). A JSON body is **not** a
+parameter source (same as Java's `request.getParameter`): the frontend's
+refresh sends its parameters in the query string and is unaffected.
+
+How to provision client rows is documented in `deploy/README.md`; local and CI
+setups seed fake credentials with `scripts/seed_oauth_client.py`. `userRoles` in
+login and refresh responses are the Java `RoleEnum` codes (`ADMIN` /
+`MAP_MANAGER` / `MAP_BETA` / `MAP_PUNCTUATE` / `MAP_USER` / `VISITOR`), which
+the frontend uses to look up permission masks.
 
 ## Observability
 
@@ -94,6 +162,199 @@ Root-mounted, unauthenticated endpoints for probes and Prometheus scrapers:
 | `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): request counter `http_requests_total{method,status}` and latency histogram `http_request_duration_seconds{method}`. |
 
 HTTP access logs are emitted at info level with method, path, status and duration (target `genshin_cloud::access`).
+
+## HTTP framework conventions
+
+The behaviour below is independent of any business domain: the route stack
+applies it to every route (`packages/router/src/framework.rs` and
+`packages/router/src/routes/mod.rs`), mirroring the wire behaviour the Java
+side gets from its Spring Boot 2.3.12 + Spring Security 5.3.9 defaults.
+
+### Response headers
+
+Every response (any status, including 404 / 405 / timeouts) carries the
+Spring Security default set:
+
+| Header | Value |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `X-XSS-Protection` | `1; mode=block` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
+| `Pragma` | `no-cache` |
+| `Expires` | `0` |
+
+The three no-cache headers are decided as a group: once an endpoint declares
+any of `Cache-Control` / `Pragma` / `Expires` itself, none of them is added.
+`/oauth/token` therefore keeps its own `Cache-Control: no-store` +
+`Pragma: no-cache` without an `Expires`, exactly like Java.
+
+`Vary` is only sent when the request carries an `Origin` header (value
+`origin`, CORS preflights included); same-origin GETs and API clients get no
+`Vary`, like Java.
+
+### Unmatched routes
+
+An unregistered path answers **404** (earlier versions answered 501) with a
+Spring Boot `BasicErrorController`-shaped JSON body:
+
+```json
+{"timestamp":"2026-11-13T09:14:37.903+00:00","status":404,"error":"Not Found","message":"","path":"/api/__parity_not_exists__"}
+```
+
+The Java domains this repository deliberately does not provide
+(`/api/route/**`, `/api/punctuate/**`, `/api/punctuate_audit/**`,
+`/v3/api-docs`) answer with the same 404.
+
+### Framework-level request rejections
+
+When the framework rejects a request before a handler runs (JSON that does
+not deserialize, broken JSON, a missing JSON content-type, a known path with
+the wrong method), the body is the same Spring error body:
+
+| Case | Status | `error` |
+| --- | --- | --- |
+| Valid JSON with a wrong field type / missing field | 400 | `Bad Request` |
+| Broken JSON, unparsable path / query parameters | 400 | `Bad Request` |
+| Missing `Content-Type: application/json` | 415 | `Unsupported Media Type` |
+| Known path, wrong method | 405 (`Allow` header kept) | `Method Not Allowed` |
+
+`message` is always empty (Spring Boot has hidden exception messages by
+default since 2.3); the original axum rejection text only goes to the server
+log (WARN, target `genshin_cloud::framework`).
+
+Business errors do not take this path: the `RouteError` R wrapper and the
+OAuth error bodies are JSON already and are returned as is, and 401 / 403
+authentication failures and 408 timeouts are left untouched. The `/cdn`
+proxy is mounted outside the rewrite — its bodies belong to the upstream
+and pass through unchanged.
+
+## Request bodies and business validation
+
+The area, marker, marker-link, device, invitation and score domains parse
+their JSON bodies with the Java (Jackson 2.12) request semantics, so every
+body the Java backend accepts is accepted here too:
+
+- a missing field and an explicit `null` are equivalent; unknown fields are
+  ignored;
+- numeric strings are coerced (`"5"` → 5, empty string / `"null"` → null,
+  floats are truncated);
+- only shapes Jackson also rejects (non-numeric strings, booleans, objects or
+  arrays for scalars, out-of-range integers, a span other than `DAY`) fail
+  deserialization, and the request is rejected like Spring does.
+
+Java's business validations run in the business layer and answer HTTP 200 +
+`{error:true, errorStatus:500, message}` with the Java text:
+`父节点不能为空`, `指定的父节点无效`, `地区名称不能为空`, `地区代码不能为空`,
+`地区不存在` (area); `无效的关联节点ID` (missing, null or non-positive
+endpoints), `不能将点位关联到自身`, `关联数据不可为空` (marker link);
+`该点位已更新，请重新提交` (marker update without an id, or a stale
+version); `用户ID不能为空` (device list); `邀请码不能为空`, `用户名不能为空`,
+`错误的邀请码，请重试` (invitation); `无效的时间范围`, `无效的时间颗粒度`
+(score).
+
+Behaviour notes per endpoint:
+
+- `POST /api/area/get/list`: `isTraverse=true` walks the descendants of
+  `parentId` (default `-1`) with the caller's visibility filter applied at
+  every level; `isTraverse=false` returns the direct children of `parentId`
+  (default `-1`). Both are sorted by `sortIndex` descending, and carry a
+  `users` map (creator + updater). A missing `isTraverse` keeps the legacy
+  answer (all visible areas) instead of the Java 500.
+- `POST /api/area/get/{id}` carries the same `users` map.
+- `POST /api/area/update`: fields the body omits keep their stored value
+  (Java `BeanUtils.copyNotNull`); `version` is optional.
+- `PUT /api/area/add` copies the public items (`item_area_public`) into the
+  new area (Java `createArea`).
+- `PUT /api/marker/single`: `markerCreatorId` is always the caller (Java fix
+  of 2026-08-13). `POST /api/marker/single`: an omitted `markerTitle` /
+  `position` / `hiddenFlag` / `picture` / `pictureCreatorId` keeps the
+  stored value; an omitted or `null` `itemList` leaves the item links
+  untouched, while an explicit list (including `[]`) replaces them. The
+  history row, the marker row and the item links commit in one transaction.
+- `POST /api/marker/get/id`, `/get/list_byinfo`, `/get/list_byid` and
+  `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
+  null elements.
+- `POST /system/device/list`: `userId` is required; `deviceId` / `ipv4` are
+  fuzzy (`LIKE`) filters. `POST /system/device/update`: a missing or unknown
+  `id` answers `data:false`; `status` is optional.
+- `POST /system/invitation/info`: `code` and `username` are both required; an
+  unknown code answers `错误的邀请码，请重试`, a code that belongs to another
+  username answers `data:null`. `POST /system/invitation/update` defaults
+  `roleId` to VISITOR, `remark` to `""` and `accessPolicy` to `[]`;
+  `DELETE /system/invitation/{id}` is idempotent (`data:true`).
+- `POST /api/score/data` and `POST /api/score/generate`: the requested range
+  is aligned to +08:00 calendar days (start of the first day through
+  23:59:59 of the last one, Java `calculateSpan`).
+
+## Response envelope
+
+Every endpoint except OAuth, the `*_doc` binary exports and the observability
+
+probes answers with the Java `R<T>` envelope (`CommonResponse`,
+
+`packages/utils/src/models/wrapper.rs`):
+
+```json
+{"error": false, "errorStatus": 200, "errorData": null, "message": "成功", "data": null, "users": {}, "time": "2026-11-13T09:14:37"}
+```
+
+- **Success**: `message` is always 「成功」 and `errorStatus` is 200.
+
+- **Failure**: HTTP 200 with `error: true` (business exception
+
+`errorStatus` 500, validation 501) and the business text in `message`;
+
+authentication failures use the real 401 / 403 status codes.
+
+- **`users`**: `{"<user id>": SysUserSmallVo}`. The value is always the six
+
+string fields `username` / `nickname` / `qq` / `phone` / `logo` / `remark`
+
+(nullable, no `id`). Only the endpoints listed below fill it, with the
+
+**creator ∪ last editor of the returned records**, **including soft-deleted
+
+users** (Java `selectUserWithDelete`).
+
+- **List endpoints** answer with the Java `PageListVo`:
+
+`{"record": [], "total": 0, "size": 10}`. A body-less request is page 1 of
+
+10 and `size` is the page size (capped at 200); the notice list is the
+
+exception — its `size` is the number of records on the current page.
+
+| Endpoints that fill `users` | Records used |
+| --- | --- |
+| `POST /api/history/get/list` | history records on the current page |
+| `POST /api/icon/get/list`, `POST /api/icon/get/single/{iconId}` | icons on the current page / the single icon |
+| `POST /api/icon_type/get/list` | icon types on the current page |
+| `POST /api/item/get/list`, `POST /api/item/get/list_byid` | items on the current page / the matched items |
+| `POST /api/notice/get/list` | notices on the current page |
+| `POST /system/invitation/list` | invitations on the current page |
+| `POST /api/marker/get/list_byinfo`, `/list_byid`, `/page` | the returned markers |
+
+Every endpoint outside the table currently leaves `users` as `{}`: Java does
+
+not fill it for `item_common` or the user list either; the rest (such as
+
+`item_type` and the area endpoints) are known gaps tracked in the
+
+[Java Sync Roadmap](./sync-with-java-roadmap.md).
+
+## The `typeIdList` list filter
+
+`POST /api/item/get/list` and `POST /api/icon/get/list` give `typeIdList` the
+
+Java semantics (`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`):
+
+| Request | Item list | Icon list |
+| --- | --- | --- |
+| field absent | no filter | no filter |
+| `[]` | still joins `item_type_link` and requires a live link: only items owning **at least one live type link** | no filter |
+| `[t, …]` | records matching at least one of the types; zero matches → empty page | same |
 
 ## Notes on parity
 

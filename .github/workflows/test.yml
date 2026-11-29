@@ -61,9 +61,10 @@ jobs:
 
   # DB-backed integration tests. Provisions Postgres + Redis services and
   # runs the `*_db` test binaries: user_db / api_db / res_db / redis_cache_db
-  # (the last needs the Redis service below). Tests self-skip when GCS_TEST_DB
-  # is unset, so this job is the only place that actually exercises them.
-  # Mirrors tests/docker/docker-compose.e2e.yml credentials.
+  # (the last needs the Redis service below) / write_integrity_db /
+  # oauth_client_db. Tests self-skip when GCS_TEST_DB is unset, so this job is
+  # the only place that actually exercises them. Mirrors
+  # tests/docker/docker-compose.e2e.yml credentials.
   integration:
     name: DB integration
     runs-on: ubuntu-latest
@@ -128,7 +129,7 @@ jobs:
           key: ubuntu-cargo-sources-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run DB-backed tests
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test res_db --test redis_cache_db --test write_integrity_db --no-fail-fast
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test res_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --no-fail-fast
 
   # Live-API python regression (tests/python): provisions Postgres + Redis +
   # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the
@@ -176,7 +177,14 @@ jobs:
       PORT: "8101"
       # CI 一次性容器内的回归口令（明显假值，敏感信息红线 §8 允许）。
       REGRESSION_PASSWORD: regress-pw-ci-only-12345
-      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py
+      # /oauth/token 的客户端鉴权（Java Spring OAuth2 契约）所需的一次性客户端
+      # 凭据（明显假值）：seed_oauth_client.py 在迁移之后写入匹配的
+      # oauth_client_details 行，回归套件与 seed_accounts.py 以 Basic 头携带。
+      OAUTH_CLIENT_ID: parity-e2e-client
+      OAUTH_CLIENT_SECRET: parity-e2e-client-secret-ci-only
+      # test_ws_socketio.py exercises the Socket.IO channel at its default `/ws`
+      # context (WS_SOCKETIO_PATH unset, WS_AUTH_REQUIRED default true).
+      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py,test_ws_socketio.py
 
     steps:
       - name: Checkout code
@@ -201,8 +209,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      # aiohttp: the async python-socketio client's websocket transport is built
+      # on it (test_ws_socketio.py); python-socketio alone only brings the sync
+      # websocket-client, which the asyncio client cannot use.
       - name: Install python deps
-        run: pip install "websockets>=14" "python-socketio>=5" psycopg2-binary
+        run: pip install "websockets>=14" "python-socketio>=5" "aiohttp>=3" psycopg2-binary
 
       - name: Build server (debug)
         run: cargo build -p _router --bin _router
@@ -215,6 +226,11 @@ jobs:
           INIT_ADMIN_USERNAME: regress_admin
           INIT_ADMIN_PASSWORD: ${{ env.REGRESSION_PASSWORD }}
         run: cargo run --bin init_db
+
+      # /oauth/token 现在要求 OAuth 客户端凭据：迁移建出 oauth_client_details
+      # 之后写入 CI 用的假客户端（{noop} 编码，仅限一次性容器库）。
+      - name: Seed OAuth client
+        run: python scripts/seed_oauth_client.py
 
       - name: Seed demo data
         run: python scripts/seed_demo.py

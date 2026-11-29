@@ -70,7 +70,221 @@ Java 侧控制器的 Rust 移植：路径、请求/响应结构与 Java 参考�
 
 HTTP 访问日志在 info 级输出 method、path、status 与耗时（target `genshin_cloud::access`）。
 
+## 请求体约定与业务校验
+
+area / marker / `marker_link` / device / invitation / score 域的 JSON 请求体按
+Java（Jackson 2.12）语义解析，Java 后端接受的请求体这里同样接受：
+
+- 字段缺省与显式 `null` 等价；未知字段忽略；
+- 数字字符串按数值强制转换（`"5"` → 5，空串 / `"null"` → null，浮点截断取整）；
+- 只有 Jackson 同样拒绝的形态（非数字字符串、布尔、对象 / 数组、越界整数、
+  `DAY` 之外的时间颗粒度）才在反序列化阶段失败，请求被拒绝（同 Spring 的 400）。
+
+Java 的业务校验在业务函数层执行，以 HTTP 200 +
+`{error:true, errorStatus:500, message}` 返回 Java 原文案：
+`父节点不能为空`、`指定的父节点无效`、`地区名称不能为空`、`地区代码不能为空`、
+`地区不存在`（area）；`无效的关联节点ID`（端点缺省 / null / 非正数）、
+`不能将点位关联到自身`、`关联数据不可为空`（`marker_link`）；
+`该点位已更新，请重新提交`（点位更新缺 id 或版本过期）；`用户ID不能为空`
+（device 列表）；`邀请码不能为空`、`用户名不能为空`、`错误的邀请码，请重试`
+（invitation）；`无效的时间范围`、`无效的时间颗粒度`（score）。
+
+各端点的行为说明：
+
+- `POST /api/area/get/list`：`isTraverse=true` 自 `parentId`（缺省 `-1`）
+  逐层遍历后代，每层都套用调用者的可见性过滤；`isTraverse=false` 只取
+  `parentId`（缺省 `-1`）的直接子级。两者都按 `sortIndex` 降序，并带
+  `users` 字典（创建人 + 更新人）。`isTraverse` 缺省保留旧版回答（全部可见
+  地区），不复制 Java 的 500。
+- `POST /api/area/get/{id}`：带同样的 `users` 字典。
+- `POST /api/area/update`：请求体未携带的字段保持库中原值（Java
+  `BeanUtils.copyNotNull`）；`version` 可选。
+- `PUT /api/area/add`：把公共物品（`item_area_public`）复制进新地区
+  （Java `createArea`）。
+- `PUT /api/marker/single`：`markerCreatorId` 恒为调用者（Java 2026-08-13
+  修复）。`POST /api/marker/single`：未携带的 `markerTitle` / `position` /
+  `hiddenFlag` / `picture` / `pictureCreatorId` 保持原值；`itemList` 缺省或为
+  `null` 时不动现有关联，显式提交的列表（含 `[]`）才全量替换。history 行、
+  点位行与物品关联在同一事务内提交。
+- `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 与
+  `DELETE /api/marker_link/delete`：ID 列表接受数字字符串，列表内的 null
+  元素跳过。
+- `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 为模糊匹配
+  （`LIKE`）。`POST /system/device/update`：`id` 缺省或不存在返回
+  `data:false`；`status` 可选。
+- `POST /system/invitation/info`：`code` 与 `username` 均必填；邀请码不存在
+  返回 `错误的邀请码，请重试`，邀请码属于其他用户名返回 `data:null`。
+  `POST /system/invitation/update`：`roleId` 缺省落 VISITOR、`remark` 缺省
+  落空串、`accessPolicy` 缺省落空列表；`DELETE /system/invitation/{id}`
+  幂等（恒 `data:true`）。
+- `POST /api/score/data` 与 `POST /api/score/generate`：查询范围对齐到 +08:00
+  日历日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
+
+## HTTP 框架层约定
+
+以下行为与具体业务域无关，由路由栈统一施加（`packages/router/src/framework.rs`
+与 `packages/router/src/routes/mod.rs`），对齐 Java 侧 Spring Boot 2.3.12 +
+Spring Security 5.3.9 的默认线上行为。
+
+### 响应头
+
+每个响应（任意状态码，含 404 / 405 / 超时）都带 Spring Security 的默认集：
+
+| 头 | 值 |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `X-XSS-Protection` | `1; mode=block` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
+| `Pragma` | `no-cache` |
+| `Expires` | `0` |
+
+禁缓存三件套按整组判定：端点自己声明了 `Cache-Control` / `Pragma` / `Expires`
+任一，三件都不再补写——`/oauth/token` 自带的 `Cache-Control: no-store` +
+`Pragma: no-cache` 因此保持原样、不附带 `Expires`，与 Java 一致。
+
+`Vary` 仅在请求携带 `Origin` 头时返回（值为 `origin`，含 CORS 预检）；同源
+GET 与 API 客户端的请求不带 `Vary`，与 Java 一致。
+
+### 未匹配路由
+
+未注册的路径返回 **404**（早期版本为 501），响应体是 Spring Boot
+`BasicErrorController` 形状的 JSON：
+
+```json
+{"timestamp":"2026-11-13T09:14:37.903+00:00","status":404,"error":"Not Found","message":"","path":"/api/__parity_not_exists__"}
+```
+
+本仓库有意不提供的 Java 域（`/api/route/**`、`/api/punctuate/**`、
+`/api/punctuate_audit/**`、`/v3/api-docs`）同样以此 404 应答。
+
+### 框架级请求拒绝
+
+请求在进入处理函数之前就被框架拒绝时（JSON 无法反序列化、JSON 语法错误、
+缺少 JSON content-type、路径存在但方法不匹配），响应体同样是上述 Spring
+错误体：
+
+| 情形 | 状态码 | `error` |
+| --- | --- | --- |
+| JSON 合法但字段类型不符 / 缺字段 | 400 | `Bad Request` |
+| JSON 语法错误、路径 / 查询参数无法解析 | 400 | `Bad Request` |
+| 缺少 `Content-Type: application/json` | 415 | `Unsupported Media Type` |
+| 路径存在但方法不匹配 | 405（保留 `Allow` 头） | `Method Not Allowed` |
+
+`message` 恒为空串（Java 侧自 Spring Boot 2.3 起默认不外泄异常文案）；原始的
+axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framework`）。
+
+业务层错误不走这条规则：`RouteError` 的 R 包装与 OAuth 错误体本身已是 JSON，
+原样返回；鉴权的 401 / 403 与 408 超时也不改写。`/cdn` 代理不挂这层改写
+——它的响应体属于上游，原样透传。
+
+## 响应信封
+
+除 OAuth、`*_doc` 二进制与可观测性端点外，所有接口都返回 Java `R<T>` 的
+同构信封（`CommonResponse`，`packages/utils/src/models/wrapper.rs`）：
+
+```json
+{"error": false, "errorStatus": 200, "errorData": null, "message": "成功", "data": null, "users": {}, "time": "2026-11-13T09:14:37"}
+```
+
+- 成功：`message` 恒为「成功」，`errorStatus` 为 200。
+
+- 失败：HTTP 200 + `error: true`（业务异常 `errorStatus` 500、参数校验
+  501），`message` 为业务文案；鉴权失败走真实的 401 / 403 状态码。
+
+- `users`：`{"<用户 id>": SysUserSmallVo}`，值固定为 `username` /
+  `nickname` / `qq` / `phone` / `logo` / `remark` 六个字符串字段（可为
+  null，没有 `id`）。只有下表中的端点填充它，取数范围是当前返回记录的
+  **创建者 ∪ 最后编辑者**，且**含软删用户**（Java `selectUserWithDelete`）。
+
+- 列表端点的 `data` 为 Java `PageListVo`：`{"record": [], "total": 0,
+  "size": 10}`。未传分页参数即第 1 页 10 条，`size` 是每页条数（上限
+  200）；公告列表例外，`size` 是当前页的记录数。
+
+| 填充 `users` 的端点 | 取数记录 |
+| --- | --- |
+| `POST /api/history/get/list` | 当前页历史记录 |
+| `POST /api/icon/get/list`、`POST /api/icon/get/single/{iconId}` | 当前页 / 单个图标 |
+| `POST /api/icon_type/get/list` | 当前页图标分类 |
+| `POST /api/item/get/list`、`POST /api/item/get/list_byid` | 当前页 / 命中的物品 |
+| `POST /api/notice/get/list` | 当前页公告 |
+| `POST /system/invitation/list` | 当前页邀请 |
+| `POST /api/marker/get/list_byinfo`、`/list_byid`、`/page` | 返回的点位 |
+
+上表之外的端点目前 `users` 恒为 `{}`：`item_common` 与用户列表在 Java 侧
+同样不填充；其余（如 `item_type`、area 系）属于已知差距，见
+[Java 同步路线图](./sync-with-java-roadmap.md)。
+
+## 列表过滤的 `typeIdList`
+
+`POST /api/item/get/list` 与 `POST /api/icon/get/list` 的 `typeIdList` 语义同
+Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
+
+| 请求 | 物品列表 | 图标列表 |
+| --- | --- | --- |
+| 字段缺省 | 不过滤 | 不过滤 |
+| `[]` | 仍与 `item_type_link` 联表且要求关联未删除：只返回**至少有一条有效类型关联**的物品 | 不过滤 |
+| `[t, …]` | 至少命中一个类型的记录；命中集为空返回空页 | 同左 |
+
 ## 鉴权
 
 除少量公开端点外，所有路由经 `ExtractAuthInfo` 中间件提取 JWT 中的 `AuthInfo`，
 业务函数据此做权限判定。鉴权细节见 `packages/utils/src/jwt.rs`。
+
+公开端点（对齐 Java 网关 `pass-filter`）：`/oauth/token`、`/.well-known/jwks.json`、
+`/system/invitation/info`、`/system/invitation/consume`、`/system/user/register/qq`、
+`/health`、`/metrics`。
+
+### 受保护端点的拒绝口径（对齐 Java 网关）
+
+| 请求 | 状态码 | 响应体 | `WWW-Authenticate` |
+| --- | --- | --- | --- |
+| 无 `Authorization` 头访问 `/api/**` | 401 | 空 | `Bearer` |
+| 无 `Authorization` 头访问其余受保护路径（`/system/**` 等） | 403 | 空 | 无 |
+| `Authorization` 头存在但令牌无效 / 过期 / 已吊销 | 401 | 空 | `Bearer error="invalid_token", error_description="Invalid or expired token", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1"` |
+| 令牌有效但角色低于端点门槛 | 403 | 空 | 无 |
+
+这些都是**空体、无 `Content-Type`** 的响应（Java `response.setComplete()` 形态），
+与业务层的 `DomainError::BadRequest` / `Forbidden`（400 / 403 + R 包装）不同。
+前两行分别来自 Java 的资源服务器入口点（`/api/**` 的 `.authenticated()`，在网关
+过滤器之前执行）与网关 `TokenConvertFilter`；无效令牌的文案固定，不回显内部
+解码细节。
+
+> 与 Java 的有意差异：Java 网关对受保护路径上的 `Basic` 头直接放行
+> （`TokenConvertFilter` 的 `token.contains("Basic")`）；本仓库一律要求有效 Bearer。
+
+### `/oauth/token` 的客户端鉴权
+
+每一类 grant（`password` / `refresh_token` / `client_credentials`）都先校验
+**OAuth 客户端**凭据，对照 `oauth_client_details` 表（Java
+`clients.withClientDetails(...)`）。凭据可经两种通道携带，优先级同 Java：
+
+1. 请求参数 `client_id` / `client_secret`（query、`application/x-www-form-urlencoded`
+   或 multipart 表单；Java `allowFormAuthenticationForClients()`）；
+1. `Authorization: Basic base64(client_id:client_secret)`（管理前端的登录与刷新
+   都用它）。
+
+密钥按 Spring 委托式 `PasswordEncoder` 校验：支持 `{noop}` 与 `{bcrypt}`
+（`$2a$` / `$2b$` / `$2y$`）；无前缀或其它前缀一律判为无效客户端。
+`authorized_grant_types` 不含所请求的 grant、或根本未配置时，一律返回 400
+`unauthorized_client`。查询失败（表缺失、连接故障）一律拒绝签发（fail-closed）。
+
+| 情形 | 状态码 | 响应体 |
+| --- | --- | --- |
+| 未携带客户端凭据 | 401 | Spring Boot 默认错误体 `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}`，另带 `WWW-Authenticate: Basic realm="oauth2/client"` |
+| Basic 通道：客户端不存在 / 密钥错误 | 401 | 同上（不暴露 client_id 是否存在） |
+| 请求参数通道：客户端不存在 / 密钥错误 | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| 缺少 `grant_type`（含把表单字段放进 JSON 体的情况） | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
+| 不支持的 grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| 客户端未获授权使用该 grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+
+令牌端点的成功响应带 `Cache-Control: no-store`、`Pragma: no-cache` 与
+`Content-Type: application/json;charset=UTF-8`，不带 `Expires`；错误响应是
+OAuth2 错误体（同样 no-store）。JSON 体**不**被当作参数源（与 Java 的
+`request.getParameter` 一致）：前端的 refresh 把参数放在 query 里，不受影响。
+
+客户端行的部署方式见 `deploy/README.md`；本地 / CI 用
+`scripts/seed_oauth_client.py` 播种假凭据。登录与刷新响应里的 `userRoles` 是
+Java `RoleEnum` 的 code（`ADMIN` / `MAP_MANAGER` / `MAP_BETA` / `MAP_PUNCTUATE` /
+`MAP_USER` / `VISITOR`），前端按它查权限掩码。

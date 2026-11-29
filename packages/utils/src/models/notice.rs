@@ -16,9 +16,15 @@ pub enum NoticeChannel {
     Web,
 }
 
-/// 公告排序枚举
+/// 公告排序枚举（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig`
+/// 条目：id / title / sortIndex / validTimeStart / validTimeEnd / isValid /
+/// validType / updateTime，`+` 升序、`-` 倒序）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NoticeSort {
+    #[serde(rename = "id+")]
+    IdAsc,
+    #[serde(rename = "id-")]
+    IdDesc,
     #[serde(rename = "isValid+")]
     IsValidAsc,
     #[serde(rename = "isValid-")]
@@ -118,14 +124,16 @@ pub struct NoticeVO {
     pub valid_time_end: Option<f64>,
 }
 
+/// 公告列表响应（Java `PageListVo<NoticeVo>`）。公告域的 `size` 是**当前页的
+/// 记录数**（Java `NoticeService.listNotice` 的 `setSize(list.size())`），不是
+/// 请求的页大小 —— 与其它分页域不同。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeListResponse {
     pub total: i64,
     #[serde(rename = "record")]
     pub items: Vec<NoticeVO>,
-    #[serde(default)]
-    pub size: Option<i64>,
+    pub size: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -30,7 +30,6 @@ use anyhow::Result;
 use sea_orm::prelude::*;
 
 use _database::models::system::sys_user as sys_user_model;
-use _utils::db_operations::SafeEntityTrait;
 
 /// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效）：
 /// 指向 ddns.minemc.top 的图片 URL 改写为经本后端 `/cdn/img-proxy`
@@ -46,41 +45,42 @@ pub(crate) fn rewrite_image_url(url: &str) -> String {
 }
 
 /// 按用户 id 批量查询，构建前端 `Record<string, SysUserSmallVo>` 契约的
-/// `{id: {id, username, nickname}}` map，用于 `CommonResponse.users`。
+/// `users` map，用于 `CommonResponse.users`（Java `UserAppenderService.getUserMap`）。
+///
+/// 值形态即 Java `SysUserSmallVo`（见 `_utils::models::SysUserSmallVo`）：
+/// username/nickname/qq/phone/logo/remark 六个字段恒在（null 序列化为
+/// null），**无 id 字段**（key 即用户 id，前端按 key 关联）。
+///
+/// 查询**不过滤软删**：Java `SysUserMapper.selectUserWithDelete` 取的就是
+/// 含软删用户的行 —— 记录的创建者/编辑者被删后，昵称仍要能被前端解析。
 pub(crate) async fn sys_user_map(
     db: &sea_orm::DatabaseConnection,
     user_ids: &HashSet<i64>,
 ) -> Result<serde_json::Value> {
-    let mut users = serde_json::Map::new();
     if user_ids.is_empty() {
-        return Ok(serde_json::Value::Object(users));
+        return Ok(serde_json::json!({}));
     }
     let mut ids: Vec<i64> = user_ids.iter().copied().collect();
     ids.sort_unstable();
-    let mut rows: Vec<sys_user_model::Model> = Vec::new();
+    let mut users = serde_json::Map::new();
     for chunk in ids.chunks(1000) {
-        rows.extend(
-            sys_user_model::Entity::find_safety()
-                .filter(sys_user_model::Column::Id.is_in(chunk))
-                .all(db)
-                .await?,
-        );
-    }
-    for u in rows {
-        // Java SysUserSmallVo 契约：username/nickname/qq 恒在（null 序列化为
-        // null），phone/logo/remark 可选；**无 id 字段**（key 即用户 id，
-        // 前端按 key 关联）。
-        users.insert(
-            u.id.to_string(),
-            serde_json::json!({
-                "username": u.username,
-                "nickname": u.nickname,
-                "qq": u.qq,
-                "phone": u.phone,
-                "logo": u.logo,
-                "remark": u.remark,
-            }),
-        );
+        let rows = sys_user_model::Entity::find()
+            .filter(sys_user_model::Column::Id.is_in(chunk))
+            .all(db)
+            .await?;
+        for u in rows {
+            users.insert(
+                u.id.to_string(),
+                serde_json::to_value(_utils::models::SysUserSmallVo {
+                    username: Some(u.username),
+                    nickname: u.nickname,
+                    qq: u.qq,
+                    phone: u.phone,
+                    logo: u.logo,
+                    remark: u.remark,
+                })?,
+            );
+        }
     }
     Ok(serde_json::Value::Object(users))
 }

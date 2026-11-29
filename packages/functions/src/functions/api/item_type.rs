@@ -15,6 +15,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
+        audit_user_ids,
         item_type::{
             ItemTypeAddRequest, ItemTypeAllResponse, ItemTypeListRequest, ItemTypeListResponse,
             ItemTypeUpdateData, ItemTypeVO,
@@ -270,7 +271,13 @@ pub async fn do_get_list(
 
     let total = query.clone().count(db).await?;
     let icon_tag_map = super::icon::icon_tag_map(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let mut items = query.limit(size).offset(offset).all(db).await?;
+    // Java ItemTypeService.listItemType：取到当页记录后按 sortIndex 降序排
+    // （内存排序，发生在分页之后，不改变分页结果）。
+    items.sort_by_key(|it| std::cmp::Reverse(it.sort_index));
+    // Java ItemTypeController.listItemType：对当页记录各调一次 appendUser
+    //（creatorId、updaterId）。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
 
     let items_val: Vec<ItemTypeVO> = items
         .into_iter()
@@ -298,7 +305,8 @@ pub async fn do_get_list(
         items: items_val,
         size: size as i64,
     };
-    Ok(CommonResponse::new(Ok(body)))
+    let users = super::sys_user_map(db, &user_ids).await?;
+    Ok(CommonResponse::new(Ok(body)).with_users(users))
 }
 
 pub async fn do_get_list_all(
@@ -312,6 +320,8 @@ pub async fn do_get_list_all(
         .filter(item_type_model::Column::HiddenFlag.is_in(allowed))
         .all(&db.pg_conn)
         .await?;
+    // Java ItemTypeController.listItemType（list_all）：同样追加 users。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
     let vec = items
         .into_iter()
         .map(|i| ItemTypeVO {
@@ -333,7 +343,8 @@ pub async fn do_get_list_all(
             sort_index: i.sort_index,
         })
         .collect();
-    Ok(CommonResponse::new(Ok(ItemTypeAllResponse(vec))))
+    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    Ok(CommonResponse::new(Ok(ItemTypeAllResponse(vec))).with_users(users))
 }
 
 // 逻辑删除类型

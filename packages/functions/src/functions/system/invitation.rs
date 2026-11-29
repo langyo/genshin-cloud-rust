@@ -1,6 +1,5 @@
 //! User invitation business logic — mirrors Java `SysUserInvitationService`.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use anyhow::Result;
@@ -20,7 +19,9 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{SysUserInvitationSmallVo, SysUserInvitationVo, wrapper::CommonResponse},
+    models::{
+        SysUserInvitationSmallVo, SysUserInvitationVo, audit_user_ids, wrapper::CommonResponse,
+    },
     types::{AccessPolicyList, InvitationSort, SystemUserRole},
 };
 
@@ -69,12 +70,16 @@ pub async fn do_list(
     let total = query.clone().count(db).await?;
     let offset = current.saturating_sub(1).saturating_mul(size);
     let items = query.limit(size).offset(offset).all(db).await?;
-    let creator_ids: HashSet<i64> = items.iter().filter_map(|inv| inv.creator_id).collect();
+    // Java SysUserInvitationController.listInvitation：对当前页记录各调一次
+    // appendUser（creatorId、updaterId）—— 前端邀请管理页按 users 显示创建者昵称。
+    let user_ids = audit_user_ids(&items, |inv| inv.creator_id, |inv| inv.updater_id);
     let record: Vec<SysUserInvitationVo> = items
         .into_iter()
         .map(|inv| SysUserInvitationVo {
+            version: inv.version,
             id: inv.id,
             create_time: inv.create_time.and_utc().timestamp_millis() as f64,
+            updater_id: inv.updater_id,
             update_time: inv
                 .update_time
                 .map(|t| t.and_utc().timestamp_millis() as f64),
@@ -87,7 +92,7 @@ pub async fn do_list(
         })
         .collect();
 
-    let users = crate::functions::api::sys_user_map(db, &creator_ids).await?;
+    let users = crate::functions::api::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
         "size": size as i64,
@@ -96,28 +101,39 @@ pub async fn do_list(
     .with_users(users))
 }
 
+/// Java `StrUtil.isBlank`：null / 空串 / 全空白 → None，否则返回原文（不裁剪）。
+fn non_blank(text: Option<String>) -> Option<String> {
+    text.filter(|value| !value.trim().is_empty())
+}
+
+/// 邀请码相关的 Java 文案（`SysUserInvitationService`）。
+const ERR_CODE_REQUIRED: &str = "邀请码不能为空";
+const ERR_USERNAME_REQUIRED: &str = "用户名不能为空";
+const ERR_CODE_INVALID: &str = "错误的邀请码，请重试";
+
 /// Update or create an invitation by code (upsert semantics).
 /// 对齐 Java `updateInvitation`：
 /// - username 不能为空；目标用户已存在则不可邀请；
 /// - code+username 精确命中 → 更新该行（保留原 code）；
 /// - 未命中但同名邀请已存在 → 拒绝（请编辑已有邀请）；
-/// - 否则以给定 code 插入，code 缺省时生成新邀请码；
+/// - 否则以给定 code 插入，code 缺省（含空白）时生成新邀请码；
+/// - roleId 缺省 → VISITOR，remark 缺省 → 空串（Java `defaultIfNull` / `blankToDefault`）；
 /// - 返回 `{code, username}`（Java `SysUserInvitationSmallVo`）。
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     code: Option<String>,
-    username: String,
-    role_id: i64,
-    remark: String,
+    username: Option<String>,
+    role_id: Option<i64>,
+    remark: Option<String>,
     access_policy: Vec<_utils::types::AccessPolicyItemEnum>,
 ) -> Result<CommonResponse<SysUserInvitationSmallVo>> {
     let db = &db.pg_conn;
 
     // Java updateInvitation：用户名不能为空
-    if username.trim().is_empty() {
-        return Err(DomainError::Business("用户名不能为空".into()).into());
-    }
+    let Some(username) = non_blank(username) else {
+        return Err(DomainError::Business(ERR_USERNAME_REQUIRED.into()).into());
+    };
     // Java updateInvitation：用户已存在则不可再邀请
     let user_exists = sys_user_model::Entity::find_safety()
         .filter(sys_user_model::Column::Username.eq(&username))
@@ -127,6 +143,12 @@ pub async fn do_update(
     if user_exists {
         return Err(DomainError::Business(format!("用户【{username}】已存在，无法邀请")).into());
     }
+
+    // Java：roleId 缺省落 VISITOR；空白 remark 归一化为空串；空白 code 视同
+    // 未提供（getInvitation / createInviteCode 对空白值同样按「无 code」处理）。
+    let role_id = role_id.unwrap_or(SystemUserRole::Visitor as i64);
+    let remark = non_blank(remark).unwrap_or_default();
+    let code = non_blank(code);
 
     let role = match role_id {
         0 => _utils::types::SystemUserRole::Admin,
@@ -211,55 +233,90 @@ pub async fn do_update(
     })))
 }
 
+/// Java `checkInvitation` / `consumeInvitation` 的入参守卫（`checkInvitation`
+/// 先校验 code 再校验 username，文案与顺序一致）。
+fn check_invitation_args(
+    code: Option<String>,
+    username: Option<String>,
+) -> Result<(String, String)> {
+    let Some(code) = non_blank(code) else {
+        return Err(DomainError::Business(ERR_CODE_REQUIRED.into()).into());
+    };
+    let Some(username) = non_blank(username) else {
+        return Err(DomainError::Business(ERR_USERNAME_REQUIRED.into()).into());
+    };
+    Ok((code, username))
+}
+
+/// 按邀请码精简 VO 响应（仅 code + username）。
+///
+/// 直接序列化实体会把 create_time / del_flag / access_policy 等内部字段泄漏给
+/// 未注册的公开调用方。
+fn small_vo_response(inv: &inv_model::Model) -> Result<CommonResponse<serde_json::Value>> {
+    Ok(CommonResponse::new(Ok(serde_json::to_value(
+        _utils::models::SysUserInvitationSmallVo {
+            code: inv.code.clone(),
+            username: inv.username.clone(),
+        },
+    )?)))
+}
+
+/// Java `checkInvitation` 的查询部分：`code + username` 同时命中 → 返回精简 VO；
+/// 邀请码本身不存在 →「错误的邀请码，请重试」；邀请码存在但用户名不匹配 →
+/// `data: null`（Java `getInvitation(code, username)` 为空时的返回）。
+async fn find_invitation_for(
+    db: &sea_orm::DatabaseConnection,
+    code: &str,
+    username: &str,
+) -> Result<CommonResponse<serde_json::Value>> {
+    let matched = inv_model::Entity::find_safety()
+        .filter(inv_model::Column::Code.eq(code))
+        .filter(inv_model::Column::Username.eq(username))
+        .one(db)
+        .await?;
+    if let Some(inv) = matched {
+        return small_vo_response(&inv);
+    }
+    let code_exists = inv_model::Entity::find_safety()
+        .filter(inv_model::Column::Code.eq(code))
+        .count(db)
+        .await?
+        > 0;
+    if !code_exists {
+        return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
+    }
+    Ok(CommonResponse::new(Ok(serde_json::Value::Null)))
+}
+
 /// Check invitation info by code.
 /// 公开查询（Java 免登 pass-filter）：校验邀请码是否存在并返回邀请信息。
 /// 不做登录态校验——该端点在注册流程中于登录前调用。
+///
+/// 对齐 Java `checkInvitation`：code 空白 →「邀请码不能为空」，username 空白 →
+/// 「用户名不能为空」，邀请码不存在 →「错误的邀请码，请重试」，code 与
+/// username 未同时命中 → `data: null`。
 pub async fn do_info_public(
     db: &DatabaseConnectionMap,
     ip: SocketAddr,
-    code: String,
+    code: Option<String>,
+    username: Option<String>,
 ) -> Result<CommonResponse<serde_json::Value>> {
     // 公开端点限流：每 IP 每分钟最多 30 次查询（邀请码探测/爆破面，
     // 每次请求都打一次 DB 等值查询）
     super::rate_limit::enforce_ip_rate_limit(db, "invite_info", ip, 30, 60).await?;
-    let db = &db.pg_conn;
-    let inv = inv_model::Entity::find_safety()
-        .filter(inv_model::Column::Code.eq(code))
-        .one(db)
-        .await?
-        .ok_or_else(|| DomainError::Business("Invitation code not found".into()))?;
-    // Java checkInvitation 返回 SysUserInvitationSmallVo（仅 code + username）；
-    // 直接序列化实体会把 create_time / del_flag / access_policy 等内部字段
-    // 泄漏给未注册的公开调用方。
-    Ok(CommonResponse::new(Ok(serde_json::to_value(
-        _utils::models::SysUserInvitationSmallVo {
-            code: inv.code,
-            username: inv.username,
-        },
-    )?)))
+    let (code, username) = check_invitation_args(code, username)?;
+    find_invitation_for(&db.pg_conn, &code, &username).await
 }
 
 pub async fn do_info(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
-    code: String,
+    code: Option<String>,
+    username: Option<String>,
 ) -> Result<CommonResponse<serde_json::Value>> {
     auth.require_non_anonymous()?;
-    let db = &db.pg_conn;
-    let inv = inv_model::Entity::find_safety()
-        .filter(inv_model::Column::Code.eq(code))
-        .one(db)
-        .await?
-        .ok_or_else(|| DomainError::Business("Invitation code not found".into()))?;
-    // Java checkInvitation 返回 SysUserInvitationSmallVo（仅 code + username）；
-    // 直接序列化实体会把 create_time / del_flag / access_policy 等内部字段
-    // 泄漏给未注册的公开调用方。
-    Ok(CommonResponse::new(Ok(serde_json::to_value(
-        _utils::models::SysUserInvitationSmallVo {
-            code: inv.code,
-            username: inv.username,
-        },
-    )?)))
+    let (code, username) = check_invitation_args(code, username)?;
+    find_invitation_for(&db.pg_conn, &code, &username).await
 }
 
 /// Consume (use) an invitation code — creates the invited user with the
@@ -269,7 +326,7 @@ pub async fn do_info(
 pub async fn do_consume(
     db: &DatabaseConnectionMap,
     ip: SocketAddr,
-    code: String,
+    code: Option<String>,
     username: Option<String>,
     password: Option<String>,
     nickname: Option<String>,
@@ -277,6 +334,10 @@ pub async fn do_consume(
     // 公开端点限流：每 IP 每分钟最多 30 次消费尝试（邀请码猜测面；每次
     // 请求含事务 + bcrypt cost-12，先于任何 DB 工作拒绝滥用）
     super::rate_limit::enforce_ip_rate_limit(db, "invite_consume", ip, 30, 60).await?;
+    // Java consumeInvitation：邀请码空白 →「邀请码不能为空」
+    let Some(code) = non_blank(code) else {
+        return Err(DomainError::Business(ERR_CODE_REQUIRED.into()).into());
+    };
     let db = &db.pg_conn;
 
     let now = Utc::now().naive_utc();
@@ -294,7 +355,8 @@ pub async fn do_consume(
         .filter(inv_model::Column::Code.eq(&code))
         .one(&txn)
         .await?
-        .ok_or_else(|| DomainError::Business("Invitation code not found".into()))?;
+        // Java consumeInvitation：邀请码无效（不存在 / 已消费被软删）同文案
+        .ok_or_else(|| DomainError::Business(ERR_CODE_INVALID.into()))?;
 
     // 条件软删抢占邀请码：并发消费时，后到的事务会等锁并在拿到行锁后重新
     // 评估 WHERE（del_flag=false 已不再满足）→ 影响行数为 0，说明已被消费，
@@ -315,7 +377,7 @@ pub async fn do_consume(
         .rows_affected;
     if claimed == 0 {
         txn.rollback().await?;
-        return Err(DomainError::Business("Invitation code already consumed".into()).into());
+        return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
     }
 
     // 用户名解析顺序：请求体 → 邀请记录上的 username → 邀请码本身。
@@ -380,20 +442,69 @@ pub async fn do_consume(
 }
 
 /// Delete an invitation by id (soft delete).
+///
+/// 对齐 Java `deleteInvitation`：任何情况都返回 `data:true`——不存在的 id
+/// 视为「已删除」（幂等），不报错。
 pub async fn do_delete(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     id: i64,
 ) -> Result<CommonResponse<bool>> {
     let db = &db.pg_conn;
-    let inv = inv_model::Entity::find_safety_by_id(id)
-        .one(db)
-        .await?
-        .ok_or_else(|| DomainError::Business("Invitation not found".into()))?;
+    let Some(inv) = inv_model::Entity::find_safety_by_id(id).one(db).await? else {
+        return Ok(CommonResponse::new(Ok(true)));
+    };
     let mut am: inv_model::ActiveModel = inv.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(_auth.info.id));
     inv_model::Entity::delete_safety(am)?.exec(db).await?;
     Ok(CommonResponse::new(Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<DomainError>() {
+            Some(DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    /// Java StrUtil.isBlank：null / 空串 / 全空白都是「空」，非空白原样保留。
+    #[test]
+    fn non_blank_treats_whitespace_as_blank_and_keeps_raw_text() {
+        assert_eq!(non_blank(None), None);
+        assert_eq!(non_blank(Some(String::new())), None);
+        assert_eq!(non_blank(Some("  \t ".into())), None);
+        assert_eq!(
+            non_blank(Some(" invitee ".into())),
+            Some(" invitee ".into())
+        );
+    }
+
+    /// Java checkInvitation 的守卫顺序：先 code 后 username，文案逐字一致。
+    #[test]
+    fn check_invitation_args_reports_code_before_username() {
+        assert_eq!(
+            business_message(check_invitation_args(None, None).unwrap_err()),
+            "邀请码不能为空"
+        );
+        assert_eq!(
+            business_message(check_invitation_args(Some("  ".into()), None).unwrap_err()),
+            "邀请码不能为空"
+        );
+        assert_eq!(
+            business_message(
+                check_invitation_args(Some("C-1".into()), Some(" ".into())).unwrap_err()
+            ),
+            "用户名不能为空"
+        );
+        assert_eq!(
+            check_invitation_args(Some("C-1".into()), Some("u".into())).unwrap(),
+            ("C-1".to_string(), "u".to_string())
+        );
+    }
 }

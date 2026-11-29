@@ -159,8 +159,195 @@ pre-migration local tree's `?token=` patch lives on the frontend repo's
 `fix/ws-token-query` branch.
 
 - **WS migration decision landed**: the backend serves a Socket.IO-compatible
-  channel via `socketioxide` (`/socket.io`); see the ws-frontend-contract
+  channel via `socketioxide`; see the ws-frontend-contract
   2026-10-23 decision for the auth rules.
+
+- **WS context path aligned**: the Socket.IO channel now defaults to Java's
+  context path `/ws` (`WS_SOCKETIO_PATH`; `/socket.io` before 2026-11-29) and
+  shares `/ws` with the raw endpoint `GET /ws/{userId}` through per-request
+  dispatch. Auth is not relaxed — Java's anonymous connections remain a
+  deliberate deviation. See the 2026-11-29 section of ws-frontend-contract.
+
+## 2026-11 write-path validation wave (frontend parity report)
+
+A front-end parity report (2026-11-13, 130 scenarios against the deployed
+Rust build) showed the write/business paths rejecting or mis-answering
+requests the Java backend accepts. The gaps were closed against the frozen
+Java `dev-single` reference (Jackson 2.12 request semantics):
+
+- **Request bodies follow Jackson semantics** in the area, marker,
+  `marker_link`, device, invitation and score domains: a missing field and
+  an explicit `null` are equivalent, unknown fields are ignored, numeric
+  strings are coerced (`"5"` → 5, empty string / `"null"` → null, floats
+  are truncated). Only shapes Jackson also rejects still fail
+  deserialization. The helpers live in `_utils::models::marker::jackson`.
+
+- **Java business validations ported with their exact messages**
+  (`DomainError::Business`, i.e. HTTP 200 + envelope): area `父节点不能为空`
+  / `指定的父节点无效` / `地区名称不能为空` / `地区代码不能为空` /
+  `地区不存在`; marker link `无效的关联节点ID` (missing, null or `<= 0`
+  endpoints) / `不能将点位关联到自身` / `关联数据不可为空`; device
+  `用户ID不能为空`; invitation `邀请码不能为空` / `用户名不能为空` /
+  `错误的邀请码，请重试`; score `无效的时间范围` / `无效的时间颗粒度`.
+
+- **`POST /api/area/get/list`** follows Java `listArea`: `isTraverse=true`
+  walks the descendants of `parentId` (default `-1`) level by level with the
+  caller's visibility filter applied at every level, `isTraverse=false`
+  returns the direct children of `parentId` (default `-1`); both are sorted
+  by `sortIndex` descending (stable). Orphaned areas (ghost parent) and the
+  subtree of an invisible area are therefore no longer listed. A missing
+  `isTraverse` keeps the legacy behaviour (all visible areas) instead of the
+  Java NPE 500.
+
+- **`users` map** on `POST /api/area/get/{id}` and `POST /api/area/get/list`
+  (creator + updater ids, Java `UserAppenderService`).
+
+- **`POST /api/area/update`** keeps the stored value of every field the body
+  omits (Java `BeanUtils.copyNotNull`) instead of resetting it to the
+  default; `version` is optional. Moving an area to another parent now
+  recalculates the old parent's `isFinal` from the child count *before* the
+  move (Java `recalculateAreaIsFinal(parentId, true)`), so an old parent
+  whose only child moved away becomes a leaf again — it used to stay
+  non-final forever.
+
+- **`PUT /api/area/add`** copies the public items (`item_area_public`) into
+  the new area (Java `createArea`); the copies are new item rows without
+  type links, as in Java.
+
+- **`PUT /api/marker/single`** stores `markerCreatorId = current user` (Java
+  fix of 2026-08-13) instead of the request value; **`POST
+  /api/marker/single`** keeps the stored ``markerTitle`` / `position` /
+  `hiddenFlag` / `picture` / `pictureCreatorId` when the body omits them,
+  leaves the item links untouched for
+  an omitted or `null` `itemList` (Java `saveMarkers`; an explicit list,
+  including `[]`, still replaces them), and a missing `id` answers
+  `该点位已更新，请重新提交` instead of a 422. The history row, the marker
+  row and the item links commit in one transaction (Java `@Transactional`),
+  so an update rejected by the stale-version check leaves no history behind;
+  the same holds for the tweak endpoint.
+
+- **ID lists** (`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`,
+  bare `list_byid` arrays, `marker_link/delete` ids) accept numeric strings
+  and skip null elements.
+
+- **`POST /system/device/list`** requires `userId`, `deviceId` / `ipv4` are
+  fuzzy (`LIKE`) filters like Java; **`POST /system/device/update`** answers
+  `data:false` for a missing or unknown id and treats `status` as optional.
+
+- **`POST /system/invitation/info`** validates `code` then `username`, answers
+  `data:null` when the code exists for another username; `/update` defaults
+  `roleId` to VISITOR, `remark` to `""`, `accessPolicy` to `[]`;
+  `DELETE /system/invitation/{id}` is idempotent (`data:true`).
+
+- **`POST /api/score/data` and `/generate`** align the requested range to
+  +08:00 calendar days (Java `calculateSpan`), so the first and last partial
+  days are no longer dropped.
+
+Deliberately not replicated (Java defects or crashes): Java NPE/500 on a
+missing `isTraverse`, a missing marker `id`, a missing marker `itemList`, a
+nonexistent area on update/delete; the icon-deletion guard (an icon that is
+still referenced cannot be deleted); too-long area names answer 200 +
+`请求失败` instead of a 500.
+
+Follow-ups still open after this wave: area update ignores the client
+`version` (Java answers `data:false` on a stale version).
+
+## 2026-11 response-envelope wave (Java → Rust dual-environment diff)
+
+Input: the 2026-11-13 Java → Rust dual-environment comparison report. The
+
+response envelope, the `users` dictionary and the list `data` shapes were
+
+re-checked endpoint by endpoint against the Java source and closed (the
+
+envelope contract is described in the [API reference](./api-reference.md#response-envelope)):
+
+- **Success `message`**: a successful `CommonResponse` now carries the fixed
+
+Java `Codes.SUCCESS` text 「成功」 instead of an empty string; error
+
+envelopes keep their own business text.
+
+- **`users` collection rule**: aligned with Java `UserAppenderService` — the
+
+**creator ∪ last editor of the returned records** (most endpoints only took
+
+the creator before, and the notice list took the whole filtered set), and the
+
+lookup no longer filters soft-deleted users (Java `selectUserWithDelete`).
+
+`POST /api/icon/get/single/{iconId}` and `POST /api/icon_type/get/list` now
+
+attach `users` as well.
+
+- **Default paging**: a body-less request is page 1 of 10 everywhere (Java
+
+`PageSearchDto`). `POST /api/icon/get/list` used to return every icon while
+
+still reporting `size: 10`, and `POST /api/history/get/list` defaulted to 20.
+
+- **Implicit ordering**: queries that Java issues without ORDER BY (history,
+
+icon, `icon_type`, notice) no longer get a Rust-invented sort, so a body-less
+
+request returns the same rows as Java; `POST /api/item/get/list` gained the
+
+Java `ORDER BY …, id ASC` tiebreaker and `POST /api/item/get/list_byid` sorts
+
+by `sortIndex` descending. The notice list implements Java's multi-key
+
+comparator sort (it used to sort by `sortIndex` descending regardless of the
+
+requested `sort`) and fixes the filter semantics of `channels: []`,
+
+`getValid: false` and blank `title`.
+
+- **`typeIdList` filter**: `POST /api/item/get/list` answered an empty page
+
+for `typeIdList: []` (the frontend's default request when no type is picked),
+
+where Java still joins `item_type_link` and requires a live link. Now: absent →
+
+no filter, `[]` → items owning at least one live type link, non-empty → the
+
+type filter (zero matches stays an empty page); the icon list treats an empty
+
+list as no filter, like Java. Contract in the
+
+[API reference](./api-reference.md#the-typeidlist-list-filter).
+
+- **Element field sets**: dropped the fields the Java VOs do not have —
+
+`delFlag` (history, `icon_type`) and `iconTag` (item); `countSplit` is always
+
+`{}` and the item list reports `count: 0` when nothing is linked; user list
+
+and invitation list records carry the full Java `SysUserVo` /
+
+`SysUserInvitationVo` field sets (`version` / `updaterId` / `updateTime`);
+`POST /api/item_common/get/list` records are the Java
+
+`ItemAreaPublicVo` (its `id` is the link-row id, not the item id).
+
+- **Role list**: `GET /system/role/list` always emits `sort: null` (Java's
+
+`CglibUtil.copy` skips `int → Integer` properties), and the beta tester's
+
+`code` changed from `MAP_NEIGUI` to the Java `RoleEnum.MAP_BETA` (the
+
+frontend's `RoleTypeEnum` looks its permission mask up by this string).
+
+Not in this wave, tracked as follow-ups: both `item_type` list endpoints fill
+
+`users` in Java as well; the 200-row `size` cap of every paginated domain
+
+truncates the frontend's 500-row full sync requests (Java has no cap); the
+
+user list's `username` and the invitation list's `code` / `username` are
+
+fuzzy matches in Java; the notice `transformer` (HTML → Unity rich text) is
+
+not implemented.
 
 ## Follow-ups
 

@@ -31,7 +31,8 @@ pub struct IconTypeUpdateRequest {
     pub base: IconTypeBaseRequest,
 }
 
-/// 图标类型 VO（返回给前端的结构）
+/// 图标类型 VO（Java `IconTypeVo` 的字段集：审计四字段 + `version`、
+/// `name`/`parentId`/`isFinal`；Java VO 没有 `delFlag`，这里不再下发）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconTypeVO {
@@ -41,7 +42,6 @@ pub struct IconTypeVO {
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
-    pub del_flag: bool,
 
     pub name: String,
     pub parent_id: i64,

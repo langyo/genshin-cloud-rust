@@ -87,8 +87,157 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 
 `?token=` 補丁在前端倉 `fix/ws-token-query` 分支。
 
-- **WS 遷移決策落地**：後端經 `socketioxide` 提供 Socket.IO 兼容通道
-  （`/socket.io`），契約與鑑權規則見 ws-frontend-contract 決策。
+- **WS 遷移決策落地**：後端經 `socketioxide` 提供 Socket.IO 兼容通道，
+  契約與鑑權規則見 ws-frontend-contract 決策。
+
+- **WS 上下文路徑對齊**：Socket.IO 通道預設改掛 Java 的上下文路徑 `/ws`
+  （`WS_SOCKETIO_PATH` 預設值，2026-11-29 前為 `/socket.io`），與裸端點
+  `GET /ws/{userId}` 按請求分流；鑑權不放寬，Java 匿名可連仍是有意偏離。
+  見 ws-frontend-contract 2026-11-29 節。
+
+## 2026-11 寫入路徑校驗對齊（前端一致性報告）
+
+前端一致性報告（2026-11-13，針對線上 Rust 構建的 130 個場景）指出寫入 /
+業務路徑會把 Java 後端接受的請求拒絕或答錯。本輪對照凍結的 Java
+`dev-single`（Jackson 2.12 請求語義）逐項補齊：
+
+- **請求體按 Jackson 語義解析**（area / marker / `marker_link` / device /
+  invitation / score 域）：欄位缺省與顯式 `null` 等價，未知欄位忽略，數字
+  字串按數值強制轉換（`"5"` → 5，空串 / `"null"` → null，浮點截斷取整）。
+  只有 Jackson 同樣拒絕的形態才在反序列化階段失敗。助手函數位於
+  `_utils::models::marker::jackson`。
+
+- **Java 業務校驗與原文案一併移植**（`DomainError::Business`，即 HTTP 200 +
+  信封；介面返回的文案與 Java 逐字一致，以下保留 Java 原文的簡體字）：
+  area 的 `父节点不能为空` / `指定的父节点无效` / `地区名称不能为空` /
+  `地区代码不能为空` / `地区不存在`；`marker_link` 的 `无效的关联节点ID`
+  （端點缺省 / null / ≤ 0）/ `不能将点位关联到自身` / `关联数据不可为空`；
+  device 的 `用户ID不能为空`；invitation 的 `邀请码不能为空` / `用户名不能为空` /
+  `错误的邀请码，请重试`；score 的 `无效的时间范围` / `无效的时间颗粒度`。
+
+- **`POST /api/area/get/list`** 對齊 Java `listArea`：`isTraverse=true` 自
+  `parentId`（缺省 `-1`）逐層遍歷後代，每層都套用調用者的可見性過濾；
+  `isTraverse=false` 只取 `parentId`（缺省 `-1`）的直接子級；兩者都按
+  `sortIndex` 降序（穩定排序）。掛在不存在父級上的孤兒地區、不可見地區的
+  整棵子樹因此不再出現在列表裡。`isTraverse` 缺省保留舊行為（返回全部可見
+  地區），不複製 Java 的 NPE 500。
+
+- **`users` 字典**：`POST /api/area/get/{id}` 與 `POST /api/area/get/list`
+  帶建立人 + 更新人（Java `UserAppenderService`）。
+
+- **`POST /api/area/update`**：請求體未攜帶的欄位保持庫中原值（Java
+  `BeanUtils.copyNotNull`），不再被預設值 0 覆蓋；`version` 可選。把地區挪到
+  另一個父級時，舊父級的 `isFinal` 改按**挪動之前**的子級數量重算（Java
+  `recalculateAreaIsFinal(parentId, true)`）：唯一子級被挪走的舊父級會重新
+  變成末端——此前它會永遠停留在非末端。
+
+- **`PUT /api/area/add`**：把公共物品（`item_area_public`）複製進新地區
+  （Java `createArea`）；與 Java 一致，複製品是不帶類型關聯的新物品行。
+
+- **`PUT /api/marker/single`**：`markerCreatorId` 恆寫當前登入使用者（Java
+  2026-08-13 修復），請求值被忽略。**`POST /api/marker/single`**：未攜帶的
+  `markerTitle` / `position` / `hiddenFlag` / `picture` / `pictureCreatorId`
+  保持原值；`itemList` 缺省 / null
+  不動現有關聯（Java `saveMarkers`，顯式列表含 `[]` 才全量替換）；`id` 缺省
+  返回 `该点位已更新，请重新提交`，不再是 422。history 行、點位行與物品關聯
+  在同一事務內提交（Java `@Transactional`），被樂觀鎖拒絕的更新不會留下
+  history；tweak 端點同理。
+
+- **ID 列表**（`areaIdList` / `itemIdList` / `typeIdList` / `markerIdList`、
+  `list_byid` 的裸陣列、`marker_link/delete` 的 ids）接受數字字串，列表內的
+  null 元素跳過。
+
+- **`POST /system/device/list`**：`userId` 必填；`deviceId` / `ipv4` 與 Java
+  一致為模糊匹配（`LIKE`）。**`POST /system/device/update`**：`id` 缺省或
+  設備不存在返回 `data:false`；`status` 可選。
+
+- **`POST /system/invitation/info`**：先校驗 `code` 再校驗 `username`；邀請碼
+  存在但屬於其他使用者名時返回 `data:null`。`/update` 的 `roleId` 缺省落
+  VISITOR、`remark` 缺省落空串、`accessPolicy` 缺省落空列表；
+  `DELETE /system/invitation/{id}` 冪等（恆 `data:true`）。
+
+- **`POST /api/score/data` 與 `/generate`**：查詢範圍對齊到 +08:00 日曆日
+  （Java `calculateSpan`），首尾兩個不完整日不再被丟棄。
+
+有意不複製（Java 的缺陷或崩潰）：`isTraverse` 缺省、點位 `id` 缺省、點位
+`itemList` 缺省、地區不存在時的更新 / 刪除——Java 均為 NPE 500；圖示仍被
+引用時禁止刪除的完整性守衛；地區名過長時返回 200 + `请求失败` 而非 500。
+
+本輪之後仍未閉合的跟進項：地區更新不校驗客戶端 `version`（Java 對過期
+版本返回 `data:false`）。
+
+## 2026-11 信封對齊波次（Java → Rust 雙環境比對）
+
+以 2026-11-13 的 Java → Rust 雙環境比對報告為輸入，對照 Java 源碼逐端點
+
+復核響應信封、`users` 字典與列表 `data` 形態後補齊的差異（信封契約詳見
+
+[API 參考概覽](./api-reference.md#響應信封)）：
+
+- **成功 `message`**：`CommonResponse` 成功信封的 `message` 由空串改為
+
+Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的業務文案。
+
+- **`users` 取數口徑**：統一為 Java `UserAppenderService` —— 當前返回
+
+記錄的**建立者 ∪ 最後編輯者**（此前多數端點只取建立者，公告列表取的是
+
+過濾後的全集），且不再過濾軟刪用戶（Java `selectUserWithDelete`）。
+
+新接入 `POST /api/icon/get/single/{iconId}` 與 `POST /api/icon_type/get/list`。
+
+- **列表預設分頁**：無參請求統一為第 1 頁 10 條（Java `PageSearchDto`）。
+
+此前 `POST /api/icon/get/list` 在分頁參數缺省時返回全量圖標卻標
+
+`size: 10`，`POST /api/history/get/list` 預設取 20 條。
+
+- **隱式排序**：Java 沒有 ORDER BY 的查詢（history、icon、`icon_type`、
+
+公告）不再附加 Rust 自擬的排序，無參請求取到的行集與 Java 一致；
+`POST /api/item/get/list` 補上 Java 的 `ORDER BY …, id ASC` 穩定鍵，
+`POST /api/item/get/list_byid` 按 `sortIndex` 倒序。公告列表實現 Java 的
+
+多鍵比較器排序（此前恆按 `sortIndex` 倒序並忽略請求的 `sort`），並修正
+
+`channels: []`、`getValid: false`、空白 `title` 的過濾語義。
+
+- **`typeIdList` 過濾**：`POST /api/item/get/list` 在 `typeIdList: []`（前端
+
+未選類型時的預設請求）時返回空頁；Java 此時仍與 `item_type_link` 聯表並
+
+要求關聯未刪除。現為：缺省不過濾、`[]` 取至少有一條有效類型關聯的物品、
+
+非空按類型過濾（命中集為空仍是空頁）；圖標列表的空列表同 Java 視為
+
+不過濾。契約見 [API 參考概覽](./api-reference.md#列表過濾的-typeidlist)。
+
+- **元素欄位集**：去掉 Java VO 沒有的 `delFlag`（history、`icon_type`）與
+
+`iconTag`（item）；`countSplit` 恆為 `{}`，物品列表的 `count` 無關聯時
+
+為 0；用戶列表與邀請列表記錄補齊 Java `SysUserVo` / `SysUserInvitationVo`
+
+的全欄位（`version` / `updaterId` / `updateTime`）；
+`POST /api/item_common/get/list` 的記錄改為 Java
+
+`ItemAreaPublicVo`（`id` 是關聯行 ID，不再是物品 ID）。
+
+- **角色列表**：`GET /system/role/list` 的 `sort` 恆為 `null`（Java
+
+`CglibUtil.copy` 不拷貝 `int → Integer` 的屬性），測試打點員的 `code` 由
+
+`MAP_NEIGUI` 改為 Java `RoleEnum.MAP_BETA`（前端 `RoleTypeEnum` 按此
+
+查權限掩碼表）。
+
+本波次未處理、留待跟進：`item_type` 的兩個列表端點在 Java 側同樣填充
+
+`users`；各分頁域 200 條的 `size` 上限會截斷前端按 500 條/頁發起的全量
+
+同步（Java 無上限）；用戶列表的 `username` 與邀請列表的 `code` /
+`username` 在 Java 側是模糊匹配；公告的 `transformer`（HTML → Unity
+富文本）尚未實現。
 
 ## 跟進事項
 

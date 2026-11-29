@@ -15,6 +15,7 @@ git clone https://github.com/langyo/genshin-cloud-rust.git   # 或仅拷贝 depl
 cd deploy
 cp .env.example .env
 # 编辑 .env：DB_* / MINIO_* / JWT_SECRET / HOST_PORT 必填
+# 注意：deploy.sh 不跑数据库迁移；全新库请先按第五节建表并写入 OAuth 客户端行
 
 # 2. 部署（默认 latest）
 ./deploy.sh
@@ -59,11 +60,67 @@ server {
 
   ```bash
   curl -s http://127.0.0.1:8101/.well-known/jwks.json
+  # /oauth/token 要求 OAuth 客户端凭据（Basic 头），否则一律 401
   curl -s -X POST http://127.0.0.1:8101/oauth/token \
+    -u '<your-client-id>:<your-client-secret>' \
     -F grant_type=password -F username=<user> -F password=<pass>
   ```
 
-## 五、当前线上归属
+## 五、OAuth 客户端行（全新库必做）
+
+`/oauth/token` 的每一类 grant（登录、刷新、`client_credentials`）都先校验
+**OAuth 客户端**凭据，对照 `oauth_client_details` 表（对齐 Java
+`clients.withClientDetails(...)`）。与 Java 共用的线上库里这张表已存在、行由
+Java 侧维护——此时什么都不用做。表缺失或没有可用客户端行时，**所有登录一律
+401**：这是有意的 fail-closed，不是故障。
+
+1. **建表**（仅全新库）：迁移 `m20261129_000001_oauth_client_details` 按 Java
+   的 DDL 建 `oauth_client_details`（表已存在时为 no-op）。在有源码的机器上执行：
+
+   ```bash
+   cargo run -p _migration -- up        # 应用全部待执行迁移
+   cargo run --bin init_db -- --check   # 可选：漂移检测（只读）
+   ```
+
+1. **写入客户端行**：`client_id` / `client_secret` 必须与前端构建时的
+   `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致。密钥按 Spring
+   委托式 `PasswordEncoder` 编码，生产建议 `{bcrypt}`：
+
+   ```bash
+   # 生成 bcrypt 哈希（$2a$ / $2b$ / $2y$ 均可）
+   htpasswd -bnBC 10 "" '<your-client-secret>' | tr -d ':\n'
+   ```
+
+   ```sql
+   -- 占位值均为示例；请替换成自己的 client_id 与上一步得到的哈希
+   INSERT INTO genshin_map.oauth_client_details
+     (version, create_time, update_time, del_flag,
+      client_id, client_secret, scope, authorized_grant_types, auto_approve)
+   VALUES
+     (1, now(), now(), false,
+      '<your-client-id>', '{bcrypt}<bcrypt-hash-of-your-client-secret>',
+      'all', 'client_credentials,password,refresh_token', 'true');
+   ```
+
+   `authorized_grant_types` 须包含实际使用的 grant；不在列表里的 grant 返回 400
+   `unauthorized_client`。`{noop}<明文>` 也受支持，仅限一次性环境。
+
+1. **上线前自查**（与 Java 共用库时同样建议做）：本后端只认 `{noop}` 与
+   `{bcrypt}` 两种前缀，其它前缀（如 `{sha256}`）或无前缀的行会被判为无效
+   客户端。下面的查询只看前缀，不输出密钥：
+
+   ```sql
+   SELECT client_id,
+          CASE WHEN client_secret LIKE '{%}%' THEN split_part(client_secret, '}', 1) || '}'
+               ELSE '(no prefix)' END AS scheme,
+          authorized_grant_types, del_flag
+   FROM genshin_map.oauth_client_details;
+   ```
+
+   本地 / CI 环境可以用 `scripts/seed_oauth_client.py` 播种假客户端（`{noop}`
+   编码，拒绝写非 loopback 的库）。
+
+## 六、当前线上归属
 
 > 发布/生产状态属于维护者义务：每次正式部署或环境交接后在此登记；「未定」即状态未定，由维护者填写。
 

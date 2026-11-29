@@ -2,15 +2,17 @@ use anyhow::Result;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QuerySelect,
+    QueryOrder, QuerySelect,
     prelude::*,
 };
+
+use std::collections::HashSet;
 
 use _database::{
     DatabaseConnectionMap,
     models::{
-        area::area as area_model, item::item as item_model, marker::marker as marker_model,
-        marker::marker_item_link as mil_model,
+        area::area as area_model, area::item_area_public as iap_model, item::item as item_model,
+        marker::marker as marker_model, marker::marker_item_link as mil_model,
     },
 };
 use _utils::{
@@ -23,22 +25,84 @@ use _utils::{
     },
 };
 
-/// 新增/编辑地区共用的入参守卫（Java createArea/updateArea 前置校验）：
-/// name 与 code 不能为空；content 空值默认转为空字符串。
-fn guard_area_request(req: &AreaAddRequest) -> Result<(String, String, String)> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(DomainError::Business("地区名称不能为空".into()).into());
-    }
-    let code = req.code.as_deref().map(str::trim).unwrap_or("");
-    if code.is_empty() {
-        return Err(DomainError::Business("地区代码不能为空".into()).into());
-    }
-    let content = req.content.clone().unwrap_or_default();
-    Ok((name, code.to_string(), content))
+/// 地区相关业务错误文案（Java `AreaService` 原文）。
+const ERR_AREA_NOT_FOUND: &str = "地区不存在";
+const ERR_PARENT_REQUIRED: &str = "父节点不能为空";
+const ERR_PARENT_INVALID: &str = "指定的父节点无效";
+const ERR_NAME_REQUIRED: &str = "地区名称不能为空";
+const ERR_CODE_REQUIRED: &str = "地区代码不能为空";
+
+/// 去掉首尾空白后的非空文本；全空白视为 None（Java `StrUtil.isBlank`）。
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|trimmed| !trimmed.is_empty())
 }
 
-// 新增地区
+/// Java `createArea` / `updateArea` 共用的父节点校验（判定顺序与文案一致）：
+/// `parentId` 缺省 / null →「父节点不能为空」；`parentId` 等于地区自身 id
+/// （自己挂到自己下面）→「指定的父节点无效」。返回通过校验的父节点 ID。
+fn guard_parent_id(parent_id: Option<i64>, id: Option<i64>) -> Result<i64> {
+    let Some(parent_id) = parent_id else {
+        return Err(DomainError::Business(ERR_PARENT_REQUIRED.into()).into());
+    };
+    if id == Some(parent_id) {
+        return Err(DomainError::Business(ERR_PARENT_INVALID.into()).into());
+    }
+    Ok(parent_id)
+}
+
+/// Java `guardAreaFields`：name 与 code 不能为空白；content 空白值归一化为
+/// 空字符串（非空白原样保留）。返回 `(name, code, content)`。
+fn guard_area_fields(req: &AreaAddRequest) -> Result<(String, String, String)> {
+    let name = non_blank(req.name.as_deref())
+        .ok_or_else(|| DomainError::Business(ERR_NAME_REQUIRED.into()))?
+        .to_string();
+    let code = non_blank(req.code.as_deref())
+        .ok_or_else(|| DomainError::Business(ERR_CODE_REQUIRED.into()))?
+        .to_string();
+    // Java StrUtil.blankToDefault(content, "")：仅空白值归一化，非空白不裁剪
+    let content = match non_blank(req.content.as_deref()) {
+        Some(_) => req.content.clone().unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok((name, code, content))
+}
+
+/// 数据库行 → 前端 VO（列表与单个地区共用）。
+fn area_to_vo(
+    it: &area_model::Model,
+    icon_tag_map: &std::collections::HashMap<i64, String>,
+) -> AreaVO {
+    AreaVO {
+        version: it.version,
+        id: it.id,
+        create_time: it.create_time.and_utc().timestamp_millis() as f64,
+        update_time: it
+            .update_time
+            .map(|dt| dt.and_utc().timestamp_millis() as f64),
+        creator_id: it.creator_id,
+        updater_id: it.updater_id,
+        name: it.name.clone(),
+        code: it.code.clone(),
+        content: it.content.clone(),
+        icon_tag: Some(icon_tag_map.get(&it.icon_id).cloned().unwrap_or_default()),
+        icon_id: it.icon_id,
+        parent_id: it.parent_id,
+        is_final: it.is_final,
+        hidden_flag: it.hidden_flag,
+        sort_index: it.sort_index,
+        special_flag: it.special_flag,
+    }
+}
+
+/// Java `listArea` 的排序：`sorted(Comparator.comparing(AreaDto::getSortIndex).reversed())`
+/// ——按 sortIndex 降序；`Stream.sorted` 是稳定排序，同值保持查询顺序
+/// （本实现以 id 升序作为查询顺序）。
+fn sort_by_sort_index_desc(items: &mut [area_model::Model]) {
+    // sort_by_key 同样是稳定排序：sortIndex 相同的地区保持查询顺序。
+    items.sort_by_key(|area| std::cmp::Reverse(area.sort_index));
+}
+
+/// 新增地区（Java `createArea`）
 pub async fn do_add(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -47,9 +111,17 @@ pub async fn do_add(
     auth.require_non_anonymous()?;
     let db = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
-    let (name, code, content) = guard_area_request(&payload)?;
+    let parent_id = guard_parent_id(payload.parent_id, payload.id)?;
+    let (name, code, content) = guard_area_fields(&payload)?;
 
-    let icon_id = resolve_icon_id(db, payload.icon_id, payload.icon_tag.as_deref()).await?;
+    // 缺省 / null 的可空字段按 Java「INSERT 省略 null 列 → 数据库默认值」落库：
+    // icon_id / hidden_flag / sort_index / special_flag 默认均为 0。
+    let icon_id = resolve_icon_id(
+        db,
+        payload.icon_id.unwrap_or(0),
+        payload.icon_tag.as_deref(),
+    )
+    .await?;
 
     let active = area_model::ActiveModel {
         version: Set(1),
@@ -65,43 +137,96 @@ pub async fn do_add(
         code: Set(Some(code)),
         content: Set(Some(content)),
         icon_id: Set(icon_id),
-        parent_id: Set(payload.parent_id),
+        parent_id: Set(parent_id),
         // Java createArea：新地区恒为末端（客户端传入的 isFinal 被忽略）。
         is_final: Set(true),
-        hidden_flag: Set(payload.hidden_flag),
-        sort_index: Set(payload.sort_index),
-        special_flag: Set(payload.special_flag),
+        hidden_flag: Set(payload.hidden_flag.unwrap_or_default()),
+        sort_index: Set(payload.sort_index.unwrap_or(0)),
+        special_flag: Set(payload.special_flag.unwrap_or(0)),
     };
 
     let res = active.insert(db).await?;
+    // Java createArea：把公共物品（`item_area_public` 标记的 item）复制进新地区。
+    copy_public_items_into_area(db, auth.info.id, res.id).await?;
     // Java createArea：父级（>0）因新增子级不再是末端。
-    set_parent_is_final(db, payload.parent_id, false).await?;
+    set_parent_is_final(db, parent_id, false).await?;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
-// 更新地区
+/// Java `createArea` 的「插入公共物品」：`item_area_public` 标记的每个未删除
+/// 物品在新地区复制一行，审计字段记为本次操作（与 `copy` 端点同口径）。
+/// 与 Java 一致，只复制物品行本身，不复制类型关联。
+async fn copy_public_items_into_area(
+    db: &sea_orm::DatabaseConnection,
+    operator_id: i64,
+    area_id: i64,
+) -> Result<()> {
+    let common_ids: Vec<i64> = iap_model::Entity::find_safety()
+        .select_only()
+        .column(iap_model::Column::ItemId)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if common_ids.is_empty() {
+        return Ok(());
+    }
+    let items = item_model::Entity::find_safety()
+        .filter(item_model::Column::Id.is_in(common_ids))
+        .all(db)
+        .await?;
+    let now = chrono::Utc::now().naive_utc();
+    let copies: Vec<item_model::ActiveModel> = items
+        .into_iter()
+        .map(|item| {
+            let mut am: item_model::ActiveModel = item.into();
+            // 复制为新行：IDENTITY 列走自增。
+            am.id = NotSet;
+            am.area_id = Set(area_id);
+            am.create_time = Set(now);
+            am.update_time = Set(Some(now));
+            am.version = Set(0);
+            am.creator_id = Set(Some(operator_id));
+            am.updater_id = Set(Some(operator_id));
+            am
+        })
+        .collect();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    item_model::Entity::insert_many(copies).exec(db).await?;
+    Ok(())
+}
+
+/// 更新地区（Java `updateArea`）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: AreaUpdateRequest,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    // Java updateArea：指定的父节点无效（自己挂到自己下面）。
-    if payload.area.parent_id == payload.id {
-        return Err(DomainError::Business("指定的父节点无效".into()).into());
-    }
-    let (name, code, content) = guard_area_request(&payload.area)?;
+    let parent_id = guard_parent_id(payload.parent_id, payload.id)?;
+    let (name, code, content) = guard_area_fields(&payload)?;
     let db = &db.pg_conn;
-    let item = area_model::Entity::find_safety_by_id(payload.id)
+    // Java：id 缺省 / 地区不存在时 selectOne 返回 null，随后 NPE → HTTP 500；
+    // 本实现不复制该崩溃，统一按「地区不存在」返回。
+    let Some(id) = payload.id else {
+        return Err(DomainError::Business(ERR_AREA_NOT_FOUND.into()).into());
+    };
+    let item = area_model::Entity::find_safety_by_id(id)
         .one(db)
-        .await?;
-    let item = item.ok_or_else(|| DomainError::Business("Area not found".into()))?;
+        .await?
+        .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
 
-    // Java updateArea：父级变化时，新父级不再是末端，旧父级按剩余子级重算。
+    // Java updateArea：父级变化时，新父级不再是末端；旧父级按**修改前**的
+    // 子级数量重算（recalculateAreaIsFinal(parentId, beforeModify = true)）：
+    // 此刻本地区还挂在旧父级下，所以「修改前只剩这一个子级」才会在挪走后
+    // 重新成为末端。此前这里按「修改后无子级」判定，而计数发生在本地区
+    // 挪走之前，唯一的子级被挪走后旧父级永远不会恢复成末端。
     let old_parent_id = item.parent_id;
-    if old_parent_id != payload.area.parent_id {
-        set_parent_is_final(db, payload.area.parent_id, false).await?;
-        recalc_is_final(db, old_parent_id).await?;
+    if old_parent_id != parent_id {
+        set_parent_is_final(db, parent_id, false).await?;
+        let old_parent_becomes_leaf = child_count(db, old_parent_id).await? == 1;
+        set_parent_is_final(db, old_parent_id, old_parent_becomes_leaf).await?;
     }
 
     let mut am: area_model::ActiveModel = item.into();
@@ -110,27 +235,41 @@ pub async fn do_update(
     am.name = Set(name);
     am.code = Set(Some(code));
     am.content = Set(Some(content));
-    am.icon_id =
-        Set(resolve_icon_id(db, payload.area.icon_id, payload.area.icon_tag.as_deref()).await?);
-    am.parent_id = Set(payload.area.parent_id);
+    // Java `BeanUtils.copyNotNull(dto, entity)`：请求里缺省 / null 的字段保持
+    // 库中原值（不会被默认值 0 覆盖）；iconId 仅在显式提交时解析落库。
+    if let Some(icon_id) = payload.icon_id {
+        am.icon_id = Set(resolve_icon_id(db, icon_id, payload.icon_tag.as_deref()).await?);
+    }
+    am.parent_id = Set(parent_id);
     // Java updateAreaIsFinal(area)：本地区是否末端按子级数量重算，
     // 客户端传入的 isFinal 被忽略。
-    am.is_final = Set(is_leaf(db, payload.id).await?);
-    am.hidden_flag = Set(payload.area.hidden_flag);
-    am.sort_index = Set(payload.area.sort_index);
-    am.special_flag = Set(payload.area.special_flag);
+    am.is_final = Set(is_leaf(db, id).await?);
+    if let Some(hidden_flag) = payload.hidden_flag {
+        am.hidden_flag = Set(hidden_flag);
+    }
+    if let Some(sort_index) = payload.sort_index {
+        am.sort_index = Set(sort_index);
+    }
+    if let Some(special_flag) = payload.special_flag {
+        am.special_flag = Set(special_flag);
+    }
 
     area_model::Entity::update_safety_strict(am, db).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
-/// 该地区是否为末端（无非删除子级）。Java updateAreaIsFinal(area) 的判定。
-async fn is_leaf(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<bool> {
-    let children = area_model::Entity::find_safety()
+/// 地区的未删除子级数量。
+async fn child_count(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<u64> {
+    area_model::Entity::find_safety()
         .filter(area_model::Column::ParentId.eq(area_id))
         .count(db)
-        .await?;
-    Ok(children == 0)
+        .await
+        .map_err(Into::into)
+}
+
+/// 该地区是否为末端（无未删除子级）。Java updateAreaIsFinal(area) 的判定。
+async fn is_leaf(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<bool> {
+    Ok(child_count(db, area_id).await? == 0)
 }
 
 /// Java updateAreaIsFinal(parentId, isFinal)：直接设置地区（父级）的末端标志。
@@ -159,54 +298,109 @@ async fn recalc_is_final(db: &sea_orm::DatabaseConnection, area_id: i64) -> Resu
     set_parent_is_final(db, area_id, is_leaf(db, area_id).await?).await
 }
 
+/// 列表查询的可见性基座（Java `hiddenFlagList` 过滤 + 逻辑删除过滤）：
+/// 按调用者角色可见的 hiddenFlag 集合过滤，无此过滤时隐藏/测试服地区会
+/// 泄露给普通用户。`data_level` 为本实现的数据级过滤参数（与 marker 域的
+/// hiddenFlagList 过滤一致，让客户端按 normal / insider 数据级请求地区列表）。
+fn visible_areas(
+    data_level: Option<_utils::types::HiddenFlag>,
+    allowed: &[i32],
+) -> sea_orm::Select<area_model::Entity> {
+    let mut query = area_model::Entity::find_safety()
+        .filter(area_model::Column::HiddenFlag.is_in(allowed.to_vec()));
+    if let Some(hidden_flag) = data_level {
+        query = query.filter(area_model::Column::HiddenFlag.eq(hidden_flag));
+    }
+    query
+}
+
+/// Java `listArea` 的遍历分支：从 `root` 出发逐层取子地区（每层都带可见性
+/// 过滤——上级不可见时整棵子树同样不可达），直到没有新的子级。以 `seen`
+/// 记录已入列的地区：每个地区只返回一次，脏数据里的父子环（含指向自己的
+/// 根）不会让遍历死循环（Java 会挂死），也不会把同一地区重复追加。
+async fn list_descendants<F>(
+    db: &sea_orm::DatabaseConnection,
+    base: &F,
+    root: i64,
+) -> Result<Vec<area_model::Model>>
+where
+    // 泛型而非 `&dyn Fn`：具体闭包类型的引用才能让持有它的异步状态机
+    // 保持 Send（axum handler 的 Future 约束）。
+    F: Fn() -> sea_orm::Select<area_model::Entity>,
+{
+    let mut result = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = vec![root];
+    while !frontier.is_empty() {
+        let level = base()
+            .filter(area_model::Column::ParentId.is_in(&frontier))
+            .order_by_asc(area_model::Column::Id)
+            .all(db)
+            .await?;
+        frontier.clear();
+        for area in level {
+            if seen.insert(area.id) {
+                frontier.push(area.id);
+                result.push(area);
+            }
+        }
+    }
+    Ok(result)
+}
+
 // 列表
 pub async fn do_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: AreaListRequest,
 ) -> Result<CommonResponse<AreaListResponse>> {
+    let db = &db.pg_conn;
     // 可见性（Java getAreaList 的 hiddenFlagList）：按调用者角色过滤，
     // 无此过滤时隐藏/测试服地区会泄露给普通用户。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
-    let mut query =
-        area_model::Entity::find_safety().filter(area_model::Column::HiddenFlag.is_in(allowed));
-    // Java 契约：parentId <= 0（如 -1）表示“不按父级过滤、查全部”，
-    // 前端 area store 固定传 { parentId: -1, isTraverse: true }。
-    if let Some(parent) = payload.parent_id.filter(|p| *p > 0) {
-        query = query.filter(area_model::Column::ParentId.eq(parent));
-    }
-    if let Some(hidden_flag) = payload.hidden_flag {
-        // 数据级过滤：与 marker 域的 hiddenFlagList 过滤保持一致，
-        // 让客户端按 normal / insider 数据级请求地区列表。
-        query = query.filter(area_model::Column::HiddenFlag.eq(hidden_flag));
-    }
+    let base = || visible_areas(payload.hidden_flag, &allowed);
+    // Java：parentId 缺省按 -1（根）处理。
+    let root = payload.parent_id.unwrap_or(-1);
 
-    let icon_tag_map = super::icon::icon_tag_map(&db.pg_conn).await?;
-    let items = query.all(&db.pg_conn).await?;
+    let mut items = match payload.is_traverse {
+        // 递归遍历：root 的全部后代（root 自身不含在结果里）
+        Some(true) => list_descendants(db, &base, root).await?,
+        // 非递归：仅直接子级（parent_id 精确等于 root，含 -1 的根地区）
+        Some(false) => {
+            base()
+                .filter(area_model::Column::ParentId.eq(root))
+                .order_by_asc(area_model::Column::Id)
+                .all(db)
+                .await?
+        },
+        // isTraverse 缺省：Java 对 null 直接 NPE（HTTP 500），本实现不复制该
+        // 崩溃，沿用旧行为——不按父级过滤、返回调用者可见的全部地区
+        // （parentId > 0 时仍按直接子级过滤，前端 area store 固定传
+        // { parentId: -1, isTraverse: true }，不受此分支影响）。
+        None => {
+            let query = match payload.parent_id.filter(|p| *p > 0) {
+                Some(parent) => base()
+                    .filter(area_model::Column::ParentId.eq(parent))
+                    .order_by_asc(area_model::Column::Id),
+                None => base().order_by_asc(area_model::Column::Id),
+            };
+            query.all(db).await?
+        },
+    };
+    sort_by_sort_index_desc(&mut items);
+
+    let icon_tag_map = super::icon::icon_tag_map(db).await?;
+    // users 字典（Java UserAppenderService.appendUser ×2）：列表内全部地区的
+    // 创建人 + 更新人。
+    let mut user_ids: HashSet<i64> = HashSet::new();
     let mut ret = Vec::with_capacity(items.len());
-    for it in items {
-        ret.push(AreaVO {
-            version: it.version,
-            id: it.id,
-            create_time: it.create_time.and_utc().timestamp_millis() as f64,
-            update_time: it
-                .update_time
-                .map(|dt| dt.and_utc().timestamp_millis() as f64),
-            creator_id: it.creator_id,
-            updater_id: it.updater_id,
-            name: it.name,
-            code: it.code,
-            content: it.content,
-            icon_tag: Some(icon_tag_map.get(&it.icon_id).cloned().unwrap_or_default()),
-            icon_id: it.icon_id,
-            parent_id: it.parent_id,
-            is_final: it.is_final,
-            hidden_flag: it.hidden_flag,
-            sort_index: it.sort_index,
-            special_flag: it.special_flag,
-        });
+    for it in &items {
+        user_ids.extend(it.creator_id);
+        user_ids.extend(it.updater_id);
+        ret.push(area_to_vo(it, &icon_tag_map));
     }
-    Ok(CommonResponse::new(Ok(AreaListResponse(ret))))
+    let users = super::sys_user_map(db, &user_ids).await?;
+    Ok(CommonResponse::new(Ok(AreaListResponse(ret))).with_users(users))
 }
 
 // 获取单个
@@ -215,37 +409,25 @@ pub async fn do_get(
     auth: AuthInfo,
     area_id: i64,
 ) -> Result<CommonResponse<AreaVO>> {
-    let icon_tag_map = super::icon::icon_tag_map(&db.pg_conn).await?;
+    let db = &db.pg_conn;
     let item = area_model::Entity::find_safety_by_id(area_id)
-        .one(&db.pg_conn)
-        .await?;
-    let item = item.ok_or_else(|| DomainError::Business("Area not found".into()))?;
+        .one(db)
+        .await?
+        .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     // 可见性：不可见 flag 的地区对调用者如同不存在（Java getArea 的
     // hiddenFlagList 过滤同口径）。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     if !allowed.contains(&(item.hidden_flag as i32)) {
-        return Err(DomainError::Business("Area not found".into()).into());
+        return Err(DomainError::Business(ERR_AREA_NOT_FOUND.into()).into());
     }
-    Ok(CommonResponse::new(Ok(AreaVO {
-        version: item.version,
-        id: item.id,
-        create_time: item.create_time.and_utc().timestamp_millis() as f64,
-        update_time: item
-            .update_time
-            .map(|dt| dt.and_utc().timestamp_millis() as f64),
-        creator_id: item.creator_id,
-        updater_id: item.updater_id,
-        name: item.name,
-        code: item.code,
-        content: item.content,
-        icon_tag: Some(icon_tag_map.get(&item.icon_id).cloned().unwrap_or_default()),
-        icon_id: item.icon_id,
-        parent_id: item.parent_id,
-        is_final: item.is_final,
-        hidden_flag: item.hidden_flag,
-        sort_index: item.sort_index,
-        special_flag: item.special_flag,
-    })))
+    let icon_tag_map = super::icon::icon_tag_map(db).await?;
+    // users 字典（Java UserAppenderService.appendUser ×2）：创建人 + 更新人。
+    let mut user_ids: HashSet<i64> = HashSet::new();
+    user_ids.extend(item.creator_id);
+    user_ids.extend(item.updater_id);
+    let users = super::sys_user_map(db, &user_ids).await?;
+    let vo = area_to_vo(&item, &icon_tag_map);
+    Ok(CommonResponse::new(Ok(vo)).with_users(users))
 }
 
 // 删除（软删除，递归子树并级联物品/点位，Java deleteArea 同语义）
@@ -258,8 +440,8 @@ pub async fn do_delete(
     let db = &db.pg_conn;
     let item = area_model::Entity::find_safety_by_id(area_id)
         .one(db)
-        .await?;
-    let item = item.ok_or_else(|| DomainError::Business("Area not found".into()))?;
+        .await?
+        .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     let parent_area_id = item.parent_id;
 
     // 逐层删除子树：先删本层地区与其中物品/点位，再找下一层子地区。
@@ -368,4 +550,126 @@ async fn resolve_icon_id(
         return Ok(0);
     };
     Ok(super::icon::icon_id_by_tag(db, tag).await?.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<DomainError>() {
+            Some(DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    /// 从 JSON 请求体构造请求模型（解析失败即测试失败）。
+    fn request(body: serde_json::Value) -> AreaAddRequest {
+        serde_json::from_value(body).expect("request body must parse")
+    }
+
+    fn area(id: i64, sort_index: i32) -> area_model::Model {
+        let now = chrono::Utc::now().naive_utc();
+        area_model::Model {
+            version: 1,
+            id,
+            create_time: now,
+            update_time: None,
+            creator_id: None,
+            updater_id: None,
+            del_flag: false,
+            name: format!("area-{id}"),
+            code: None,
+            content: None,
+            icon_id: 0,
+            parent_id: -1,
+            is_final: true,
+            hidden_flag: _utils::types::HiddenFlag::Visible,
+            sort_index,
+            special_flag: 0,
+        }
+    }
+
+    /// Java createArea / updateArea 的父节点守卫：缺省 →「父节点不能为空」，
+    /// 自环 →「指定的父节点无效」，判定顺序与文案逐字一致。
+    #[test]
+    fn parent_id_guard_matches_java_messages_and_order() {
+        assert_eq!(
+            business_message(guard_parent_id(None, None).unwrap_err()),
+            "父节点不能为空"
+        );
+        // parentId 与自身 id 相同（自己挂到自己下面）
+        assert_eq!(
+            business_message(guard_parent_id(Some(7), Some(7)).unwrap_err()),
+            "指定的父节点无效"
+        );
+        // id 缺省 / 不同 → 通过；根级哨兵 -1 与 0 只是普通的父节点值
+        assert_eq!(guard_parent_id(Some(-1), None).unwrap(), -1);
+        assert_eq!(guard_parent_id(Some(0), None).unwrap(), 0);
+        assert_eq!(guard_parent_id(Some(7), Some(8)).unwrap(), 7);
+    }
+
+    /// Java guardAreaFields：name / code 不能为空白，content 空白归一化为空串。
+    #[test]
+    fn area_fields_guard_matches_java() {
+        // name 缺省 / 空白 →「地区名称不能为空」（先于 code 校验）
+        assert_eq!(
+            business_message(guard_area_fields(&request(serde_json::json!({}))).unwrap_err()),
+            "地区名称不能为空"
+        );
+        assert_eq!(
+            business_message(
+                guard_area_fields(&request(serde_json::json!({"name": "  "}))).unwrap_err()
+            ),
+            "地区名称不能为空"
+        );
+        // code 缺省 / 空白 →「地区代码不能为空」
+        assert_eq!(
+            business_message(
+                guard_area_fields(&request(serde_json::json!({"name": "n"}))).unwrap_err()
+            ),
+            "地区代码不能为空"
+        );
+        assert_eq!(
+            business_message(
+                guard_area_fields(&request(serde_json::json!({"name": "n", "code": ""})))
+                    .unwrap_err()
+            ),
+            "地区代码不能为空"
+        );
+        // 通过：name / code 裁剪首尾空白；content 空白 / null → 空串
+        assert_eq!(
+            guard_area_fields(&request(serde_json::json!({
+                "name": " n ", "code": " c ", "content": "  "
+            })))
+            .unwrap(),
+            ("n".to_string(), "c".to_string(), String::new())
+        );
+        assert_eq!(
+            guard_area_fields(&request(serde_json::json!({
+                "name": "n", "code": "c", "content": null
+            })))
+            .unwrap()
+            .2,
+            ""
+        );
+        // 非空白 content 原样保留（Java blankToDefault 不裁剪）
+        assert_eq!(
+            guard_area_fields(&request(serde_json::json!({
+                "name": "n", "code": "c", "content": " keep "
+            })))
+            .unwrap()
+            .2,
+            " keep "
+        );
+    }
+
+    /// Java listArea：按 sortIndex 降序的稳定排序（同值保持原顺序）。
+    #[test]
+    fn list_order_is_sort_index_desc_and_stable() {
+        let mut items = vec![area(1, 0), area(2, 5), area(3, 5), area(4, 1), area(5, -3)];
+        sort_by_sort_index_desc(&mut items);
+        let ids: Vec<i64> = items.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec![2, 3, 4, 1, 5]);
+    }
 }

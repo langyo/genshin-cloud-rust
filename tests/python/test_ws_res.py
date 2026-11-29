@@ -23,7 +23,7 @@ except ImportError:
     print("skipped: python 包 websockets 未安装（pip install websockets>=14）")
     sys.exit(0)
 
-from common import BASE, UA, login, call, check, section, summary
+from common import BASE, UA, login, call, check, local_url, open_local, section, summary
 
 admin, _ = login("regress_admin")
 manager, _ = login("regress_manager")
@@ -34,7 +34,22 @@ PUNC_ID = resp_punc["userId"]
 # （浏览器 WebSocket API 无法自定义请求头时的通道）。
 WS_UID = resp_user["userId"]
 
+# Refuse outright when REGRESSION_BASE is not loopback (same rule as the
+# HTTP helper) before deriving the ws:// origin from it.
+local_url("/")
 WS = BASE.replace("http", "ws")
+
+
+def upload(body, content_type):
+    """PUT /api/res/upload/image → (status, parsed_json_or_None)；非 2xx 读掉错误体。"""
+    try:
+        with open_local("PUT", "/api/res/upload/image", data=body, timeout=30,
+                        headers={"Content-Type": content_type, "User-Agent": UA,
+                                 "Authorization": f"Bearer {punctuate}"}) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        e.read()
+        return e.code, None
 
 
 def _handshake_status(e):
@@ -166,20 +181,14 @@ if not MINIO_READY:
 upload_path = f"regression/ws_test_{_uuid.uuid4().hex[:8]}.png"
 if MINIO_READY:
     body, ct = file_form(upload_path, "ws_test.png", png, "image/png")
-    req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                                 headers={"Content-Type": ct, "User-Agent": UA,
-                                          "Authorization": f"Bearer {punctuate}"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            up = json.loads(r.read().decode())
-        check("res upload 200", r.status == 200 and not up.get("error"), str(up)[:150])
-        data = up.get("data") or {}
+        status, up = upload(body, ct)
+        check("res upload 200", status == 200 and up is not None and not up.get("error"), str(up)[:150])
+        data = (up or {}).get("data") or {}
         if isinstance(data, list) and data:
             data = data[0]
         check("upload returns fileUrl", bool(data.get("fileUrl") or data.get("url")), str(data)[:200])
         check("upload filePath echoes the client key", data.get("filePath") == upload_path, str(data)[:200])
-    except urllib.error.HTTPError as e:
-        check("res upload 200", False, f"{e.code} {e.read().decode()[:200]}")
     except Exception as e:
         check("res upload 200", False, str(e)[:200])
 
@@ -196,28 +205,18 @@ if MINIO_READY:
 
     # 同路径重复上传 → Java「当前文件已存在，请更换文件路径」
     body, ct = file_form(upload_path, "ws_test.png", png, "image/png")
-    req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                                 headers={"Content-Type": ct, "User-Agent": UA,
-                                          "Authorization": f"Bearer {punctuate}"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            dup = json.loads(r.read().decode())
-        check("duplicate path upload rejected in R", dup.get("error") is True, str(dup)[:150])
-    except urllib.error.HTTPError as e:
-        check("duplicate path upload rejected in R", 400 <= e.code < 500, f"{e.code}")
+    status, dup = upload(body, ct)
+    check("duplicate path upload rejected in R",
+          (status == 200 and dup is not None and dup.get("error") is True) or 400 <= status < 500,
+          f"st={status} {str(dup)[:150]}")
 
 
 # non-image rejected
 body, ct = file_form("regression/ws_test.txt", "ws_test.txt", b"not an image", "text/plain")
-req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                             headers={"Content-Type": ct, "User-Agent": UA,
-                                      "Authorization": f"Bearer {punctuate}"})
-try:
-    with urllib.request.urlopen(req, timeout=30) as r:
-        up = json.loads(r.read().decode())
-    check("non-image rejected in R", up.get("error") is True, str(up)[:150])
-except urllib.error.HTTPError as e:
-    check("non-image rejected in R", 400 <= e.code < 500, f"{e.code}")
+status, up = upload(body, ct)
+check("non-image rejected in R",
+      (status == 200 and up is not None and up.get("error") is True) or 400 <= status < 500,
+      f"st={status} {str(up)[:150]}")
 
 section("cache purge endpoints (icon parity + iconTag legacy)")
 # 最新前端 4.6.24+ 的 cleanIconCache(number[]) → DELETE /api/cache/icon（body List<Long>）

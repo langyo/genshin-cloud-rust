@@ -94,7 +94,8 @@ result into a business `DomainError`, which is what update handlers use.
 Deletes-by-id stay tolerant: zero rows just means "already gone".
 
 1. `delete_safety` flips `del_flag` to `true` (an `UPDATE`, not a `DELETE`).
-`update_safety` never writes `del_flag` (a full-row ActiveModel must not
+
+`update_safety` never writes `del_flag` (a full-row `ActiveModel` must not
 resurrect records as a side effect), so soft delete always goes through
 `delete_safety` and re-creating a removed association goes through
 `restore_safety` — the inverse transition (`del_flag = false`, no version

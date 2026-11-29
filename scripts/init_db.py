@@ -69,6 +69,21 @@ def main() -> int:
         return result.returncode
 
     print(result.stdout.strip())
+
+    # `/oauth/token` requires OAuth **client** credentials: when the dev client
+    # is configured (OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET, matching the
+    # frontend's VITE_API_AUTH_* pair), seed its `oauth_client_details` row so
+    # `just dev` can log in on a fresh database. Never done in `--check` mode
+    # (the drift check is read-only) and skipped silently when unset.
+    if "--check" not in sys.argv[1:] and os.environ.get("OAUTH_CLIENT_ID") and os.environ.get("OAUTH_CLIENT_SECRET"):
+        seed = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "seed_oauth_client.py")],
+            cwd=str(REPO_ROOT),
+            timeout=60,
+        )
+        if seed.returncode != 0:
+            print("OAuth client seeding FAILED.", file=sys.stderr)
+            return seed.returncode
     return 0
 
 

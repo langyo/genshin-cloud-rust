@@ -12,6 +12,20 @@ ignore = [
     # key; HMAC HS256 is the default when no RSA key is set). The advisory
     # targets PKCS#1 v1.5 decryption timing, which is never exercised.
     "RUSTSEC-2023-0071",
+    # crypto-bigint timing variability and the curve25519-dalek AVX-512 bug:
+    # both crates only enter the graph through jsonwebtoken's `rust_crypto`
+    # feature, as dependencies of its P-256 (ECDSA) and Ed25519 providers.
+    # This workspace signs and verifies HS256 and RS256 only
+    # (`_utils::jwt`), and every token is validated against exactly one of
+    # those two algorithms, so neither provider is ever exercised. There is no
+    # compatible upgrade: jsonwebtoken 10.x pins the affected versions and
+    # the fixed ones need its 12.x line, a separate migration.
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
+    # chrono is unmaintained: it is a direct dependency of the workspace and
+    # of sea-orm / sea-query / sqlx / minio, so it cannot be replaced here
+    # before those crates move. Re-evaluate when they do.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
