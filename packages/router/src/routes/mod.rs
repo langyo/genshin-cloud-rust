@@ -142,13 +142,6 @@ fn chain_contains_internal(err: &anyhow::Error) -> bool {
 /// 上游超时，不会先撞到这里。
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// 组装整棵路由树。
-///
-/// 泛型走向：所有子路由（`api::router` / `system::router` 及其下各域）都
-/// 以 `Router<SharedDb>` 组装（`nest`/`merge` 要求子路由与外层同状态型），
-/// 连接**值**不逐层传递——它只在链尾由本函数一次性 `with_state(db)` 收敛
-/// 为 `Router<()>` 注入。因此各子路由函数只改返回类型、不增参数；中间层
-/// 若强行传 db 只会得到未使用变量（值在组合根才被消费）。
 /// 把 `/ws` 上下文层（Socket.IO 通道 + 与裸端点的分流，读
 /// `WS_SOCKETIO_PATH`，默认 `/ws`）包在 `router` 外侧并返回。由组合根
 /// （main）在 `router(db)` 之后应用；Socket.IO 与裸 WS `/ws/{userId}` 共用
@@ -157,6 +150,13 @@ pub fn socketio_layer(router: Router, db: SharedDb) -> Result<Router> {
     socketio::mount(router, db)
 }
 
+/// 组装整棵路由树。
+///
+/// 泛型走向：所有子路由（`api::router` / `system::router` 及其下各域）都
+/// 以 `Router<SharedDb>` 组装（`nest`/`merge` 要求子路由与外层同状态型），
+/// 连接**值**不逐层传递——它只在链尾由本函数一次性 `with_state(db)` 收敛
+/// 为 `Router<()>` 注入。因此各子路由函数只改返回类型、不增参数；中间层
+/// 若强行传 db 只会得到未使用变量（值在组合根才被消费）。
 pub async fn router(db: SharedDb) -> Result<Router> {
     // 安装 Prometheus recorder（main 已装时幂等；集成测试直接装配 router 时
     // 也要能渲染 /metrics）。
