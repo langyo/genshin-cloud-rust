@@ -82,9 +82,12 @@ def main() -> int:
         return 1
 
     # Wipe the demo-scoped business tables (not sys_user etc.), children
-    # before parents. One simple-query call: PostgreSQL runs them in order.
+    # before parents so the foreign keys hold (marker_linkage and
+    # marker_item_link reference marker, icon_type_link references icon). One
+    # simple-query call: PostgreSQL runs them in order.
     cur.execute(
         "DELETE FROM marker_punctuate; "
+        "DELETE FROM marker_linkage; "
         "DELETE FROM marker_item_link; "
         "DELETE FROM marker; "
         "DELETE FROM history; "
@@ -96,20 +99,23 @@ def main() -> int:
         "DELETE FROM tag_type; "
         "DELETE FROM tag; "
         "DELETE FROM notice; "
+        "DELETE FROM icon_type_link; "
         "DELETE FROM icon; "
         "DELETE FROM area"
     )
 
-    # ── Areas (parents are is_final=false / parent_id=0; children are
-    #    is_final=true under their parent. The frontend left panel shows
-    #    parents in the first column and children in the second, so both
-    #    kinds must exist. Codes match AREA_ADDITIONAL_CONFIG_MAP keys.) ────
+    # ── Areas (top-level areas hang off the Java root sentinel -1, so the
+    #    frontend's fixed request {parentId: -1, isTraverse: true} lists the
+    #    whole tree; children are is_final=true under their parent and parents
+    #    is_final=false. The frontend left panel shows parents in the first
+    #    column and children in the second, so both kinds must exist. Codes
+    #    match AREA_ADDITIONAL_CONFIG_MAP keys.) ─────────────────────────────
     areas = [
-        (1, "蒙德", 1, "A:MD:MENGDE", False),
+        (1, "蒙德", -1, "A:MD:MENGDE", False),
         (11, "蒙德城", 1, "A:MD:1", True),
-        (2, "璃月", 2, "A:LY:LIYUE", False),
+        (2, "璃月", -1, "A:LY:LIYUE", False),
         (12, "璃月港", 2, "A:LY:1", True),
-        (3, "稻妻", 3, "A:DQ:1", False),
+        (3, "稻妻", -1, "A:DQ:1", False),
         (13, "稻妻城", 3, "A:DQ:2", True),
     ]
     for aid, name, parent, code, final in areas:
