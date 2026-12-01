@@ -382,8 +382,10 @@ Behaviour notes per endpoint:
   well-formed code that does not match the `(code, username)` pair — another
   username, consumed, never issued — answers `data:null`.
   `POST /system/invitation/consume` applies the same format check.
-  `POST /system/invitation/update` issues a signed code when `code` is blank
-  (the format Java issues), defaults `roleId` to VISITOR, `remark` to `""` and
+  `POST /system/invitation/update` ignores `code` when it creates an
+  invitation and issues a signed one (the format Java issues); `code` is
+  kept only when it already belongs to the `(code, username)` row being
+  edited. It defaults `roleId` to VISITOR, `remark` to `""` and
   `accessPolicy` to `[]`; `DELETE /system/invitation/{id}` is idempotent
   (`data:true`).
 - `POST /api/score/data` and `POST /api/score/generate`: the requested range

@@ -113,11 +113,7 @@ pub async fn begin_shutdown() {
 /// 取消所有尚未触发的防抖广播（Java `DebounceExecutor.shutdown()` →
 /// `SCHEDULE.shutdownNow()`）：进程都要退出了，再睡满 30s 只会拖住停机。
 fn abort_pending_debounces() {
-    let pending: Vec<_> = PENDING_DEBOUNCE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain()
-        .collect();
+    let pending: Vec<_> = lock_pending().drain().collect();
     for (_, (_, task)) in pending {
         task.abort();
     }
@@ -228,9 +224,9 @@ static DEBOUNCE_TICKET: AtomicU64 = AtomicU64::new(0);
 /// 带尾沿防抖的全员广播（对齐 Java `DebounceExecutor.debounce`）：
 /// - 每次调用取消同一事件尚未触发的定时任务，并重新安排在 `window` 后以最新
 ///   `data` 调用 [`ws_broadcast`]；
-/// - 并发调用时「后到者胜」由锁内的插入顺序决定：先取锁再 `spawn`（`spawn`
-///   不会挂起，锁内没有 `.await`），避免两个调用交叉执行时先到的调用反而
-///   取消后到的任务；
+/// - 并发调用时「后到者胜」由锁内的顺序决定：取号、`spawn` 与插入都在同一把锁
+///   里完成（`spawn` 不会挂起，锁内没有 `.await`），避免两个调用交叉执行时先到
+///   的调用反而取消后到的任务；
 /// - 若当前线程无活跃 Tokio 运行时（如纯同步单测），回退为立即广播，避免事件静默丢失。
 pub fn ws_broadcast_debounced(event: &str, data: Value, window: Duration) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -238,16 +234,16 @@ pub fn ws_broadcast_debounced(event: &str, data: Value, window: Duration) {
         return;
     };
     let event_name = event.to_string();
+    let mut pending = lock_pending();
     let ticket = DEBOUNCE_TICKET.fetch_add(1, Ordering::Relaxed);
-    let mut pending = PENDING_DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
     let task = handle.spawn(async move {
         tokio::time::sleep(window).await;
         ws_broadcast(&event_name, data);
         // 触发后回收自己的条目；表里若已被更新的调用替换则留给对方。
-        if let Ok(mut pending) = PENDING_DEBOUNCE.lock()
-            && pending
-                .get(&event_name)
-                .is_some_and(|(current, _)| *current == ticket)
+        let mut pending = lock_pending();
+        if pending
+            .get(&event_name)
+            .is_some_and(|(current, _)| *current == ticket)
         {
             pending.remove(&event_name);
         }
@@ -255,6 +251,12 @@ pub fn ws_broadcast_debounced(event: &str, data: Value, window: Duration) {
     if let Some((_, prev)) = pending.insert(event.to_string(), (ticket, task)) {
         prev.abort();
     }
+}
+
+/// 待发表锁：即使此前有线程持锁时 panic（锁中毒），也继续使用表本身——这张表
+/// 只是簿记，丢一条的后果至多是一次多余的广播，不值得让后续调用全部失败。
+fn lock_pending() -> std::sync::MutexGuard<'static, PendingDebounce> {
+    PENDING_DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -359,7 +361,9 @@ mod tests {
             .expect("build test runtime");
         rt.block_on(async {
             let (mut rx, _guard) = ws_register("u_debounce".into()).expect("register");
-            let window = Duration::from_millis(80);
+            // 实时定时器：窗口取宽一些，各步留出的余量远大于调度抖动，避免在
+            // 满载的 CI 机器上因 sleep 超时误判。
+            let window = Duration::from_millis(600);
             let event = "TestTrailingDebouncePurged";
 
             ws_broadcast_debounced(event, json!(1), window);
@@ -367,19 +371,20 @@ mod tests {
             assert!(rx.try_recv().is_err(), "must not broadcast immediately");
 
             // 半个窗口后再次调用，应取消第一次定时并延后
-            tokio::time::sleep(Duration::from_millis(45)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             ws_broadcast_debounced(event, json!(2), window);
             assert!(rx.try_recv().is_err(), "must still be pending after repeat");
 
-            // 再过 50ms（距第一次已超 95ms，但距第二次仅 50ms < 80ms），仍未触发
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // 再过 300ms：距第一次已满一个窗口，但距第二次只有半个窗口——第一次
+            // 的定时若没被取消，此刻就该收到 payload 1。
+            tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(
                 rx.try_recv().is_err(),
                 "second call must postpone the first timer"
             );
 
-            // 等待第二次定时到期，应恰好收到一次且 payload 为最新值 2
-            let msg = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            // 等待第二次定时到期（约再过半个窗口），应恰好收到一次且 payload 为最新值 2
+            let msg = tokio::time::timeout(Duration::from_millis(1500), rx.recv())
                 .await
                 .expect("should receive after trailing window")
                 .expect("channel open");
@@ -388,16 +393,13 @@ mod tests {
             assert_eq!(v["data"], 2);
 
             // 之后不再有额外广播
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(rx.try_recv().is_err(), "exactly one broadcast expected");
 
-            // 任务触发后自行回收句柄：表里不留已完成的任务
+            // 任务触发后自行回收条目：表里不留已完成的任务
             // （Java DebounceExecutor 的 finally）。
             assert!(
-                !PENDING_DEBOUNCE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(event),
+                !lock_pending().contains_key(event),
                 "a fired debounce task must remove its own entry"
             );
         });
@@ -418,25 +420,20 @@ mod tests {
             let (mut rx, _guard) = ws_register("u_debounce_shutdown".into()).expect("register");
             let event = "TestShutdownDebouncePurged";
 
-            ws_broadcast_debounced(event, json!(1), Duration::from_millis(80));
+            ws_broadcast_debounced(event, json!(1), Duration::from_millis(200));
             assert!(
-                PENDING_DEBOUNCE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(event),
+                lock_pending().contains_key(event),
                 "a pending debounce task must be tracked"
             );
 
             abort_pending_debounces();
             assert!(
-                PENDING_DEBOUNCE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty(),
+                lock_pending().is_empty(),
                 "shutdown must drain the pending debounce table"
             );
 
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // 等过原定的触发时刻：被取消的定时器不得再广播。
+            tokio::time::sleep(Duration::from_millis(350)).await;
             assert!(
                 rx.try_recv().is_err(),
                 "an aborted debounce task must not broadcast"

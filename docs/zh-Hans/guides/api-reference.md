@@ -124,9 +124,10 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
   格式 `sign1-sign2-uuid` 的邀请码返回 `错误的邀请码，请重试`（Java
   `validateInviteCode`，先于查库），格式正确但 `(code, username)` 未命中（属于
   其他用户名、已消费或从未签发）返回 `data:null`。`POST /system/invitation/consume`
-  同样先做格式校验。`POST /system/invitation/update`：`code` 留空时按 Java 格式
-  签名生成，`roleId` 缺省落 VISITOR、`remark` 缺省落空串、`accessPolicy` 缺省
-  落空列表；`DELETE /system/invitation/{id}` 幂等（恒 `data:true`）。
+  同样先做格式校验。`POST /system/invitation/update`：新建邀请时不采纳 `code`、
+  一律签发 Java 格式的签名码，`code` 只有恰好属于被编辑的 `(code, username)`
+  行时才保留；`roleId` 缺省落 VISITOR、`remark` 缺省落空串、`accessPolicy`
+  缺省落空列表；`DELETE /system/invitation/{id}` 幂等（恒 `data:true`）。
 - `POST /api/score/data` 与 `POST /api/score/generate`：查询范围对齐到 +08:00
   日历日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
 

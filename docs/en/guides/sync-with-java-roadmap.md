@@ -367,15 +367,18 @@ have since been closed.)
   `SysUserInvitationDaoImpl` does — `sign1-sign2-uuid`, with `sign1` = sha256
   of `"site." + uuid` and `sign2` = md5 of `uuid + ".yuanshen"`, each truncated
   — so an invitation issued by either backend passes the other's check against
-  the shared table. `POST /system/invitation/update` issues that format when
-  `code` is blank (it used to issue a 12-hex code that Java rejects);
+  the shared table. `POST /system/invitation/update` ignores the request's
+  `code` when it creates an invitation and issues a signed one, exactly as
+  Java does with a fresh entity; the `code` only survives when it already
+  belongs to the `(code, username)` row being edited (this repository used to
+  store the caller's code verbatim, or a 12-hex code when it was blank).
   `POST /system/invitation/info` rejects a non-signed code with
   `错误的邀请码，请重试` (it used to accept any stored code) and answers
   `data:null` for a well-formed code with no `(code, username)` match instead
   of looking the code up separately. The user created by `consume` now
-  inherits the invitation's `remark` and `accessPolicy` (`[]` when unset),
-  stores a blank `nickname` as `""` and falls back to VISITOR when the
-  invitation has no role (Java `consumeInvitation`).
+  inherits the invitation's `remark` and `accessPolicy` (`[]` when unset or
+  JSON `null`), stores a blank `nickname` as `""` and falls back to VISITOR
+  when the invitation has no role (Java `consumeInvitation`).
 - **User registration (`/system/user/register/qq` & `/system/user/register`)**:
   missing/null `username` and `password` reach the handler and return Java's
   HTTP 200 business error messages. `register/qq` now runs the full Java chain:

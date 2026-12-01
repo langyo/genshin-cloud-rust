@@ -640,13 +640,15 @@ mod tests {
         (status, body)
     }
 
-    /// 未配置、空列表与非法项一律丢弃：`cors_layer_from` 与 `service` 据此得出
-    /// 同一份「是否配置了 CORS 白名单」，只写了逗号或全是非法值时两处口径一致。
+    /// 未配置、空列表、空白项与非法项一律丢弃，首尾空白裁掉：`cors_layer_from` 与
+    /// `service` 据此得出同一份「是否配置了 CORS 白名单」，只写了逗号或全是
+    /// 非法值时两处口径一致。
     #[test]
     fn parse_allowed_origins_drops_unset_empty_and_invalid_entries() {
         assert!(parse_allowed_origins(&None).is_empty());
         assert!(parse_allowed_origins(&Some(vec![])).is_empty());
         assert!(parse_allowed_origins(&Some(vec![String::new()])).is_empty());
+        assert!(parse_allowed_origins(&Some(vec!["   \t ".into()])).is_empty());
         // 含控制字符的值进不了响应头
         assert!(parse_allowed_origins(&Some(vec!["https://example.test/\u{0}".into()])).is_empty());
 
@@ -654,12 +656,16 @@ mod tests {
             "https://example.test".into(),
             "https://example.test/\u{0}".into(),
             "http://192.0.2.10:5173".into(),
+            // AllowOrigin 按字节精确比对：带首尾空白的项必须裁掉才可能命中
+            "  https://admin.example.test\t".into(),
+            "  ".into(),
         ]));
         assert_eq!(
             parsed,
             vec![
                 HeaderValue::from_static("https://example.test"),
                 HeaderValue::from_static("http://192.0.2.10:5173"),
+                HeaderValue::from_static("https://admin.example.test"),
             ]
         );
     }

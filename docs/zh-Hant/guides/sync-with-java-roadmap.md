@@ -253,13 +253,15 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 - **邀請碼格式**：產生與校驗對齊 Java `SysUserInvitationDaoImpl`——
   `sign1-sign2-uuid`，`sign1` 為 `"site." + uuid` 的 sha256、`sign2` 為
   `uuid + ".yuanshen"` 的 md5，各自截短；兩個後端共用一張邀請表，任一側簽發的
-  碼都能通過另一側的校驗。`POST /system/invitation/update` 在 `code` 留空時按
-  該格式簽發（原先簽發的 12 位 hex 碼會被 Java 拒絕）；`POST /system/invitation/info`
+  碼都能通過另一側的校驗。`POST /system/invitation/update` 建立邀請時不採納
+  請求裡的 `code`、一律簽發新碼，與 Java 以新實體落庫的行為一致；`code` 只有
+  剛好屬於被編輯的 `(code, username)` 行時才保留（本倉庫原先原樣存入呼叫方
+  給的 code，留空時簽發 12 位 hex 碼）。`POST /system/invitation/info`
   對非簽名格式的碼返回 `错误的邀请码，请重试`（原先只要庫裡有就接受），格式正確
   但 `(code, username)` 未命中時返回 `data:null`（原先另行查庫判斷碼是否存在）。
-  `consume` 建出的使用者改為沿用邀請上的 `remark` 與 `accessPolicy`（未設定存
-  `[]`）、空白 `nickname` 存空字串、邀請無角色時回落 VISITOR（對齊 Java
-  `consumeInvitation`）。
+  `consume` 建出的使用者改為沿用邀請上的 `remark` 與 `accessPolicy`（未設定或
+  JSON `null` 存 `[]`）、空白 `nickname` 存空字串、邀請無角色時回落 VISITOR
+  （對齊 Java `consumeInvitation`）。
 - **用戶註冊（`/system/user/register/qq` 與 `/system/user/register`）**：缺省或
   `null` 的 `username` / `password` 進入業務層按 Java 文案返回 HTTP 200 錯誤；
   `register/qq` 補齊 Java 校驗鏈（空白校驗 → 純 ASCII `[1-9]\d{4,10}` 格式 →

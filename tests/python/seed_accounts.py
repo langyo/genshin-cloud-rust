@@ -102,9 +102,8 @@ def main() -> int:
         if st == 200 and record:
             print(f"  {username}: already seeded — skip")
             continue
-        # code 留空：服务端按 Java 格式签名生成（`sign1-sign2-uuid`）。自定义
-        # code 存得进，但过不了 info / consume 的 validateInviteCode（Java 同样
-        # 如此），所以码一律从 update 响应里读。
+        # 新建邀请时请求里的 code 不被采纳：Java 以新实体落库并按
+        # `sign1-sign2-uuid` 签名生成，Rust 对齐；码一律从 update 响应里读。
         st, pr = call("POST", "/system/invitation/update", token=admin, body={
             "code": "", "username": username,
             "roleId": role, "remark": "regression seed", "accessPolicy": [],

@@ -1452,6 +1452,98 @@ async fn invitation_list_attaches_creator_and_updater_users() {
     assert_small_user(&wire, 1, Some("创始人"));
 }
 
+/// Java `updateInvitation` 新建邀请时以 `new SysUserInvitation()` 落库，其 code 为
+/// null，`createInviteCode` 一律签发 `sign1-sign2-uuid`：请求里自带的 code 不参与，
+/// 响应回的是签名码；只有 `(code, username)` 命中既有行时才保留请求里的 code。
+#[tokio::test]
+async fn invitation_create_ignores_request_code_and_issues_a_signed_one() {
+    fn has_java_shape(code: &str) -> bool {
+        let mut chunks = code.splitn(3, '-');
+        let (Some(sign1), Some(sign2), Some(uuid)) = (chunks.next(), chunks.next(), chunks.next())
+        else {
+            return false;
+        };
+        sign1.len() == 6
+            && sign2.len() == 8
+            && sign1
+                .bytes()
+                .chain(sign2.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+            && uuid.len() == 36
+            && [8, 13, 18, 23]
+                .iter()
+                .all(|&at| uuid.as_bytes()[at] == b'-')
+    }
+    let admin = auth(1, SystemUserRole::Admin);
+
+    // 新建：用户不存在、(code, username) 未命中、同名邀请不存在 → INSERT
+    //（Postgres 的 INSERT ... RETURNING 在 mock 库里按查询取结果；主键列是 bigint）
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([Vec::<sys_user_invitation::Model>::new()])
+        .append_query_results([Vec::<sys_user_invitation::Model>::new()])
+        .append_query_results([[BTreeMap::from([(
+            "id".to_string(),
+            sea_orm::Value::BigInt(Some(9)),
+        )])]]);
+    let db = db_map(mock);
+    let resp = invitation::do_update(
+        &db,
+        admin.clone(),
+        Some("WELCOME2026".into()),
+        Some("invitee".into()),
+        Some(4),
+        None,
+        vec![],
+    )
+    .await
+    .expect("create invitation");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    let code = wire["data"]["code"].as_str().expect("code is a string");
+    assert_ne!(code, "WELCOME2026", "the request code must be ignored");
+    assert!(
+        has_java_shape(code),
+        "{code} must look like sign1-sign2-uuid"
+    );
+    assert_eq!(wire["data"]["username"], "invitee");
+    let sql = sql_log(db);
+    let insert = sql
+        .iter()
+        .find(|s| s.starts_with("INSERT"))
+        .expect("one insert");
+    assert!(insert.contains(code), "{insert}");
+    assert!(!insert.contains("WELCOME2026"), "{insert}");
+
+    // 更新：(code, username) 命中既有行 → 保留请求里的 code（UPDATE ... RETURNING
+    // 同样按查询取结果，回的是更新后的那一行）
+    let mut existing = invitation_row(5, Some(1), None);
+    existing.code = "WELCOME2026".into();
+    existing.username = "invitee".into();
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[existing.clone()]])
+        .append_query_results([[existing]]);
+    let db = db_map(mock);
+    let resp = invitation::do_update(
+        &db,
+        admin,
+        Some("WELCOME2026".into()),
+        Some("invitee".into()),
+        Some(4),
+        None,
+        vec![],
+    )
+    .await
+    .expect("update invitation");
+    let kept = resp.data.expect("small vo").code;
+    assert_eq!(kept, "WELCOME2026");
+    assert!(
+        sql_log(db).iter().all(|s| !s.starts_with("INSERT")),
+        "the update path must not insert"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // VO parity: area / item_type / marker / marker_link / action_log / device / res
 // ─────────────────────────────────────────────────────────────────────────────

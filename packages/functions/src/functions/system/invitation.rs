@@ -139,8 +139,9 @@ fn generate_invite_code() -> String {
 }
 
 /// Java `validateInviteCode`：按 `-` 至多切 3 段，不足 3 段即无效；以第 3 段为
-/// uuid 重算签名，两段签名逐字相等才有效。管理员自定义的非签名格式 code 在
-/// Java 侧同样过不了这一关（存得进、查不出、用不了）。
+/// uuid 重算签名，两段签名逐字相等才有效。Java 的 `/update` 新建邀请时不采纳
+/// 请求里的 code、只发签名码，库里的码正常都是这个格式；非签名格式的码（直接
+/// 写库，或本仓库旧版本签发的 12 位 hex）在这里被拒，与 Java 一致。
 fn validate_invite_code(code: &str) -> bool {
     let mut chunks = code.splitn(3, '-');
     let (Some(sign1), Some(sign2), Some(uuid)) = (chunks.next(), chunks.next(), chunks.next())
@@ -156,7 +157,7 @@ fn validate_invite_code(code: &str) -> bool {
 /// - username 不能为空；目标用户已存在则不可邀请；
 /// - code+username 精确命中 → 更新该行（保留原 code）；
 /// - 未命中但同名邀请已存在 → 拒绝（请编辑已有邀请）；
-/// - 否则以给定 code 插入，code 缺省（含空白）时生成新邀请码；
+/// - 否则新建：**请求里的 code 被忽略**，一律按 Java 格式签名生成新邀请码；
 /// - roleId 缺省 → VISITOR，remark 缺省 → 空串（Java `defaultIfNull` / `blankToDefault`）；
 /// - 返回 `{code, username}`（Java `SysUserInvitationSmallVo`）。
 pub async fn do_update(
@@ -247,10 +248,10 @@ pub async fn do_update(
         .into());
     }
 
-    // 邀请码：给定了就用给定的；缺省时按 Java 格式签名生成
-    // （`sign1-sign2-uuid`——非签名格式的码过不了 checkInvitation /
-    // consumeInvitation 的 `validateInviteCode`）。
-    let code = code.unwrap_or_else(generate_invite_code);
+    // 邀请码：Java 以 `maybeInvitation.orElse(new SysUserInvitation())` 落库，code 取
+    // `createInviteCode(invitation.getCode())`——新实体的 code 为 null，所以新建时
+    // 请求里的 code 根本不参与，一律按 Java 格式签名生成（`sign1-sign2-uuid`）。
+    let code = generate_invite_code();
     let now = Utc::now().naive_utc();
     let am = inv_model::ActiveModel {
         version: Set(1),
@@ -274,8 +275,8 @@ pub async fn do_update(
     })))
 }
 
-/// Java `checkInvitation` / `consumeInvitation` 的入参守卫（`checkInvitation`
-/// 先校验 code 再校验 username，文案与顺序一致）。
+/// Java `checkInvitation` 的入参守卫与 `consumeInvitation` 共用：`checkInvitation`
+/// 先校验 code 再校验 username，文案与顺序一致。
 fn check_invitation_args(
     code: Option<String>,
     username: Option<String>,
@@ -354,6 +355,17 @@ pub async fn do_info(
     auth.require_non_anonymous()?;
     let (code, username) = check_invitation_args(code, username)?;
     find_invitation_for(&db.pg_conn, &code, &username).await
+}
+
+/// 消费邀请时建号用的权限策略：沿用邀请上的配置（Java
+/// `defaultIfNull(foundInvitation.getAccessPolicy(), List.of())`）。SQL NULL 与 JSON
+/// `null` 都按未配置落空列表（与 Java 写入一致，不落 NULL）；值读不懂时明确报错，
+/// 不把「读不懂的策略」静默当成「无限制」。
+fn inherited_access_policy(value: Option<&serde_json::Value>) -> Result<AccessPolicyList> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(AccessPolicyList::default()),
+        Some(value) => Ok(serde_json::from_value::<AccessPolicyList>(value.clone())?),
+    }
 }
 
 /// Consume (use) an invitation code — creates the invited user with the
@@ -440,17 +452,9 @@ pub async fn do_consume(
         }))));
     }
 
-    // 策略沿用邀请上的配置：Java `defaultIfNull(foundInvitation.getAccessPolicy(),
-    // List.of())`——未配置存 `[]`（与 Java 写入一致，不落 NULL）。
-    let access_policy = match inv.access_policy.as_ref() {
-        None => AccessPolicyList::default(),
-        Some(value) => serde_json::from_value::<AccessPolicyList>(value.clone()).map_err(|e| {
-            anyhow::anyhow!(
-                "invitation {} carries an unreadable access_policy: {e}",
-                inv.id
-            )
-        })?,
-    };
+    // 策略沿用邀请上的配置（Java defaultIfNull(foundInvitation.getAccessPolicy(),
+    // List.of())）。
+    let access_policy = inherited_access_policy(inv.access_policy.as_ref())?;
     let user_am = sys_user_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -624,5 +628,28 @@ mod tests {
         ] {
             assert!(!validate_invite_code(code), "{code:?} must be rejected");
         }
+    }
+
+    /// Java `defaultIfNull(foundInvitation.getAccessPolicy(), List.of())`：SQL NULL
+    /// 与 JSON `null` 都落空列表；读不懂的值报错而不是静默放宽成「无限制」。
+    #[test]
+    fn inherited_access_policy_defaults_null_and_rejects_garbage() {
+        use _utils::types::AccessPolicyItemEnum;
+        let empty = AccessPolicyList(vec![]);
+        assert_eq!(inherited_access_policy(None).unwrap(), empty);
+        assert_eq!(
+            inherited_access_policy(Some(&serde_json::Value::Null)).unwrap(),
+            empty
+        );
+        assert_eq!(
+            inherited_access_policy(Some(&serde_json::json!([]))).unwrap(),
+            empty
+        );
+        assert_eq!(
+            inherited_access_policy(Some(&serde_json::json!(["ip:same_last_ip"]))).unwrap(),
+            AccessPolicyList(vec![AccessPolicyItemEnum::IpSameLastIp])
+        );
+        assert!(inherited_access_policy(Some(&serde_json::json!({"a": 1}))).is_err());
+        assert!(inherited_access_policy(Some(&serde_json::json!("ip:same_last_ip"))).is_err());
     }
 }
