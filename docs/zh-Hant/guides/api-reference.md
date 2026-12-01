@@ -137,11 +137,15 @@ Spring Security 5.3.9 的默認線上行為。
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `DENY` |
-| `X-XSS-Protection` | `1 ; mode=block` |
+| `X-XSS-Protection` | 閘道自產響應 `1 ; mode=block`；api-core 產出的響應 `1; mode=block`（分號前有無空格隨生成元件而異，Java 兩端實測如此） |
 | `Referrer-Policy` | `no-referrer` |
 | `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
 | `Pragma` | `no-cache` |
 | `Expires` | `0` |
+
+「閘道自產」指安全過濾器的 401/403 拒絕、未路由閘道 404、Socket.IO 閘道 400 與
+預檢拒絕；「api-core 產出」指業務 handler、框架拒絕、api-core 404、`/oauth/token`
+與自動 `OPTIONS` 等經路由產生的響應。
 
 禁緩存三件套按整組判定：端點自己聲明了 `Cache-Control` / `Pragma` / `Expires`
 任一，三件都不再補寫——`/oauth/token` 自帶的 `Cache-Control: no-store` +
@@ -159,13 +163,16 @@ Java 的三條獨立 `Vary` 頭（`Origin`、`Access-Control-Request-Method`、
 器的 401/403 拒絕、未路由網關 404 與 Socket.IO 網關 400）**不帶** `Date` 且
 保留 `Content-Length`；其餘路由產生的響應（業務 handler、框架拒絕、api-core
 404、`/oauth/token`、`/health`、`/metrics`、`/cdn`）帶標準 IMF-fixdate 形式
-的 `Date`（如 `Tue, 01 Dec 2026 10:55:00 GMT`）。其中路由產出的非空 JSON 響
+的 `Date`（如 `Tue, 01 Dec 2026 10:55:00 GMT`）；1xx 響應（裸 WebSocket 端點
+的 101 升級）不帶 `Date`。其中路由產出的非空 JSON 響
 應（任意 `application/json` 參數如 `;charset=UTF-8`，不含 1xx/204/304）剝離
 `Content-Length` 並以無定長流寫出（HTTP/1 上由 hyper 走
-`Transfer-Encoding: chunked`），網關自產 JSON 與非 JSON 響應（`*_doc` 二進
-制、`/cdn`、`/metrics`）保持 `Content-Length`。
+`Transfer-Encoding: chunked`），閘道自產 JSON 與非 JSON 響應（`*_doc` 二進
+制、`/cdn` 代理的圖片與 bz2、`/metrics`）保持 `Content-Length`；`/cdn` 回源若
+拿到 JSON 類型的內容，同樣按 JSON 規則分幀。
 
-`Allow` 標頭僅在 **405** 響應上發送（服務級邊界對 401/403 等非 405 響應一律剝
+`Allow` 標頭僅在 **405** 響應（以及下文 Spring 自動 `OPTIONS` 的 200 應答）上發送
+（服務級邊界對 401/403 等其餘響應一律剝
 離），格式為大寫 HTTP 方法名按字母序去重並以 `", "` 拼接（如 `GET, HEAD`、
 `POST`）。
 
@@ -195,15 +202,17 @@ Java 的三條獨立 `Vary` 頭（`Origin`、`Access-Control-Request-Method`、
 
 未註冊路徑按 Java 網關路由表與鑑權順序分三類應答：
 
-- **受保護的網關前綴**（`/api`、`/api/**`、`/system`、`/system/**`，含本倉庫
+- **受保護的閘道路徑**（`/api`、`/api/**`、`/system`、`/system/**`，含本倉庫
   有意不提供的 Java 域 `/api/route/**`、`/api/punctuate/**`、
-  `/api/punctuate_audit/**`）：先按與映射端點相同的規則鑑權——缺失或空
+  `/api/punctuate_audit/**`；以及 **EXACT 精確路由** `/login`——它不在閘道的
+  pass-filter 內，無權杖時 `/login` 與 `/login/` 均回 403）：先按與映射端點
+  相同的規則鑑權——缺失或空
   `Authorization` 在 `/api` 下返回 **401**（`WWW-Authenticate: Bearer`）、
-  在 `/system` 下返回 **403**，無效令牌返回 **401**（`invalid_token`），均為空
+  在其餘路徑下返回 **403**，無效令牌返回 **401**（`invalid_token`），均為空
   體且不帶 `Date` / `Vary` / `Allow`；認證通過後再返回下方 api-core **404**。
-- **已路由的公開路徑**（`/v3`、`/swagger-ui` 為前綴路由；`/login`、
+- **已路由的公開路徑**（`/v3`、`/swagger-ui` 為前綴路由；
   `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 為 **EXACT 精確
-  路由**——閘道只認路徑本身或恰好多一個尾斜線（`/login/`），更深的子路徑如
+  路由**——閘道只認路徑本身或恰好多一個尾斜線，更深的子路徑如
   `/login/callback`、`/oauth/token/extra` 屬未路由）：直接返回 api-core 側的
   Spring Boot `BasicErrorController` **404**（帶 `Date`、chunked 分幀，並附帶
   三條獨立 `Vary` 標頭 `Origin` / `Access-Control-Request-Method` /

@@ -50,9 +50,11 @@ use tower::ServiceExt;
 /// ≥32 chars so it would also satisfy the startup strength check.
 const TEST_JWT_SECRET: &str = "http-layer-test-secret-0123456789abcdef";
 
-/// The Spring Security 5.3 `HeadersConfigurer` default set, as observed on the
-/// Java side on every response (all statuses): three no-cache headers plus
-/// four security headers.
+/// The Spring Security `HeadersConfigurer` default set as observed on the Java
+/// side for responses produced by api-core (business handlers, Spring MVC
+/// error bodies): three no-cache headers plus four security headers. The
+/// gateway writes a different `X-XSS-Protection` literal for the responses it
+/// generates itself (see `GATEWAY_XSS_PROTECTION`).
 const SPRING_SECURITY_HEADERS: [(&str, &str); 7] = [
     (
         "cache-control",
@@ -63,8 +65,12 @@ const SPRING_SECURITY_HEADERS: [(&str, &str); 7] = [
     ("referrer-policy", "no-referrer"),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
-    ("x-xss-protection", "1 ; mode=block"),
+    ("x-xss-protection", "1; mode=block"),
 ];
+
+/// The gateway's own `X-XSS-Protection` literal (space before the semicolon),
+/// measured on Java's security-filter rejections, unrouted 404s and `/ws` 400s.
+const GATEWAY_XSS_PROTECTION: &str = "1 ; mode=block";
 
 /// Common setup for every test in this binary: install the process-level
 /// rustls CryptoProvider (`router()` builds reqwest clients at assembly time)
@@ -191,7 +197,22 @@ fn assert_imf_date(resp: &Response, context: &str) {
 /// Every response carries the full Spring Security default set, each header
 /// exactly once (no duplicated values from stacked layers).
 fn assert_security_headers(resp: &Response, context: &str) {
+    assert_security_headers_with(resp, context, "1; mode=block");
+}
+
+/// Same set for responses the gateway generates itself: only the
+/// `X-XSS-Protection` literal differs (measured on Java).
+fn assert_gateway_security_headers(resp: &Response, context: &str) {
+    assert_security_headers_with(resp, context, GATEWAY_XSS_PROTECTION);
+}
+
+fn assert_security_headers_with(resp: &Response, context: &str, xss: &str) {
     for (name, value) in SPRING_SECURITY_HEADERS {
+        let value = if name == "x-xss-protection" {
+            xss
+        } else {
+            value
+        };
         let values: Vec<&str> = resp
             .headers()
             .get_all(name)
@@ -280,7 +301,7 @@ async fn assert_spring_error(resp: Response, status: u16, reason: &str, path: &s
 /// headers, no `Date`, no `Vary`, no `Allow`.
 async fn assert_gateway_not_found(resp: Response, path: &str) {
     let context = format!("gateway 404 {path}");
-    assert_security_headers(&resp, &context);
+    assert_gateway_security_headers(&resp, &context);
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{context}: status");
     assert_eq!(
         header_of(&resp, "content-type"),
@@ -362,7 +383,8 @@ async fn unknown_routes_split_by_gateway_table_and_auth() {
     setup();
     let app = router().await;
 
-    // (a) Unrouted prefixes -> gateway WebFlux 404 (message: null).
+    // (a) Unrouted prefixes -> gateway WebFlux 404 (message: null). The exact
+    // gateway routes do not expand to sub-paths.
     for path in [
         "/",
         "/does-not-exist",
@@ -374,6 +396,10 @@ async fn unknown_routes_split_by_gateway_table_and_auth() {
         "/webjars/x",
         "/actuator/health",
         "/does%20not%20exist",
+        "/login/callback",
+        "/login//",
+        "/oauth/token/extra",
+        "/oauth/check_token/x",
     ] {
         let resp = app
             .clone()
@@ -383,14 +409,14 @@ async fn unknown_routes_split_by_gateway_table_and_auth() {
         assert_gateway_not_found(resp, path).await;
     }
 
-    // (b) Routed public prefixes -> api-core MVC 404 with three Vary lines.
+    // (b) Routed public prefixes and the public exact routes -> api-core MVC
+    // 404 with three Vary lines.
     for path in [
         "/v3",
         "/v3/does-not-exist",
         "/v3/api-docs",
         "/swagger-ui",
         "/swagger-ui/does-not-exist",
-        "/login",
         "/oauth/authorize",
         "/oauth/check_token",
     ] {
@@ -428,16 +454,25 @@ async fn unknown_routes_split_by_gateway_table_and_auth() {
         assert!(!resp.headers().contains_key(header::DATE));
         assert!(!resp.headers().contains_key(header::ALLOW));
         assert_no_vary(&resp, &format!("{method} {path}"));
+        // Gateway-generated: the gateway's own X-XSS-Protection literal.
+        assert_eq!(
+            header_of(&resp, "x-xss-protection"),
+            Some(GATEWAY_XSS_PROTECTION),
+            "{method} {path}"
+        );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty(), "{method} {path}: body must be empty");
     }
 
-    // (d) Unauthenticated `/system` and `/system/**` (incl. trailing slash & empty Auth) -> 403 empty.
+    // (d) Unauthenticated `/system` and `/system/**` (incl. trailing slash & empty Auth),
+    // plus the gateway-protected exact route `/login` -> 403 empty.
     for (path, empty_auth) in [
         ("/system", false),
         ("/system/does-not-exist/x", false),
         ("/system/role/list/", false),
         ("/system/does-not-exist", true),
+        ("/login", false),
+        ("/login/", false),
     ] {
         let mut builder = Request::builder().uri(path);
         if empty_auth {
@@ -453,6 +488,7 @@ async fn unknown_routes_split_by_gateway_table_and_auth() {
         assert!(!resp.headers().contains_key(header::DATE));
         assert!(!resp.headers().contains_key(header::ALLOW));
         assert_no_vary(&resp, path);
+        assert_gateway_security_headers(&resp, path);
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty(), "{path}: body must be empty");
     }

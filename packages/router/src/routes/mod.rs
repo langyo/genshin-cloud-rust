@@ -21,9 +21,7 @@ use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request},
-    http::header::{
-        HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_XSS_PROTECTION,
-    },
+    http::header::{HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS},
     http::{Method, StatusCode},
     middleware::{from_extractor, from_fn},
     response::{IntoResponse, Response},
@@ -185,7 +183,7 @@ pub fn service(
 + 'static {
     GatewayParityService {
         inner: router,
-        cors_configured: cors_allowed_origins().is_some(),
+        cors_configured: !parse_allowed_origins(&cors_allowed_origins()).is_empty(),
     }
 }
 
@@ -313,13 +311,14 @@ pub async fn router(db: SharedDb) -> Result<Router> {
             REQUEST_TIMEOUT,
         ))
         // 安全响应头（overriding 保证逐响应存在，含超时 408 / 404 兜底 / 405）
-        // —— Spring Security 5.3 `HeadersConfigurer` 的默认集：
+        // —— Spring Security `HeadersConfigurer` 的默认集：
         // - nosniff：禁止浏览器对响应体做 MIME 嗅探——/cdn 图片代理硬编码
         //   `Content-Type: image/png`（不随真实文件类型变化），该路径尤其
         //   需要这层兜底；
-        // - X-Frame-Options: DENY、X-XSS-Protection: 1 ; mode=block（Spring
-        //   Security 5.3.9 字面量带分号前空格；5.4 起默认值改为 `0`，Boot 2.3.12
-        //   解析到 5.3.9，取 5.3 值）；
+        // - X-Frame-Options: DENY；
+        // - X-XSS-Protection：字面量随生成组件而异（双端实测）——网关自产响应
+        //   `1 ; mode=block`、api-core 产出 `1; mode=block`，由
+        //   `framework::xss_protection_header` 按响应归属取值；
         // - Referrer-Policy: no-referrer：不向第三方泄漏站内 URL。
         // HSTS 留给 TLS 终结层（本服务纯 HTTP，在此声明反而误导）。
         .layer(SetResponseHeaderLayer::overriding(
@@ -330,10 +329,7 @@ pub async fn router(db: SharedDb) -> Result<Router> {
             X_FRAME_OPTIONS,
             framework::X_FRAME_OPTIONS_VALUE,
         ))
-        .layer(SetResponseHeaderLayer::overriding(
-            X_XSS_PROTECTION,
-            framework::X_XSS_PROTECTION_VALUE,
-        ))
+        .layer(from_fn(framework::xss_protection_header))
         .layer(SetResponseHeaderLayer::overriding(
             REFERRER_POLICY,
             framework::REFERRER_POLICY_VALUE,
@@ -362,20 +358,20 @@ pub async fn router(db: SharedDb) -> Result<Router> {
 /// 未匹配路径在 Java 网关路由表（`bootstrap.yml` + `TokenConvertFilter`）中的归类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnmatchedPath {
-    /// 网关路由且受鉴权保护的前缀（`/api`、`/api/**`、`/system`、`/system/**`）：
-    /// 兜底前先跑与提取器同源的鉴权（缺头 401/403，无效令牌 401），令牌有效后
-    /// 再返回 api-core 侧的 MVC 404。
+    /// 网关路由且受鉴权保护：前缀路由 `/api`、`/api/**`、`/system`、`/system/**`，
+    /// 以及 EXACT 精确路由 `/login`（不在 pass-filter 内，实测无 token 时
+    /// `GET /login`、`GET /login/` 均回 403）。兜底前先跑与提取器同源的鉴权
+    /// （缺头 401/403，无效令牌 401），令牌有效后再返回 api-core 侧的 MVC 404。
     RoutedProtected,
     /// 网关路由且无需 Bearer 鉴权的路径：`/v3`、`/swagger-ui` 为前缀路由；
-    /// `/login`、`/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为
-    /// EXACT 精确路径（Spring `Path=` 精确模式只多容忍一个尾斜杠），更深的
-    /// 子路径（`/login/callback`、`/oauth/token/extra`）网关未配置路由，归
-    /// [`UnmatchedPath::Unrouted`]。命中时直达 api-core 侧 MVC 404（带三条
-    /// 独立 `Vary` 与 `Date`）。
+    /// `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确
+    /// 路由（Spring `Path=` 精确模式只多容忍一个尾斜杠），更深的子路径
+    /// （`/oauth/token/extra`）网关未配置路由，归 [`UnmatchedPath::Unrouted`]。
+    /// 命中时直达 api-core 侧 MVC 404（带三条独立 `Vary` 与 `Date`）。
     RoutedPublic,
     /// 网关未配置路由的路径（`/`、`/does-not-exist`、`/oauth/does-not-exist`、
-    /// `/api-does-not-exist` 等）：由网关直接回 WebFlux 404（`message: null`，
-    /// 无 `Date` / 无 `Vary` / 保留 `Content-Length`）。
+    /// `/login/callback`、`/api-does-not-exist` 等）：由网关直接回 WebFlux 404
+    /// （`message: null`，无 `Date` / 无 `Vary` / 保留 `Content-Length`）。
     Unrouted,
 }
 
@@ -397,18 +393,20 @@ fn matches_exact_path(path: &str, exact: &str) -> bool {
 /// 纯函数：将未命中任何已注册路由的请求路径按 Java 网关路由表分类。
 pub(crate) fn classify_unmatched_path(path: &str) -> UnmatchedPath {
     const PROTECTED_PREFIXES: [&str; 2] = ["/api", "/system"];
+    /// 受网关过滤器保护、但按 EXACT 精确路径路由的（`/login` 不在
+    /// pass-filter 内：无 token 回 403 而非直达 api-core）。
+    const PROTECTED_EXACT: [&str; 1] = ["/login"];
     const PUBLIC_ROUTED_PREFIXES: [&str; 2] = ["/v3", "/swagger-ui"];
-    // Java 网关按 EXACT 精确路径路由的四条（实测：`/login/` 已路由，
-    // `/login/callback` / `/oauth/token/extra` 未路由回网关 404）。
-    const PUBLIC_ROUTED_EXACT: [&str; 4] = [
-        "/login",
-        "/oauth/token",
-        "/oauth/authorize",
-        "/oauth/check_token",
-    ];
+    // Java 网关按 EXACT 精确路径路由、且落在 pass-filter `/oauth/**` 内的三条
+    // （实测：`/oauth/token/extra` 未路由回网关 404）。
+    const PUBLIC_ROUTED_EXACT: [&str; 3] =
+        ["/oauth/token", "/oauth/authorize", "/oauth/check_token"];
     if PROTECTED_PREFIXES
         .iter()
         .any(|prefix| matches_segment_prefix(path, prefix))
+        || PROTECTED_EXACT
+            .iter()
+            .any(|exact| matches_exact_path(path, exact))
     {
         UnmatchedPath::RoutedProtected
     } else if PUBLIC_ROUTED_PREFIXES
@@ -427,17 +425,19 @@ pub(crate) fn classify_unmatched_path(path: &str) -> UnmatchedPath {
 /// 未知路由兜底，按 Java 网关路由表与鉴权顺序分流：
 ///
 /// - `/api`、`/api/**` 与 `/system`、`/system/**`（含本仓库不提供的 Java 域
-///   `/api/route/**`、`/api/punctuate/**`、`/api/punctuate_audit/**`）：先复
+///   `/api/route/**`、`/api/punctuate/**`、`/api/punctuate_audit/**`），以及
+///   EXACT 精确路由 `/login`（不在 pass-filter 内）：先复
 ///   用 [`crate::middlewares::authenticate_request_parts`] 鉴权（缺头按路径给
 ///   401 / 403 空体、无效令牌给 401 空体，均标 `GatewayGenerated`、无 `Date` /
 ///   `Vary`）；认证通过后才返回 api-core 侧的 Spring MVC 404（`message: ""`，
 ///   带三条独立 `Vary` 与 `Date`，chunked）；
-/// - 其余已路由公开路径（`/v3`、`/swagger-ui` 为前缀路由；`/login`、
-///   `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确
-///   路由，仅路径本身或恰好多一个尾斜杠）：直接返回上述 api-core 404；
+/// - 其余已路由公开路径（`/v3`、`/swagger-ui` 为前缀路由；`/oauth/token`、
+///   `/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确路由，仅路径本身或
+///   恰好多一个尾斜杠）：直接返回上述 api-core 404；
 /// - 未路由路径（`/`、`/does-not-exist`、`/oauth/does-not-exist`、
-///   `/api-does-not-exist` 等）：直接返回网关 WebFlux 404（`message: null`，
-///   标 `GatewayGenerated`、无 `Date` / `Vary`、保留 `Content-Length`）。
+///   `/login/callback`、`/api-does-not-exist` 等）：直接返回网关 WebFlux 404
+///   （`message: null`，标 `GatewayGenerated`、无 `Date` / `Vary`、保留
+///   `Content-Length`）。
 async fn not_found(req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -465,19 +465,28 @@ fn cors_layer() -> OptionsAwareCorsLayer {
     cors_layer_from(cors_allowed_origins())
 }
 
-/// `CORS_ALLOW_ORIGIN` 的解析：逗号分隔白名单；未设置 / 空白 = 未配置。
-/// [`cors_layer`] 与 [`service`] 的预检拦截共享同一份解析，保证两处对
-/// 「是否配置了白名单」的判定一致。
+/// `CORS_ALLOW_ORIGIN` 的解析：逗号分隔白名单；未设置 / 空白 / 切分后为空
+/// （只写了逗号）= 未配置（`None`）。[`cors_layer`] 与 [`service`] 的预检拦截
+/// 共享同一份解析，保证两处对「是否配置了白名单」的判定一致。
 fn cors_allowed_origins() -> Option<Vec<String>> {
-    std::env::var("CORS_ALLOW_ORIGIN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-        })
+    let origins: Vec<String> = std::env::var("CORS_ALLOW_ORIGIN")
+        .ok()?
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!origins.is_empty()).then_some(origins)
+}
+
+/// 把白名单逐项规整为可写入响应头的 `HeaderValue`（非法项丢弃）。「已配置」
+/// 以规整后的结果为准：[`cors_layer_from`] 与 [`service`] 都据此判定，避免
+/// 只写了逗号或全是非法值时两处口径不一。
+fn parse_allowed_origins(allowed: &Option<Vec<String>>) -> Vec<HeaderValue> {
+    allowed
+        .iter()
+        .flatten()
+        .filter_map(|origin| origin.parse().ok())
+        .collect()
 }
 
 /// [`cors_layer`] 的纯函数形态：显式传入允许的源列表（`None` / 空 = 不允许
@@ -490,7 +499,8 @@ fn cors_allowed_origins() -> Option<Vec<String>> {
 pub fn cors_layer_from(allowed: Option<Vec<String>>) -> OptionsAwareCorsLayer {
     use tower_http::cors::{AllowOrigin, CorsLayer, Vary};
 
-    let cors_configured = matches!(&allowed, Some(origins) if !origins.is_empty());
+    let origins = parse_allowed_origins(&allowed);
+    let cors_configured = !origins.is_empty();
     let base = CorsLayer::new()
         .allow_methods([
             axum::http::Method::GET,
@@ -505,13 +515,11 @@ pub fn cors_layer_from(allowed: Option<Vec<String>>) -> OptionsAwareCorsLayer {
         ])
         .vary(Vary::list(std::iter::empty()));
 
-    let cors = match allowed {
-        Some(origins) if !origins.is_empty() => {
-            let origins: Vec<HeaderValue> = origins.iter().filter_map(|o| o.parse().ok()).collect();
-            base.allow_origin(AllowOrigin::list(origins))
-        },
+    let cors = if cors_configured {
+        base.allow_origin(AllowOrigin::list(origins))
+    } else {
         // 未配置白名单：不发送任何 CORS 头，浏览器默认阻止跨域读取。
-        _ => base,
+        base
     };
     OptionsAwareCorsLayer {
         cors,
@@ -725,9 +733,10 @@ mod tests {
     }
 
     /// 未知路径分类器（Java 网关路由表）：受保护前缀与 `/v3` / `/swagger-ui`
-    /// 按路径段切分；`/login` 等四条是 EXACT 精确路由——只认路径本身或恰好
-    /// 一个尾斜杠，更深子路径（`/login/callback`、`/oauth/token/extra`）网关
-    /// 未配置路由，回网关 404。边界段名不串味。
+    /// 按路径段切分；`/login`、`/oauth/token` 等四条是 EXACT 精确路由——只认
+    /// 路径本身或恰好一个尾斜杠，更深子路径（`/login/callback`、
+    /// `/oauth/token/extra`）网关未配置路由，回网关 404。`/login` 不在
+    /// pass-filter 内，归受保护（无 token 回 403）。边界段名不串味。
     #[test]
     fn classify_unmatched_path_matches_java_gateway_route_table() {
         for path in [
@@ -739,6 +748,9 @@ mod tests {
             "/system/",
             "/system/does-not-exist/x",
             "/system/role/list/",
+            // 受网关过滤器保护的 EXACT 精确路由：路径本身 + 恰好多一个尾斜杠。
+            "/login",
+            "/login/",
         ] {
             assert_eq!(
                 classify_unmatched_path(path),
@@ -755,9 +767,7 @@ mod tests {
             "/swagger-ui",
             "/swagger-ui/",
             "/swagger-ui/does-not-exist",
-            // EXACT 精确路由：路径本身 + 恰好多一个尾斜杠。
-            "/login",
-            "/login/",
+            // pass-filter `/oauth/**` 内的 EXACT 精确路由。
             "/oauth/token",
             "/oauth/token/",
             "/oauth/authorize",

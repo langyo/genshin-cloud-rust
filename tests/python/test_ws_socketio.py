@@ -26,7 +26,7 @@ except ImportError as e:
     sys.exit(0)
 
 import engineio
-from common import BASE, UA, login, call, check, section, summary
+from common import BASE, UA, login, call, check, open_local, section, summary
 
 admin, resp_admin = login("regress_admin")
 punctuate, resp_punc = login("regress_punctuate")
@@ -145,13 +145,15 @@ async def ws_reject_cases():
 
 
 def _probe_raw(path):
-    """发送无升级头的 GET 请求，返回 (status, lower_headers, parsed_json_or_text)。"""
-    import urllib.error
-    import urllib.request
+    """发送无升级头的 GET 请求，返回 (status, lower_headers, parsed_json_or_text)。
 
-    req = urllib.request.Request(f"{BASE}{path}", headers={"User-Agent": UA})
+    经 ``common.open_local`` 发出，与套件其余请求同口径（主机白名单、禁重定向、
+    绕过代理）；网关 400 以 ``HTTPError`` 返回，状态码与响应头照常读取。
+    """
+    import urllib.error
+
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with open_local("GET", path, headers={"User-Agent": UA}, timeout=10) as resp:
             status = resp.status
             headers = {k.lower(): v for k, v in resp.headers.items()}
             raw = resp.read().decode("utf-8", errors="replace")
@@ -176,13 +178,19 @@ def _check_gateway_400(label, path, expected_path):
         and body.get("message") == ""
         and isinstance(body.get("requestId"), str)
     )
+    # 网关自产响应：网关字面量的 X-XSS-Protection、禁缓存三件套、Content-Length
+    # 分帧，且不带 Date / Vary（Java 实测）。
     hdrs_ok = (
         hdrs.get("x-content-type-options") == "nosniff"
         and hdrs.get("x-frame-options") == "DENY"
         and hdrs.get("x-xss-protection") == "1 ; mode=block"
         and hdrs.get("referrer-policy") == "no-referrer"
+        and hdrs.get("cache-control") == "no-cache, no-store, max-age=0, must-revalidate"
         and hdrs.get("pragma") == "no-cache"
         and hdrs.get("expires") == "0"
+        and bool(hdrs.get("content-length"))
+        and "date" not in hdrs
+        and "vary" not in hdrs
     )
     check(
         f"{label} returns Java gateway 400 with Spring headers",

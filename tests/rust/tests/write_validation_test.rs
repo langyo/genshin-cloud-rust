@@ -522,6 +522,11 @@ where
     .into_owned()
 }
 
+/// 同一二进制内的用例默认并行运行，而 [`cleanup`] 按 `cstream_` 前缀清理：先
+/// 结束的 DB 用例会把另一个 DB 用例正在使用的数据一并删掉（CI 的 DB
+/// integration job 上实际发生过）。两个 DB 用例共用这把锁串行执行。
+static DB_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn test_db() -> Option<sea_orm::DatabaseConnection> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
@@ -673,6 +678,7 @@ async fn area_marker_link_write_paths_against_db() {
     let Some(db) = test_db().await else {
         return;
     };
+    let _serial = DB_TEST_SERIAL.lock().await;
     ensure_tables(&db).await.expect("ensure tables");
     cleanup(&db).await.expect("cleanup leftovers");
 
@@ -1225,6 +1231,7 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     let Some(db) = test_db().await else {
         return;
     };
+    let _serial = DB_TEST_SERIAL.lock().await;
     ensure_tables(&db).await.expect("ensure tables");
 
     let run = format!(
