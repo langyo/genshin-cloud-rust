@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use tokio::sync::mpsc;
@@ -194,27 +194,34 @@ pub fn ws_send_to_users(user_ids: &[String], event: &str, data: Value) {
     drop_dead_sessions(dead);
 }
 
-/// 防抖推送窗口：对齐 Java `server.cache.debounce-delay` 默认 30s，
-/// 写操作触发的缓存清理事件（`*BinaryPurged`）在窗口内合并为一次广播，
-/// 避免批量操作（如逐条导入物品）触发事件风暴。
+/// 防抖推送窗口：对齐 Java `server.cache.debounce-delay` 默认 30s（`DebounceExecutor`
+/// 尾沿防抖），写操作触发的缓存清理事件（`*BinaryPurged`）在最后一次写入静默满窗口后
+/// 才广播一次；窗口内的新写入取消前序定时器并重新计时，避免批量编辑触发事件风暴，
+/// 同时确保末尾编辑不会因前沿节流而丢失广播。
 pub const PURGE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(30);
 
-/// 各事件最近一次广播时间（防抖状态）。
-static LAST_PUSH: Lazy<Mutex<HashMap<String, Instant>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+/// 各事件当前挂起的尾沿防抖定时任务（按事件名索引）。
+static PENDING_DEBOUNCE: Lazy<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// 带防抖的全员广播：同一事件在窗口内只推一次（窗口内重复调用静默丢弃）。
+/// 带尾沿防抖的全员广播（对齐 Java `DebounceExecutor.debounce`）：
+/// - 每次调用取消同一事件尚未触发的定时任务，并重新安排在 `window` 后以最新
+///   `data` 调用 [`ws_broadcast`]；
+/// - 若当前线程无活跃 Tokio 运行时（如纯同步单测），回退为立即广播，避免事件静默丢失。
 pub fn ws_broadcast_debounced(event: &str, data: Value, window: Duration) {
-    let now = Instant::now();
-    {
-        let mut last = LAST_PUSH.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = last.get(event)
-            && now.duration_since(*prev) < window
-        {
-            return;
-        }
-        last.insert(event.to_string(), now);
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        ws_broadcast(event, data);
+        return;
+    };
+    let event_name = event.to_string();
+    let task = handle.spawn(async move {
+        tokio::time::sleep(window).await;
+        ws_broadcast(&event_name, data);
+    });
+    let mut pending = PENDING_DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = pending.insert(event.to_string(), task) {
+        prev.abort();
     }
-    ws_broadcast(event, data);
 }
 
 #[cfg(test)]
@@ -307,5 +314,49 @@ mod tests {
         assert_eq!(v["data"], 7);
         assert_eq!(v["message"], "");
         assert!(v["time"].as_str().unwrap().len() >= 19);
+    }
+
+    /// 尾沿防抖：调用瞬间不广播；窗口内再次调用会推迟定时并只广播最后一次负载。
+    #[test]
+    fn debounced_broadcast_is_trailing_edge_and_postpones_on_repeat() {
+        let _serial = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        rt.block_on(async {
+            let (mut rx, _guard) = ws_register("u_debounce".into()).expect("register");
+            let window = Duration::from_millis(80);
+            let event = "TestTrailingDebouncePurged";
+
+            ws_broadcast_debounced(event, json!(1), window);
+            // 调用瞬间不得立刻广播（非前沿节流）
+            assert!(rx.try_recv().is_err(), "must not broadcast immediately");
+
+            // 半个窗口后再次调用，应取消第一次定时并延后
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            ws_broadcast_debounced(event, json!(2), window);
+            assert!(rx.try_recv().is_err(), "must still be pending after repeat");
+
+            // 再过 50ms（距第一次已超 95ms，但距第二次仅 50ms < 80ms），仍未触发
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "second call must postpone the first timer"
+            );
+
+            // 等待第二次定时到期，应恰好收到一次且 payload 为最新值 2
+            let msg = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+                .await
+                .expect("should receive after trailing window")
+                .expect("channel open");
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(v["event"], event);
+            assert_eq!(v["data"], 2);
+
+            // 之后不再有额外广播
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err(), "exactly one broadcast expected");
+        });
     }
 }

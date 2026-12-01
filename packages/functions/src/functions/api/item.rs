@@ -118,13 +118,9 @@ pub(crate) fn item_to_wire_vo(
 }
 
 /// `item_doc` 归档页的 VO 组装入口：在 [`item_to_wire_vo`] 之上带 `count`。
-///
-/// `icon_tag_map` 是历史参数：`ItemVO` 去掉非契约字段 `iconTag` 后它不再参与
-/// 输出，保留该参数只为兼容 `item_doc` 的调用点。
 pub(crate) fn item_to_vo(
     it: &item_model::Model,
     type_map: &std::collections::HashMap<i64, Vec<i64>>,
-    _icon_tag_map: &std::collections::HashMap<i64, String>,
     count_map: &std::collections::HashMap<i64, i64>,
 ) -> ItemVO {
     let mut vo = item_to_wire_vo(it, type_map);

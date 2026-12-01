@@ -67,8 +67,10 @@ section("G-1 register (MANAGER+)")
 # 注册口令沿用 REGRESSION_PASSWORD（已满足口令策略；敏感信息红线——不发明硬编码口令）。
 st, pr = call("POST", "/system/user/register", token=manager, body={
     "username": "regress_newuser", "password": PASSWORD, "nickname": "新注册"})
+# 种子步骤可能已建过 regress_newuser：重复注册返回 Java 的原文案
+# 「用户已存在，请检查是否输入正确」，按「已存在」宽容通过，保证套件可重跑。
 check("register 200 (or already exists from prior run)",
-      st == 200 and (not pr.get("error") or "exists" in str(pr.get("message"))), str(pr)[:150])
+      st == 200 and (not pr.get("error") or "已存在" in str(pr.get("message"))), str(pr)[:150])
 st, pr = call("POST", "/system/user/register", token=manager, body={
     "username": "regress_newuser", "password": PASSWORD})
 check("duplicate username rejected", isinstance(pr, dict) and pr.get("error") is True, str(pr)[:120])

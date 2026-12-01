@@ -55,7 +55,7 @@ area 增删查、`item_doc` BinaryMD5、marker tweak、OAuth 策略/设备/QQ �
 - **`GET /api/res/get`**：由 no-op 桩改为真实实现（Java
 
 `ResourceService.getResource`）——`?filePath=` 探测 MinIO 对象，
-命中返回 `{filePath, fileUrl}`，未命中返回空对象；这是前端
+命中返回 `{filePath, fileUrl}`，未命中返回空串 VO；这是前端
 `getOrUploadImage` 去重上传的第一跳。
 
 - **`PUT /api/res/upload/image`**：对象键改为**客户端 filePath**（Java
@@ -275,13 +275,57 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
 
 查权限掩码表）。
 
-本波次未处理、留待跟进：`item_type` 的两个列表端点在 Java 侧同样填充
+本波次未处理、留待跟进：各分页域 200 条的 `size` 上限会截断前端按 500 条/页
+发起的全量同步（Java 无上限）；邀请列表的 `code` / `username` 在 Java 侧是模糊
+匹配；公告的 `transformer`（HTML → Unity 富文本）尚未实现。（`item_type` /
+`area` 列表的 `users` 字典与用户列表的 `username` 模糊搜索已补齐。）
 
-`users`；各分页域 200 条的 `size` 上限会截断前端按 500 条/页发起的全量
+## 2026-12-01 业务层线协议对齐波次
 
-同步（Java 无上限）；用户列表的 `username` 与邀请列表的 `code` /
-`username` 在 Java 侧是模糊匹配；公告的 `transformer`（HTML → Unity
-富文本）尚未实现。
+- **邀请码标量强转与消费校验顺序**：`Invitation*Request` 字符串字段经
+  `jackson::optional_string` 兼容 JSON 数字与布尔强转（对齐 Jackson 2.12）；
+  `POST /system/invitation/consume` 改为先校验 `username` 空白、再校验 `code`
+  空白、再按 `(code, username)` 命中邀请记录，文案与顺序与 Java 一致。
+- **用户注册（`/system/user/register/qq` 与 `/system/user/register`）**：缺省或
+  `null` 的 `username` / `password` 进入业务层按 Java 文案返回 HTTP 200 错误；
+  `register/qq` 补齐 Java 校验链（空白校验 → 纯 ASCII `[1-9]\d{4,10}` 格式 →
+  查重 → GBK 解码的腾讯 QQ 头像接口核验 → 以 `username = qq`、拉取的 `nickname`、
+  `q1.qlogo.cn` 头像与 `MAP_USER` 角色落库，忽略请求中的 `logo`/`remark`/
+  `accessPolicy`）。注：腾讯头像接口目前返回 `need login`，因此 Java 与 Rust
+  两侧的 QQ 注册当前均会在第 4 步被拒。刻意保留的 Rust 安全加固：每 IP 限流
+  （最先执行）与 `ensure_password_policy`（≥ 8 字符，置于 Java 空白/格式校验之后）。
+- **`POST /api/marker/get/list_byid`**：补齐 Java `MarkerMapper.xml` 的
+  `valid_id_list` 联表过滤，仅返回至少关联一条未删且可见 `item` 与未删且可见
+  `area` 的点位。
+- **`marker_linkage.link_action`**：协议与存储改为可空自由字符串（`Option<String>`），
+  未知值（如 `"LINE"`）与缺省 `NULL` 均无损读写，构图逻辑按 Java 跳过未知/空白/空值。
+- **`*BinaryPurged` 尾沿防抖与缓存事件**：`ws_broadcast_debounced` 改为 30s
+  尾沿防抖（对齐 Java `DebounceExecutor`）；新增点位不再广播
+  `MarkerLinkageBinaryPurged`；`DELETE /api/cache/iconTag` 改为广播
+  `IconBinaryPurged`（移除不存在的 `IconTagBinaryPurged`）。
+- **OAuth token `message`**：`password` 与 `refresh_token` 授权在设备/IP 策略
+  未命中时返回 `"账户登录设备或IP存在波动，请注意账号安全"`，否则返回 `""`
+  （对齐 Java `AuthorizationServerConfiguration`）。
+- **`marker::do_delete` 历史事务化**：删除前快照与 `Deleted` 历史行移入删除事务内写入。
+- **响应 VO 字段集逐一对齐 Java**：`AreaVO`、`ItemTypeVO`、`MarkerItemLinkVo`
+  移除 Java VO 不存在的 `iconTag`（同步省去多余的 `tag` 表全表扫描）；`MarkerVO`
+  移除 `delFlag`；`MarkerLinkVO` 移除 `creatorId` 并补回可空 `extra`（无值时显式
+  输出 `"extra": null`）。`marker_doc` JSON 归档页、`marker_link_doc` 列表归档包
+  以及点位历史快照中的 `itemList` 同步消除多余字段并与 Java 对齐。
+- **`POST /system/action_log/list`**：`SysActionLogVo` 补齐 `version` / `creatorId`
+  / `updaterId` 并按 Java `SysActionLogController` 填充 `users` 字典；`action`
+  请求参数改为自由字符串（对齐 Java `SysActionLogSearchVo`，支持标量强转，空白值
+  不过滤，未知动作按等值查询返回标准 `PageListVo` 而非自造 `{note: ...}`，同时
+  修复 `SystemActionLogAction::Login` 序列化输出 `"LOGIN"`）。
+- **`POST /system/device/list`**：`SysUserDeviceVo` 补齐 `version` / `creatorId`
+  / `updaterId` 与 6 键 `ipRegion`（对齐 Java `ClientUtils.Region`；配置可选
+  环境变量 `IP2REGION_XDB_PATH` 时以纯 Rust 查询 ip2region v2 xdb，未配置或未命中
+  时回退 Java 未知地区对象 `{isUnknown: true, country: "未知", ...}`）。
+- **`POST /system/user/info/userList` 搜索过滤**：`nickname` 与 `username` 统一改为
+  转义通配符的子串 `LIKE '%...%'`（空白值不过滤），`roleIds: []` 与 `null` 均视为
+  不过滤（对齐 Java `SysUserDao.searchPage`）。
+- **`GET /api/res/get` 与 `PUT /api/res/upload/image`**：统一返回 `ResourceUploadVo`；
+  未命中或未提供有效路径时返回 `{"filePath": "", "fileUrl": ""}`（不再返回 `{}`）。
 
 ## 跟进事项
 

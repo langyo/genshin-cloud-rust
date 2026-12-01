@@ -68,10 +68,7 @@ fn guard_area_fields(req: &AreaAddRequest) -> Result<(String, String, String)> {
 }
 
 /// 数据库行 → 前端 VO（列表与单个地区共用）。
-fn area_to_vo(
-    it: &area_model::Model,
-    icon_tag_map: &std::collections::HashMap<i64, String>,
-) -> AreaVO {
+fn area_to_vo(it: &area_model::Model) -> AreaVO {
     AreaVO {
         version: it.version,
         id: it.id,
@@ -84,7 +81,6 @@ fn area_to_vo(
         name: it.name.clone(),
         code: it.code.clone(),
         content: it.content.clone(),
-        icon_tag: Some(icon_tag_map.get(&it.icon_id).cloned().unwrap_or_default()),
         icon_id: it.icon_id,
         parent_id: it.parent_id,
         is_final: it.is_final,
@@ -389,7 +385,6 @@ pub async fn do_list(
     };
     sort_by_sort_index_desc(&mut items);
 
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     // users 字典（Java UserAppenderService.appendUser ×2）：列表内全部地区的
     // 创建人 + 更新人。
     let mut user_ids: HashSet<i64> = HashSet::new();
@@ -397,7 +392,7 @@ pub async fn do_list(
     for it in &items {
         user_ids.extend(it.creator_id);
         user_ids.extend(it.updater_id);
-        ret.push(area_to_vo(it, &icon_tag_map));
+        ret.push(area_to_vo(it));
     }
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(AreaListResponse(ret))).with_users(users))
@@ -420,13 +415,12 @@ pub async fn do_get(
     if !allowed.contains(&(item.hidden_flag as i32)) {
         return Err(DomainError::Business(ERR_AREA_NOT_FOUND.into()).into());
     }
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     // users 字典（Java UserAppenderService.appendUser ×2）：创建人 + 更新人。
     let mut user_ids: HashSet<i64> = HashSet::new();
     user_ids.extend(item.creator_id);
     user_ids.extend(item.updater_id);
     let users = super::sys_user_map(db, &user_ids).await?;
-    let vo = area_to_vo(&item, &icon_tag_map);
+    let vo = area_to_vo(&item);
     Ok(CommonResponse::new(Ok(vo)).with_users(users))
 }
 

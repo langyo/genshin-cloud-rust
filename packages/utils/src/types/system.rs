@@ -9,6 +9,7 @@ use super::HiddenFlag;
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::None)")]
 pub enum SystemActionLogAction {
     /// 登录
+    #[serde(rename = "LOGIN")]
     #[sea_orm(string_value = "LOGIN")]
     Login,
 }

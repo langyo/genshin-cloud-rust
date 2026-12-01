@@ -397,6 +397,215 @@ async fn user_db_round_trip() {
     assert!(deleted, "delete returns RBoolean true");
     let missing = archive_fns::do_get_history(map, auth.clone(), id, 1).await;
     assert!(missing.is_err(), "deleted slot reports 槽位不存在");
+
+    // ── User list search filters (Java SysUserDao.searchPage) ───────────────
+    // 真库验证 LIKE 子串匹配、%/_ 通配符转义、roleIds=[] 不过滤以及排序共存。
+    use _database::models::system::sys_action_log as action_log_model;
+    use _functions::functions::system::action_log as action_log_fns;
+    use _utils::{
+        models::Pagination,
+        types::{SystemActionLogAction, UserSort},
+    };
+    use sea_orm::ActiveValue::Set;
+
+    recreate_table(db)
+        .await
+        .expect("recreate sys_user for search assertions");
+    let pw_hash = _utils::bcrypt::generate_storage_password("init_pw").unwrap();
+    let seed_extra = |username: &str, nickname: &str, role: SystemUserRole| sys_user::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(username.into()),
+        password: Set(pw_hash.clone()),
+        nickname: Set(Some(nickname.into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(role),
+        access_policy: Set(None),
+        remark: Set(None),
+    };
+    let u_wild = sys_user::Entity::insert(seed_extra(
+        "alpha_50%_user",
+        "a_nick_100%_val",
+        SystemUserRole::Admin,
+    ))
+    .exec(db)
+    .await
+    .expect("seed wildcard user")
+    .last_insert_id;
+    let u_plain = sys_user::Entity::insert(seed_extra(
+        "alphaX50XXuser",
+        "z_nickX100XXval",
+        SystemUserRole::MapManager,
+    ))
+    .exec(db)
+    .await
+    .expect("seed plain user")
+    .last_insert_id;
+
+    let page_10 = Pagination {
+        current: Some(1),
+        size: Some(10),
+    };
+    // 1. nickname 含 % 与 _：只命中字面量，不把 % / _ 当通配符放大到 u_plain
+    let by_nick = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        Some("100%_".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("nickname substring search")
+    .data
+    .expect("page payload");
+    assert_eq!(by_nick["total"], 1);
+    assert_eq!(by_nick["record"][0]["id"], u_wild);
+
+    // 2. username 子串模糊匹配 + 通配符转义
+    let by_uname = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        None,
+        None,
+        None,
+        Some("50%_".into()),
+    )
+    .await
+    .expect("username substring search")
+    .data
+    .expect("page payload");
+    assert_eq!(by_uname["total"], 1);
+    assert_eq!(by_uname["record"][0]["id"], u_wild);
+
+    // 3. roleIds: [] 与 None 均不过滤，且排序生效
+    let all_empty_roles = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        Some("nick".into()),
+        Some(vec![]),
+        Some(vec![UserSort::NicknameReverse]),
+        None,
+    )
+    .await
+    .expect("empty roleIds means no filter")
+    .data
+    .expect("page payload");
+    assert_eq!(all_empty_roles["total"], 2);
+    assert_eq!(
+        all_empty_roles["record"][0]["id"], u_plain,
+        "nickname DESC orders z_nickX100XXval ahead of a_nick_100%_val"
+    );
+
+    // 4. 非空 roleIds 过滤
+    let only_mgr = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        None,
+        Some(vec![SystemUserRole::MapManager]),
+        None,
+        None,
+    )
+    .await
+    .expect("roleIds filter")
+    .data
+    .expect("page payload");
+    assert_eq!(only_mgr["total"], 1);
+    assert_eq!(only_mgr["record"][0]["id"], u_plain);
+
+    // ── Action log list (Java SysActionLogController + SysActionLogService) ─
+    recreate_action_log_table(db)
+        .await
+        .expect("recreate sys_action_log");
+    action_log_model::Entity::insert(action_log_model::ActiveModel {
+        id: NotSet,
+        version: Set(2),
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(None),
+        creator_id: Set(Some(u_wild)),
+        updater_id: Set(Some(u_plain)),
+        del_flag: Set(false),
+        user_id: Set(Some(u_wild)),
+        ipv4: Set(Some("203.0.113.9".into())),
+        device_id: Set("ua-test".into()),
+        action: Set(SystemActionLogAction::Login),
+        is_error: Set(false),
+        extra_data: Set(None),
+    })
+    .exec(db)
+    .await
+    .expect("seed action log");
+
+    let hit = action_log_fns::do_list(
+        map,
+        auth.clone(),
+        None,
+        Some("LOGIN".into()),
+        None,
+        None,
+        None,
+        None,
+        10,
+        1,
+    )
+    .await
+    .expect("action log LOGIN query");
+    let hit_wire = serde_json::to_value(&hit).expect("serialize hit");
+    assert_eq!(hit_wire["data"]["total"], 1);
+    assert_eq!(hit_wire["data"]["record"][0]["action"], "LOGIN");
+    assert_eq!(hit_wire["data"]["record"][0]["version"], 2);
+    assert_eq!(hit_wire["data"]["record"][0]["creatorId"], u_wild);
+    assert_eq!(hit_wire["data"]["record"][0]["updaterId"], u_plain);
+    assert!(hit_wire["users"].get(u_wild.to_string()).is_some());
+    assert!(hit_wire["users"].get(u_plain.to_string()).is_some());
+
+    // 未知 action 字符串（如 "5"）走正常等值查询返回空分页（无 note 字段、非报错）
+    let miss = action_log_fns::do_list(
+        map,
+        auth.clone(),
+        None,
+        Some("5".into()),
+        None,
+        None,
+        None,
+        None,
+        10,
+        1,
+    )
+    .await
+    .expect("action log unknown action query");
+    let miss_wire = serde_json::to_value(&miss).expect("serialize miss");
+    assert_eq!(
+        miss_wire["data"],
+        serde_json::json!({"total": 0, "size": 10, "record": []})
+    );
+    assert_eq!(miss_wire["users"], serde_json::json!({}));
+}
+
+/// Recreate the `sys_action_log` table (depends on `sys_user` already existing).
+async fn recreate_action_log_table(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    use _database::models::system::sys_action_log;
+    let schema = _database::default_schema();
+    db.execute_unprepared(&format!(
+        r#"DROP TABLE IF EXISTS "{schema}"."sys_action_log" CASCADE"#
+    ))
+    .await?;
+    let schema = Schema::new(sea_orm::DbBackend::Postgres);
+    let stmt: TableCreateStatement = schema.create_table_from_entity(sys_action_log::Entity);
+    db.execute_unprepared(&stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder))
+        .await?;
+    Ok(())
 }
 
 /// Recreate the `sys_user_archive` table (self-contained, no FK ordering).

@@ -108,14 +108,8 @@ async fn res_upload_stores_image_in_minio() {
         .expect("upload should succeed");
     assert!(!resp.error, "response flagged an error: {}", resp.message);
     let data = resp.data.as_ref().expect("upload response carries data");
-    let file_url = data
-        .get("fileUrl")
-        .and_then(|v| v.as_str())
-        .expect("fileUrl field present");
-    let file_path = data
-        .get("filePath")
-        .and_then(|v| v.as_str())
-        .expect("filePath field present");
+    let file_url = data.file_url.as_str();
+    let file_path = data.file_path.as_str();
 
     // URL shape: {public base}/images/uploads/{uuid}.png — extension derived
     // from the content type, never from the client file name. The returned

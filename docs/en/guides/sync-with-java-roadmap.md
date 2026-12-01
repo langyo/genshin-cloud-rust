@@ -92,7 +92,7 @@ soft-deleted users, per Java `selectUserWithDelete`). Consumed by the
 
 - **`GET /api/res/get`** — real implementation of the dedup-upload probe
 
-(`?filePath=` → MinIO stat → `{filePath, fileUrl}` or an empty object).
+(`?filePath=` → MinIO stat → `{filePath, fileUrl}` or the empty-string VO).
 
 - **`PUT /api/res/upload/image`** — the object key is now the client
 
@@ -313,6 +313,68 @@ requested `sort`) and fixes the filter semantics of `channels: []`,
 
 `getValid: false` and blank `title`.
 
+## 2026-12-01 business-layer wire-parity wave
+
+- **Invitation scalar coercion & consume order**: `InvitationInfoRequest`,
+  `InvitationConsumeRequest`, `InvitationUpdateRequest`, and
+  `InvitationListRequest` now coerce JSON numbers and booleans to strings via
+  `jackson::optional_string` (matching Jackson 2.12). `POST /system/invitation/consume`
+  validates `username` blank → `code` blank → `(code, username)` match in Java's
+  exact order and wording.
+- **User registration (`/system/user/register/qq` & `/system/user/register`)**:
+  missing/null `username` and `password` reach the handler and return Java's
+  HTTP 200 business error messages. `register/qq` now runs the full Java chain:
+  blank check → ASCII QQ format `[1-9]\d{4,10}` → duplicate check → GBK-decoded
+  QQ portrait verification (`r.qzone.qq.com`) → insert with `username = qq`,
+  fetched `nickname`, `q1.qlogo.cn` `logo`, and `MAP_USER` role (ignoring request
+  `logo`/`remark`/`accessPolicy`). Note: Tencent's portrait endpoint currently
+  returns a `need login` payload, so QQ registration fails at step 4 on both
+  Java and Rust. Deliberate Rust-only hardening retained: per-IP rate limit
+  (first check) and `ensure_password_policy` (≥ 8 chars, placed after Java's
+  blank/format checks).
+- **`POST /api/marker/get/list_byid`**: restricted via `valid_id_list` subquery
+  to markers with at least one `marker_item_link` pointing to a live, visible
+  `item` in a live, visible `area` (matching Java `MarkerMapper.xml`).
+- **`marker_linkage.link_action`**: free-form nullable `Option<String>` on the
+  wire and in storage (matching Java); unknown/blank/null values round-trip
+  without 400 or decode errors and are skipped by `build_linkage_graph`.
+- **`*BinaryPurged` debounce & cache events**: `ws_broadcast_debounced` is now a
+  trailing-edge 30 s debounce (matching Java `DebounceExecutor`). Marker create
+  no longer emits `MarkerLinkageBinaryPurged`; `DELETE /api/cache/iconTag` emits
+  `IconBinaryPurged` instead of the non-existent `IconTagBinaryPurged`.
+- **OAuth token `message`**: both `password` and `refresh_token` grants now
+  populate `message` with `"账户登录设备或IP存在波动，请注意账号安全"` when the
+  device/IP access policy fails (and `""` otherwise), matching Java
+  `AuthorizationServerConfiguration`.
+- **`marker::do_delete` history atomicity**: the `Deleted` history row is now
+  recorded inside the delete transaction.
+- **Response VO field parity with Java**: removed the non-Java `iconTag` field
+  from `AreaVO`, `ItemTypeVO`, and `MarkerItemLinkVo` (also dropping the
+  extra `tag`-table scans); removed `delFlag` from `MarkerVO`; removed
+  `creatorId` from `MarkerLinkVO` and added nullable `extra` (serialising
+  `"extra": null` when absent). This also aligns `marker_doc` JSON archive
+  pages, `marker_link_doc` list blobs, and `itemList` inside marker history
+  snapshots with Java.
+- **`POST /system/action_log/list`**: added `version`, `creatorId`, and
+  `updaterId` to `SysActionLogVo` and attached the `users` map (matching Java
+  `SysActionLogController`). Changed the `action` filter to a free-form
+  `String` (matching Java `SysActionLogSearchVo`, with Jackson scalar coercion
+  and blank values ignored); unknown action strings run an ordinary equality
+  query and return a standard `PageListVo` instead of an ad-hoc `{note: ...}`
+  object, and `SystemActionLogAction::Login` now serialises as `"LOGIN"`.
+- **`POST /system/device/list`**: added `version`, `creatorId`, `updaterId`,
+  and the 6-field `ipRegion` object (`ClientUtils.Region`) to
+  `SysUserDeviceVo`; when `IP2REGION_XDB_PATH` is set, a pure-Rust ip2region v2
+  reader resolves IPv4 addresses, falling back to Java's unknown region object
+  (`{isUnknown: true, country: "未知", ...}`) otherwise.
+- **`POST /system/user/info/userList` search filters**: `nickname` and
+  `username` now use wildcard-escaped substring `LIKE '%...%'` (blank values
+  ignored), and `roleIds: []` means no filter like `null` (matching Java
+  `SysUserDao.searchPage`).
+- **`GET /api/res/get` & `PUT /api/res/upload/image`**: both now return
+  `ResourceUploadVo`; unresolved or missing paths return
+  `{"filePath": "", "fileUrl": ""}` instead of `{}`.
+
 - **`typeIdList` filter**: `POST /api/item/get/list` answered an empty page
 
 for `typeIdList: []` (the frontend's default request when no type is picked),
@@ -348,17 +410,12 @@ and invitation list records carry the full Java `SysUserVo` /
 
 frontend's `RoleTypeEnum` looks its permission mask up by this string).
 
-Not in this wave, tracked as follow-ups: both `item_type` list endpoints fill
-
-`users` in Java as well; the 200-row `size` cap of every paginated domain
-
-truncates the frontend's 500-row full sync requests (Java has no cap); the
-
-user list's `username` and the invitation list's `code` / `username` are
-
-fuzzy matches in Java; the notice `transformer` (HTML → Unity rich text) is
-
-not implemented.
+Not in this wave, tracked as follow-ups: the 200-row `size` cap of every
+paginated domain truncates the frontend's 500-row full sync requests (Java has
+no cap); the invitation list's `code` / `username` are fuzzy matches in Java;
+the notice `transformer` (HTML → Unity rich text) is not implemented. (`users`
+maps on `item_type` / `area` lists and fuzzy `username` search on the user list
+have since been closed.)
 
 ## Follow-ups
 

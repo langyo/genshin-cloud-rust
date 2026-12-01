@@ -162,14 +162,75 @@ pub struct ArchiveSlotVo {
     pub archive: String,
 }
 
-/// 用户设备 VO（对齐前端 `SysUserDeviceVo`；时间字段为毫秒时间戳）
+/// IP 地区 VO（对齐 Java `ClientUtils.Region` 的 6 个 JSON 键：`hash` 带
+/// `@JsonIgnore`、`setFullRegion` 无 getter 均不出网）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpRegionVo {
+    /// 是否是未知地区（Java `@JsonProperty("isUnknown")`）
+    pub is_unknown: bool,
+    /// 国家（未知时为 `"未知"`，`"0"` 归一化为空串）
+    pub country: String,
+    /// 地区
+    pub region: String,
+    /// 省/州
+    pub province: String,
+    /// 城市
+    pub city: String,
+    /// 网络运营商
+    pub isp: String,
+}
+
+impl IpRegionVo {
+    /// Java `Region.setUnknown(true)`：`isUnknown = true`、`country = "未知"`、
+    /// 其余四项为空串（未配置 ip2region 数据文件或查无结果时的回退形态）。
+    pub fn unknown() -> Self {
+        Self {
+            is_unknown: true,
+            country: "未知".into(),
+            region: String::new(),
+            province: String::new(),
+            city: String::new(),
+            isp: String::new(),
+        }
+    }
+
+    /// 对齐 Java `Region.setFullRegion(String)`：按 `|` 拆分五段，`"0"` 归一化
+    /// 为空串；`None` 时走 [`Self::unknown`]。
+    pub fn from_full_region(full_region: Option<&str>) -> Self {
+        let Some(full_region) = full_region else {
+            return Self::unknown();
+        };
+        let mut parts = full_region.split('|');
+        let norm = |s: Option<&str>| match s {
+            Some("0") | None => String::new(),
+            Some(v) => v.to_string(),
+        };
+        Self {
+            is_unknown: false,
+            country: norm(parts.next()),
+            region: norm(parts.next()),
+            province: norm(parts.next()),
+            city: norm(parts.next()),
+            isp: norm(parts.next()),
+        }
+    }
+}
+
+/// 用户设备 VO（对齐 Java `SysUserDeviceVo` 的 12 个字段；时间字段为毫秒时间戳）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SysUserDeviceVo {
+    /// 乐观锁
+    pub version: i64,
     /// ID
     pub id: i64,
+    /// 创建人
+    pub creator_id: Option<i64>,
     /// 创建时间
     pub create_time: f64,
+    /// 更新人
+    pub updater_id: Option<i64>,
     /// 更新时间
     pub update_time: Option<f64>,
     /// 用户 ID
@@ -178,20 +239,28 @@ pub struct SysUserDeviceVo {
     pub device_id: String,
     /// IPv4
     pub ipv4: Option<String>,
+    /// IP 地区信息（Java `ClientUtils.Region`）
+    pub ip_region: IpRegionVo,
     /// 设备状态
     pub status: i32,
     /// 上次登录时间
     pub last_login_time: Option<f64>,
 }
 
-/// 操作日志 VO（对齐前端 `SysActionLogVo`；时间字段为毫秒时间戳）
+/// 操作日志 VO（对齐 Java `SysActionLogVo` 的 12 个字段；时间字段为毫秒时间戳）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SysActionLogVo {
+    /// 乐观锁
+    pub version: i64,
     /// ID
     pub id: i64,
+    /// 创建人
+    pub creator_id: Option<i64>,
     /// 创建时间
     pub create_time: f64,
+    /// 更新人
+    pub updater_id: Option<i64>,
     /// 更新时间
     pub update_time: Option<f64>,
     /// 用户 ID
@@ -350,6 +419,122 @@ mod tests {
         assert_eq!(
             wire,
             serde_json::json!({"id": 0, "name": "系统管理员", "code": "ADMIN", "sort": null})
+        );
+    }
+
+    /// Java `ClientUtils.Region`：6 个字段，未知回退 `isUnknown: true` + `country: "未知"`；
+    /// `"0"` 归一化为空串。
+    #[test]
+    fn ip_region_vo_matches_java_region_semantics() {
+        let unknown = serde_json::to_value(IpRegionVo::unknown()).expect("serialize unknown");
+        assert_eq!(
+            unknown,
+            serde_json::json!({
+                "isUnknown": true,
+                "country": "未知",
+                "region": "",
+                "province": "",
+                "city": "",
+                "isp": "",
+            })
+        );
+        assert_eq!(
+            sorted_keys(&unknown),
+            ["city", "country", "isUnknown", "isp", "province", "region"]
+        );
+
+        assert_eq!(IpRegionVo::from_full_region(None), IpRegionVo::unknown());
+        assert_eq!(
+            IpRegionVo::from_full_region(Some("中国|0|江苏省|南京市|电信")),
+            IpRegionVo {
+                is_unknown: false,
+                country: "中国".into(),
+                region: String::new(),
+                province: "江苏省".into(),
+                city: "南京市".into(),
+                isp: "电信".into(),
+            }
+        );
+        assert_eq!(
+            IpRegionVo::from_full_region(Some("0|0|0|内网IP|内网IP")),
+            IpRegionVo {
+                is_unknown: false,
+                country: String::new(),
+                region: String::new(),
+                province: String::new(),
+                city: "内网IP".into(),
+                isp: "内网IP".into(),
+            }
+        );
+    }
+
+    /// Java `SysUserDeviceVo` 与 `SysActionLogVo` 均为精确 12 键，null 原样输出。
+    #[test]
+    fn device_and_action_log_vos_carry_all_twelve_java_fields() {
+        let dev = serde_json::to_value(SysUserDeviceVo {
+            version: 2,
+            id: 10,
+            creator_id: Some(1),
+            create_time: 1_700_000_000_000.0,
+            updater_id: None,
+            update_time: None,
+            user_id: Some(42),
+            device_id: "ua".into(),
+            ipv4: Some("203.0.113.1".into()),
+            ip_region: IpRegionVo::unknown(),
+            status: 1,
+            last_login_time: None,
+        })
+        .expect("serialize device vo");
+        assert_eq!(
+            sorted_keys(&dev),
+            [
+                "createTime",
+                "creatorId",
+                "deviceId",
+                "id",
+                "ipRegion",
+                "ipv4",
+                "lastLoginTime",
+                "status",
+                "updateTime",
+                "updaterId",
+                "userId",
+                "version",
+            ]
+        );
+
+        let log = serde_json::to_value(SysActionLogVo {
+            version: 1,
+            id: 20,
+            creator_id: Some(1),
+            create_time: 1_700_000_000_000.0,
+            updater_id: Some(2),
+            update_time: None,
+            user_id: Some(42),
+            ipv4: Some("203.0.113.1".into()),
+            device_id: "ua".into(),
+            action: "LOGIN".into(),
+            is_error: false,
+            extra_data: None,
+        })
+        .expect("serialize action log vo");
+        assert_eq!(
+            sorted_keys(&log),
+            [
+                "action",
+                "createTime",
+                "creatorId",
+                "deviceId",
+                "extraData",
+                "id",
+                "ipv4",
+                "isError",
+                "updateTime",
+                "updaterId",
+                "userId",
+                "version",
+            ]
         );
     }
 }

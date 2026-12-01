@@ -10,7 +10,7 @@ use sea_orm::{
 use std::collections::HashSet;
 
 use _database::{
-    DatabaseConnectionMap, models::item::item as item_model,
+    DatabaseConnectionMap, models::area::area as area_model, models::item::item as item_model,
     models::item::item_type_link as itl_model, models::marker::marker as marker_model,
     models::marker::marker_item_link as mil_model, models::marker::marker_linkage as linkage_model,
 };
@@ -33,7 +33,7 @@ use _utils::{
 /// 点位 id 缺省 / 点位不存在在 Java 里是 NPE 500，本实现也归到这条文案。
 const MARKER_STALE_MESSAGE: &str = "该点位已更新，请重新提交";
 
-/// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_tag`），
+/// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_id`），
 /// 返回 marker_id → itemList。避免逐点查询的 N+1。
 pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
     db: &C,
@@ -66,14 +66,12 @@ pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
             }
         }
     }
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     for l in links {
         let icon_id = item_icon_ids.get(&l.item_id).copied().unwrap_or(0);
         map.entry(l.marker_id).or_default().push(MarkerItemLinkVo {
             item_id: l.item_id,
             count: l.count,
             icon_id,
-            icon_tag: Some(icon_tag_map.get(&icon_id).cloned().unwrap_or_default()),
         });
     }
     Ok(map)
@@ -126,7 +124,6 @@ fn model_to_vo(
             .map(|dt| dt.and_utc().timestamp_millis() as f64),
         creator_id: it.creator_id,
         updater_id: it.updater_id,
-        del_flag: it.del_flag,
         marker_stamp: it.marker_stamp,
         marker_title: it.marker_title,
         position: it.position,
@@ -778,6 +775,8 @@ pub async fn do_add_single(
     super::binary_doc::invalidate_doc_cache(db).await;
     // 直接返回裸 id，前端期望 data 为 number
     super::super::ws::ws_broadcast("MarkerAdded", serde_json::json!(res.id));
+    // 对齐 Java `MarkerController.createMarker`：仅清 item + marker 缓存，
+    // 不触发 `MarkerLinkageBinaryPurged`（新建点位尚未产生关联）。
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,
@@ -785,11 +784,6 @@ pub async fn do_add_single(
     );
     super::super::ws::ws_broadcast_debounced(
         "MarkerBinaryPurged",
-        serde_json::Value::Null,
-        super::super::ws::PURGE_DEBOUNCE_WINDOW,
-    );
-    super::super::ws::ws_broadcast_debounced(
-        "MarkerLinkageBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -1109,11 +1103,41 @@ pub async fn do_get_list_by_id(
     if payload.is_empty() {
         return Ok(CommonResponse::new(Ok(vec![])));
     }
-    // 越权 ID 过滤（Java selectListWithLargeInFilterByHiddenFlag）：
-    // 不可见 flag 的点位对调用者如同不存在。
+    // 越权 ID 与关联有效性过滤（Java `MarkerMapper.xml`
+    // `selectListWithLargeInFilterByHiddenFlag`）：仅返回至少存在一条
+    // `marker_item_link` 指向未删且可见的 `item` 与未删且可见的 `area` 的点位
+    // （与 Java 原 SQL 一致，刻意不加 `mil.del_flag` 谓词）。
+    use sea_orm::ExprTrait;
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids_subquery = sea_orm::sea_query::Query::select()
+        .distinct()
+        .column((mil_model::Entity, mil_model::Column::MarkerId))
+        .from(mil_model::Entity)
+        .inner_join(
+            item_model::Entity,
+            Expr::col((item_model::Entity, item_model::Column::Id))
+                .equals((mil_model::Entity, mil_model::Column::ItemId))
+                .and(Expr::col((item_model::Entity, item_model::Column::DelFlag)).eq(false)),
+        )
+        .inner_join(
+            area_model::Entity,
+            Expr::col((area_model::Entity, area_model::Column::Id))
+                .equals((item_model::Entity, item_model::Column::AreaId))
+                .and(Expr::col((area_model::Entity, area_model::Column::DelFlag)).eq(false)),
+        )
+        .and_where(Expr::col((mil_model::Entity, mil_model::Column::MarkerId)).is_in(payload))
+        .and_where(
+            Expr::col((item_model::Entity, item_model::Column::HiddenFlag))
+                .is_in(allowed_vals.clone()),
+        )
+        .and_where(
+            Expr::col((area_model::Entity, area_model::Column::HiddenFlag)).is_in(allowed_vals),
+        )
+        .to_owned();
+
     let items = marker_model::Entity::find_safety()
-        .filter(marker_model::Column::Id.is_in(payload))
+        .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
         .filter(marker_model::Column::HiddenFlag.is_in(allowed))
         .all(db)
         .await?;
@@ -1179,17 +1203,21 @@ pub async fn do_delete(
     // 软删本体 + item 关联 + 连线包单一事务：级联逐行写入中途失败不能留下
     // 「点位已删、连线还在」的半删状态。
     let txn = pg.begin().await?;
-    if let Some(m) = marker_model::Entity::find_safety_by_id(id).one(pg).await? {
+    if let Some(m) = marker_model::Entity::find_safety_by_id(id)
+        .one(&txn)
+        .await?
+    {
         if !allowed_flags.contains(&(m.hidden_flag as i32)) {
             return Err(DomainError::Business("无权操作该点位".into()).into());
         }
-        // 历史（Java deleteMarker.saveHistory）：记录**删除前**状态。
+        // 历史（Java deleteMarker.saveHistory）：在删除事务内记录**删除前**状态，
+        // 避免后续级联失败回滚时遗留孤立的 Deleted 历史行。
         {
-            let items_before = marker_item_map(pg, std::slice::from_ref(&id)).await?;
-            let linkage_before = marker_linkage_map(pg, std::slice::from_ref(&id)).await?;
+            let items_before = marker_item_map(&txn, std::slice::from_ref(&id)).await?;
+            let linkage_before = marker_linkage_map(&txn, std::slice::from_ref(&id)).await?;
             let content = marker_history_content(&m, &items_before, Some(&linkage_before));
             super::history::record(
-                pg,
+                &txn,
                 _utils::types::HistoryOperationType::Position,
                 _utils::types::HistoryEditType::Deleted,
                 id,

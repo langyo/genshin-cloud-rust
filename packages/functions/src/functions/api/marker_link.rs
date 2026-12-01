@@ -208,21 +208,21 @@ async fn load_vos(
 /// 将数据库模型转换为前端 VO（字段与前端 `MarkerLinkageVo` 对齐）
 pub(crate) fn model_to_vo(it: linkage_model::Model) -> MarkerLinkVO {
     MarkerLinkVO {
-        id: it.id,
         version: it.version,
-        group_id: Some(it.group_id),
-        from_id: it.from_id,
-        to_id: it.to_id,
-        link_action: Some(it.link_action),
-        link_reverse: Some(it.link_reverse),
-        path: it.path.and_then(|j| serde_json::from_value(j).ok()),
-        creator_id: it.creator_id,
+        id: it.id,
         updater_id: it.updater_id,
         // DB 更新时间为空时回退创建时间，保证前端增量判断（updateTime）可用
         update_time: it
             .update_time
             .or(Some(it.create_time))
             .map(|t| t.and_utc().timestamp_millis() as f64),
+        group_id: Some(it.group_id),
+        from_id: it.from_id,
+        to_id: it.to_id,
+        link_action: it.link_action,
+        link_reverse: Some(it.link_reverse),
+        path: it.path.and_then(|j| serde_json::from_value(j).ok()),
+        extra: it.extra,
     }
 }
 
@@ -237,7 +237,7 @@ struct PendingLink {
     from_id: i64,
     to_id: i64,
     link_reverse: bool,
-    link_action: Option<MarkerLinkageLinkAction>,
+    link_action: Option<String>,
     path: Option<serde_json::Value>,
     del: bool,
 }
@@ -357,7 +357,7 @@ pub async fn do_link(
             pending[i].from_id = from_id;
             pending[i].to_id = to_id;
             pending[i].link_reverse = link_reverse;
-            pending[i].link_action = p.link_action;
+            pending[i].link_action = p.link_action.clone();
             pending[i].path = path_json;
         } else {
             index.insert(key, pending.len());
@@ -366,7 +366,7 @@ pub async fn do_link(
                 from_id,
                 to_id,
                 link_reverse,
-                link_action: p.link_action,
+                link_action: p.link_action.clone(),
                 path: path_json,
                 del: false,
             });
@@ -388,7 +388,6 @@ pub async fn do_link(
             }
             continue;
         }
-        let action = pl.link_action.unwrap_or(MarkerLinkageLinkAction::Trigger);
         if let Some(m) = pl.existing {
             let mut am: linkage_model::ActiveModel = m.into();
             // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
@@ -396,7 +395,7 @@ pub async fn do_link(
             am.group_id = Set(group_id.clone());
             am.from_id = Set(pl.from_id);
             am.to_id = Set(pl.to_id);
-            am.link_action = Set(action);
+            am.link_action = Set(pl.link_action);
             am.link_reverse = Set(pl.link_reverse);
             am.path = Set(pl.path);
             // 复活已软删的关联行：update_safety 固定 del_flag=NotSet（防误复活），
@@ -418,7 +417,7 @@ pub async fn do_link(
                 group_id: Set(group_id.clone()),
                 from_id: Set(pl.from_id),
                 to_id: Set(pl.to_id),
-                link_action: Set(action),
+                link_action: Set(pl.link_action),
                 link_reverse: Set(pl.link_reverse),
                 path: Set(pl.path),
                 // 业务默认值：extra = {}
@@ -526,13 +525,18 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
     // 1. 有效过滤 + 按 (group, action) 分组（Java getGraphSearchMap）
     let mut search: BTreeMap<(String, String), Vec<&MarkerLinkVO>> = BTreeMap::new();
     for vo in vos {
-        let Some(group_id) = vo.group_id.as_ref().filter(|g| !g.is_empty()) else {
+        // Java `StrUtil.isBlank`：纯空白同样视为无组号。
+        let Some(group_id) = vo.group_id.as_ref().filter(|g| !g.trim().is_empty()) else {
             continue;
         };
         if vo.from_id <= 0 || vo.to_id <= 0 {
             continue;
         }
-        let Some(action) = vo.link_action else {
+        let Some(action) = vo
+            .link_action
+            .as_deref()
+            .and_then(MarkerLinkageLinkAction::parse)
+        else {
             continue;
         };
         search
@@ -913,16 +917,57 @@ mod tests {
         MarkerLinkVO {
             version: 0,
             id,
+            updater_id: None,
+            update_time: None,
             group_id: Some(group.into()),
             from_id: from,
             to_id: to,
-            link_action: Some(action),
+            link_action: Some(action_str(action)),
             link_reverse: Some(false),
             path: None,
-            creator_id: None,
-            updater_id: None,
-            update_time: None,
+            extra: None,
         }
+    }
+
+    #[test]
+    fn graph_skips_unknown_blank_and_null_link_actions() {
+        let mut unknown = vo("g", 1, 100, 200, MarkerLinkageLinkAction::Trigger);
+        unknown.link_action = Some("LINE".into());
+        let mut blank = vo("g", 2, 100, 201, MarkerLinkageLinkAction::Trigger);
+        blank.link_action = Some(String::new());
+        let mut none = vo("g", 3, 100, 202, MarkerLinkageLinkAction::Trigger);
+        none.link_action = None;
+        let valid = vo("g", 4, 100, 203, MarkerLinkageLinkAction::Trigger);
+
+        let graph = build_linkage_graph(&[unknown, blank, none, valid]);
+        assert!(graph.contains_key("g"));
+        // 仅 valid 一条边进入图数据，未知/空白/NULL 全部按 Java LinkActionEnum.find == null 跳过
+        let g = &graph["g"];
+        let relations = g.get("relations").unwrap();
+        assert_eq!(relations.get("100").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(relations.get("203").unwrap().as_array().unwrap().len(), 1);
+        assert!(relations.get("200").is_none());
+        assert!(relations.get("201").is_none());
+        assert!(relations.get("202").is_none());
+    }
+
+    #[test]
+    fn marker_linkage_serde_roundtrips_unknown_and_omitted_link_action() {
+        let unknown: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2,"linkAction":"LINE"}"#)
+                .expect("unknown linkAction deserializes");
+        assert_eq!(unknown.link_action.as_deref(), Some("LINE"));
+        let re = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(re["linkAction"], serde_json::json!("LINE"));
+
+        let omitted: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2}"#).expect("omitted linkAction");
+        assert_eq!(omitted.link_action, None);
+
+        let explicit_null: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2,"linkAction":null}"#)
+                .expect("null linkAction");
+        assert_eq!(explicit_null.link_action, None);
     }
 
     #[test]

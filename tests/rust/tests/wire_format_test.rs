@@ -213,7 +213,6 @@ fn marker_position_verbatim_string() {
         update_time: None,
         creator_id: None,
         updater_id: None,
-        del_flag: false,
         marker_stamp: None,
         marker_title: Some("风滚草".into()),
         position: "-7507.75,2244.25".into(),
@@ -228,7 +227,6 @@ fn marker_position_verbatim_string() {
         item_list: vec![MarkerItemLinkVo {
             item_id: 2992,
             count: 1,
-            icon_tag: None,
             icon_id: 0,
         }],
         linkage_id: None,
@@ -334,7 +332,6 @@ fn marker_linkage_link_action_uppercase() {
     let link = serde_json::json!({
         "version": 0,
         "id": 7,
-        "creatorId": null,
         "updaterId": null,
         "updateTime": null,
         "groupId": "851168d7d77d434e93881e504f2a4df1",
@@ -342,15 +339,26 @@ fn marker_linkage_link_action_uppercase() {
         "toId": 71244,
         "linkAction": "TRIGGER_ALL",
         "linkReverse": true,
-        "path": []
+        "path": [],
+        "extra": null
     });
     let vo: MarkerLinkVO = serde_json::from_value(link).expect("MarkerLinkVO deserializes");
-    assert_eq!(vo.link_action, Some(MarkerLinkageLinkAction::TriggerAll));
+    assert_eq!(vo.link_action.as_deref(), Some("TRIGGER_ALL"));
     assert_eq!(vo.from_id, 71243);
     assert_eq!(vo.to_id, 71244);
     assert_eq!(
         vo.group_id.as_deref(),
         Some("851168d7d77d434e93881e504f2a4df1")
+    );
+    assert_eq!(vo.extra, None);
+    let re = serde_json::to_value(&vo).expect("MarkerLinkVO serializes");
+    assert!(
+        re.get("extra").is_some_and(serde_json::Value::is_null),
+        "MarkerLinkVO without extra must serialize \"extra\": null"
+    );
+    assert!(
+        re.get("creatorId").is_none(),
+        "Java MarkerLinkageVo has no creatorId field"
     );
 }
 
@@ -717,7 +725,6 @@ fn marker_extra_underground() {
         update_time: None,
         creator_id: None,
         updater_id: None,
-        del_flag: false,
         marker_stamp: None,
         marker_title: Some("风滚草".into()),
         position: "-7507.75,2244.25".into(),
@@ -732,7 +739,6 @@ fn marker_extra_underground() {
         item_list: vec![MarkerItemLinkVo {
             item_id: 2992,
             count: 1,
-            icon_tag: None,
             icon_id: 0,
         }],
         linkage_id: None,

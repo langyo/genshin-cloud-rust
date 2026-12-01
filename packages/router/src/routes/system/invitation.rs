@@ -18,12 +18,14 @@ use _utils::{
 #[serde(rename_all = "camelCase")]
 pub struct InvitationListRequest {
     /// 邀请码
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub code: Option<String>,
     #[serde(flatten)]
     pub pagination: Option<Pagination>,
     /// 排序
     pub sort: Option<Vec<InvitationSort>>,
     /// 用户名
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
 }
 
@@ -37,13 +39,16 @@ pub struct InvitationUpdateRequest {
     #[serde(default, deserialize_with = "jackson::null_to_default")]
     pub access_policy: Vec<AccessPolicyItemEnum>,
     /// 邀请码（新增时缺省，由后端生成）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub code: Option<String>,
     /// 备注
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
     /// 角色列表
     #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub role_id: Option<i64>,
     /// 用户名
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
 }
 
@@ -52,12 +57,16 @@ pub struct InvitationUpdateRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InvitationConsumeRequest {
     /// 邀请码（空白 →「邀请码不能为空」）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub code: Option<String>,
     /// 用户名
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
     /// 初始密码（缺省时由后端生成）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub password: Option<String>,
     /// 昵称
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub nickname: Option<String>,
 }
 
@@ -67,8 +76,10 @@ pub struct InvitationConsumeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InvitationInfoRequest {
     /// 邀请码
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub code: Option<String>,
     /// 用户名
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
 }
 

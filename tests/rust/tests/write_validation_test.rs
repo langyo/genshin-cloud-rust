@@ -1012,33 +1012,24 @@ async fn area_marker_link_write_paths_against_db() {
             .is_empty()
     );
 
+    // Java `listMarkerById` inner-joins `valid_id_list`：没有任何存活且可见的
+    // 物品关联的点位不会被返回。m2 以 `itemList: null` 创建（不触发 Java 的
+    // NPE 500，属有意不复刻），此刻因此查不到——只回来 m1；m2 关联物品后再断言。
     let loaded = load_markers(&map, &admin, vec![m1, m2]).await;
     let vos = loaded.data.expect("markers");
-    assert_eq!(vos.len(), 2);
+    assert_eq!(vos.len(), 1, "m2 has no item link yet");
+    let vo1 = &vos[0];
+    assert_eq!(vo1.id, m1);
     assert_eq!(loaded.users[user_key.as_str()]["username"], json!(run));
-    let vo1 = vos.iter().find(|v| v.id == m1).expect("m1");
-    let vo2 = vos.iter().find(|v| v.id == m2).expect("m2");
     assert_eq!(
         vo1.marker_creator_id, user_id,
         "markerCreatorId is the caller (Java fix)"
     );
     assert_eq!(
-        vo2.marker_creator_id, user_id,
-        "request markerCreatorId is ignored"
-    );
-    assert_eq!(
         (vo1.hidden_flag, vo1.position.as_str()),
         (HiddenFlag::Visible, "0,0")
     );
-    assert_eq!(
-        (vo2.hidden_flag, vo2.position.as_str()),
-        (HiddenFlag::Visible, "1,2")
-    );
     assert_eq!(vo1.item_list.len(), 1);
-    assert!(
-        vo2.item_list.is_empty(),
-        "itemList: null is an empty list, not a 500"
-    );
     let v1_version = vo1.version;
 
     // 按地区 / 物品检索点位 ID（searchMarkerId）：经 marker_item_link 映射，
@@ -1084,6 +1075,10 @@ async fn area_marker_link_write_paths_against_db() {
     assert_eq!(
         vo2.position, "1,2",
         "missing position keeps the stored value"
+    );
+    assert_eq!(
+        vo2.marker_creator_id, user_id,
+        "request markerCreatorId is ignored on create"
     );
     assert!(vo2.version > v1_version);
     assert_eq!(vo2.item_list[0].count, 2);
@@ -1223,4 +1218,140 @@ async fn area_marker_link_write_paths_against_db() {
         .await
         .expect("count leftover items");
     assert_eq!(leftover_items, 0, "no cstream items left behind");
+}
+
+#[tokio::test]
+async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    ensure_tables(&db).await.expect("ensure tables");
+
+    let run = format!(
+        "cstream_lbid_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("list_byid_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+    let visitor = stub_auth(user_id, SystemUserRole::Visitor);
+
+    let area_vis = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_a_vis"), "code": format!("CSTREAM_AV_{run}"), "hiddenFlag": 0}),
+    )
+    .await;
+    let area_beta = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_a_beta"), "code": format!("CSTREAM_AB_{run}"), "hiddenFlag": 2}),
+    )
+    .await;
+
+    let seed_item = |area_id: i64, name: String| {
+        let db = db.clone();
+        async move {
+            item_model::Entity::insert(item_model::ActiveModel {
+                version: Set(1),
+                id: NotSet,
+                create_time: Set(now),
+                update_time: Set(Some(now)),
+                creator_id: Set(Some(user_id)),
+                updater_id: Set(Some(user_id)),
+                del_flag: Set(false),
+                name: Set(name),
+                area_id: Set(area_id),
+                default_refresh_time: Set(0),
+                default_content: Set(None),
+                default_count: Set(1),
+                icon_id: Set(0),
+                icon_style_type: Set(_utils::types::IconStyleType::Default),
+                hidden_flag: Set(HiddenFlag::Visible),
+                sort_index: Set(0),
+                special_flag: Set(Some(0)),
+            })
+            .exec(&db)
+            .await
+            .expect("seed item")
+            .last_insert_id
+        }
+    };
+    let item_live = seed_item(area_vis, format!("{run}_i_live")).await;
+    let item_del = seed_item(area_vis, format!("{run}_i_del")).await;
+    let item_beta_area = seed_item(area_beta, format!("{run}_i_ba")).await;
+
+    let m_live = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_live, "count": 1}]}),
+    )
+    .await;
+    let m_del_item = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_del, "count": 1}]}),
+    )
+    .await;
+    let m_hidden_area = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_beta_area, "count": 1}]}),
+    )
+    .await;
+
+    // 软删 item_del（对应 Java 场景 bi.cross.delete-item-clears-marker）
+    item_model::Entity::update_many()
+        .col_expr(
+            item_model::Column::DelFlag,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(item_model::Column::Id.eq(item_del))
+        .exec(&db)
+        .await
+        .expect("soft-delete item");
+
+    // Visitor 仅能看到 hiddenFlag = Visible(0) 的 item/area
+    let got_visitor = load_markers(&map, &visitor, vec![m_live, m_del_item, m_hidden_area])
+        .await
+        .data
+        .expect("markers for visitor");
+    let got_visitor_ids: Vec<i64> = got_visitor.iter().map(|m| m.id).collect();
+    assert_eq!(got_visitor_ids, vec![m_live]);
+
+    // Admin 可见 Beta(2) 地区，但依然看不到已软删物品关联的点位
+    let got_admin = load_markers(&map, &admin, vec![m_live, m_del_item, m_hidden_area])
+        .await
+        .data
+        .expect("markers for admin");
+    let got_admin_ids = sorted(got_admin.iter().map(|m| m.id).collect());
+    assert_eq!(got_admin_ids, sorted(vec![m_live, m_hidden_area]));
+
+    cleanup(&db).await.expect("cleanup cstream rows");
 }

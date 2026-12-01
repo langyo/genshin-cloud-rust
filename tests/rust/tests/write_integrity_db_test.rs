@@ -44,7 +44,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{SysUserVO, marker_link::MarkerLinkage},
-    types::{AccessPolicyList, HiddenFlag, MarkerLinkageLinkAction, SystemUserRole},
+    types::{AccessPolicyList, HiddenFlag, SystemUserRole},
 };
 
 /// Self-owned connection map: this binary builds one connection set and never
@@ -200,7 +200,7 @@ async fn seed_linkage(
         group_id: Set("g-write-integrity".into()),
         from_id: Set(from_id),
         to_id: Set(to_id),
-        link_action: Set(MarkerLinkageLinkAction::Trigger),
+        link_action: Set(Some("TRIGGER".to_string())),
         link_reverse: Set(false),
         path: Set(Some(serde_json::json!([]))),
         extra: Set(Some(serde_json::json!({}))),
@@ -282,7 +282,7 @@ fn edge(from_id: i64, to_id: i64) -> MarkerLinkage {
     MarkerLinkage {
         from_id: Some(from_id),
         id: None,
-        link_action: Some(MarkerLinkageLinkAction::Trigger),
+        link_action: Some("TRIGGER".to_string()),
         path: Some(vec![]),
         to_id: Some(to_id),
         link_reverse: None,

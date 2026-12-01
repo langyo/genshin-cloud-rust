@@ -533,19 +533,20 @@ async fn method_not_allowed_is_spring_405_json() {
 async fn json_shape_mismatch_is_rewritten_to_spring_400() {
     setup();
 
-    // Wrong field type (numbers where strings are expected).
+    // Wrong field type (array/object where scalar string is expected; numbers
+    // and booleans are coerced like Jackson 2.12).
     assert_register_rejection(
         post_json(
             Some("application/json"),
-            r#"{"username": 123, "password": 456}"#,
+            r#"{"username": [1, 2], "password": {"a": 1}}"#,
         ),
         400,
         "Bad Request",
     )
     .await;
-    // Missing required field.
+    // Wrong top-level shape (JSON array where object is expected).
     assert_register_rejection(
-        post_json(Some("application/json"), r#"{"nickname": "n"}"#),
+        post_json(Some("application/json"), "[]"),
         400,
         "Bad Request",
     )

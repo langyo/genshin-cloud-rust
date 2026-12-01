@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{models::wrapper::Pagination, types::HiddenFlag};
 
-/// 物品类型对外 VO
+/// 物品类型对外 VO（对齐 Java `ItemTypeVo` 的 13 个字段；Java VO 无 `iconTag`）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemTypeVO {
@@ -13,7 +13,6 @@ pub struct ItemTypeVO {
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
     pub name: String,
-    pub icon_tag: Option<String>,
     /// 图标 ID（远程 schema 列）
     pub icon_id: i64,
     pub content: Option<String>,

@@ -351,8 +351,12 @@ Behaviour notes per endpoint:
   `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
   null elements.
 - `POST /system/device/list`: `userId` is required; `deviceId` / `ipv4` are
-  fuzzy (`LIKE`) filters. `POST /system/device/update`: a missing or unknown
-  `id` answers `data:false`; `status` is optional.
+  fuzzy (`LIKE`) filters. Every record carries `ipRegion` (the six keys of
+  Java's `ClientUtils.Region`): it is resolved from the ip2region v2 xdb file
+  named by `IP2REGION_XDB_PATH`; when unset, unreadable or on a miss it is
+  Java's unknown-region object (`isUnknown: true`, `country: "未知"`).
+  `POST /system/device/update`: a missing or unknown `id` answers
+  `data:false`; `status` is optional.
 - `POST /system/invitation/info`: `code` and `username` are both required; an
   unknown code answers `错误的邀请码，请重试`, a code that belongs to another
   username answers `data:null`. `POST /system/invitation/update` defaults
@@ -406,21 +410,20 @@ exception — its `size` is the number of records on the current page.
 
 | Endpoints that fill `users` | Records used |
 | --- | --- |
+| `POST /api/area/get/list`, `POST /api/area/get/{areaId}` | returned areas / the single area |
 | `POST /api/history/get/list` | history records on the current page |
 | `POST /api/icon/get/list`, `POST /api/icon/get/single/{iconId}` | icons on the current page / the single icon |
 | `POST /api/icon_type/get/list` | icon types on the current page |
 | `POST /api/item/get/list`, `POST /api/item/get/list_byid` | items on the current page / the matched items |
+| `POST /api/item_type/get/list/{self}`, `POST /api/item_type/get/list_all` | item types on the current page / all visible item types |
 | `POST /api/notice/get/list` | notices on the current page |
+| `POST /system/action_log/list` | action logs on the current page |
 | `POST /system/invitation/list` | invitations on the current page |
 | `POST /api/marker/get/list_byinfo`, `/list_byid`, `/page` | the returned markers |
 
-Every endpoint outside the table currently leaves `users` as `{}`: Java does
-
-not fill it for `item_common` or the user list either; the rest (such as
-
-`item_type` and the area endpoints) are known gaps tracked in the
-
-[Java Sync Roadmap](./sync-with-java-roadmap.md).
+Every endpoint outside the table leaves `users` as `{}` (Java does not fill it
+for `item_common`, the user list, or the device list either); remaining parity
+notes are tracked in the [Java Sync Roadmap](./sync-with-java-roadmap.md).
 
 ## The `typeIdList` list filter
 

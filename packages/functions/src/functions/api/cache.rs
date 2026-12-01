@@ -37,14 +37,15 @@ pub async fn do_delete_common_item_cache(auth: AuthInfo) -> Result<CommonRespons
     Ok(CommonResponse::new(Ok(true)))
 }
 
-/// 清除图标标签缓存。当前无对应缓存层，为 no-op。
-/// 清除标签缓存。当前无对应缓存层，为 no-op（已读取请求体 tag 列表）。
+/// 清除图标标签缓存（历史路由别名，对应 Java `DELETE /api/cache/icon`）：
+/// Java `CacheService` 仅有四个 `*BinaryPurged` 事件，无 `IconTagBinaryPurged`，
+/// 此处对齐为广播 `IconBinaryPurged`。
 pub async fn do_delete_icon_tag_cache(
     auth: AuthInfo,
     _tags: Vec<String>,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    super::super::ws::ws_broadcast("IconTagBinaryPurged", serde_json::Value::Null);
+    super::super::ws::ws_broadcast("IconBinaryPurged", serde_json::Value::Null);
     Ok(CommonResponse::new(Ok(true)))
 }
 

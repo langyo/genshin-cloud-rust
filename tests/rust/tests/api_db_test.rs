@@ -52,7 +52,7 @@ use _utils::{
     },
     types::{
         AccessPolicyItemEnum, AccessPolicyList, HiddenFlag, HistoryEditType, HistoryOperationType,
-        IconStyleType, MarkerLinkageLinkAction, SystemUserRole, auth::OauthScopeType,
+        IconStyleType, SystemUserRole, auth::OauthScopeType,
     },
 };
 use redis::AsyncCommands;
@@ -912,19 +912,42 @@ async fn area_and_item_doc_business_assertions() {
     // tokens were RS256-signed and verified through the same key material.
 
     // ==== Assertion 8: QQ registration stores the QQ number ====
-    // Java 契约：`/user/register/qq` 的 username 即 QQ 号，qq 字段缺省时
-    // 取 username（不做 openid 语义；openid 需服务端授权码换取）。
-    // 密码须满足最小长度策略（≥8 字符）；ip 供公开端点限流使用。
+    // Java 契约：`/user/register/qq` 的 username 即 QQ 号，注入假 QQ 核验器
+    // 避免测试期发起真实网络请求。密码须满足最小长度策略（≥8 字符）。
+    struct FakeQqFetcher;
+    impl user_fns::QqPortraitFetcher for FakeQqFetcher {
+        fn fetch<'a>(
+            &'a self,
+            qq: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<user_fns::QqPortraitResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let body = format!(
+                r#"portraitCallBack({{"{qq}":["https://q1.qlogo.cn/g",0,0,0,0,0,"TestQQ",0]}})"#
+            );
+            Box::pin(async move {
+                Ok(user_fns::QqPortraitResponse {
+                    status: 200,
+                    body_bytes: body.into_bytes(),
+                })
+            })
+        }
+    }
     let qq_ip = "127.0.0.1:55555".parse::<std::net::SocketAddr>().unwrap();
-    let qq_id = user_fns::do_register_qq(
+    let qq_id = user_fns::do_register_qq_with_fetcher(
         map,
         qq_ip,
         None,
         None,
         None,
-        "10001".into(),
-        "pw12345678".into(),
+        Some("10001".into()),
+        Some("pw12345678".into()),
         None,
+        &FakeQqFetcher,
     )
     .await
     .expect("qq register succeeds")
@@ -941,18 +964,24 @@ async fn area_and_item_doc_business_assertions() {
         Some("10001"),
         "qq field defaults to username"
     );
+    assert_eq!(qq_row.nickname.as_deref(), Some("TestQQ"));
+    assert_eq!(
+        qq_row.logo.as_deref(),
+        Some("https://q1.qlogo.cn/g?b=qq&nk=10001&s=640")
+    );
 
     // 重复注册同 QQ 号：username 占用被拒
     assert!(
-        user_fns::do_register_qq(
+        user_fns::do_register_qq_with_fetcher(
             map,
             qq_ip,
             None,
             None,
             None,
-            "10001".into(),
-            "pw12345678".into(),
-            None
+            Some("10001".into()),
+            Some("pw12345678".into()),
+            None,
+            &FakeQqFetcher,
         )
         .await
         .is_err(),
@@ -2005,7 +2034,7 @@ async fn area_and_item_doc_business_assertions() {
         group_id: Set("grp-1".into()),
         from_id: Set(1),
         to_id: Set(999_999),
-        link_action: Set(MarkerLinkageLinkAction::Trigger),
+        link_action: Set(Some("TRIGGER".to_string())),
         link_reverse: Set(false),
         path: Set(None),
         extra: Set(None),

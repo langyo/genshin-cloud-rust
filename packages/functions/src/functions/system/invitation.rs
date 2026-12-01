@@ -334,7 +334,11 @@ pub async fn do_consume(
     // 公开端点限流：每 IP 每分钟最多 30 次消费尝试（邀请码猜测面；每次
     // 请求含事务 + bcrypt cost-12，先于任何 DB 工作拒绝滥用）
     super::rate_limit::enforce_ip_rate_limit(db, "invite_consume", ip, 30, 60).await?;
-    // Java consumeInvitation：邀请码空白 →「邀请码不能为空」
+    // Java consumeInvitation 校验顺序：先用户名空白 →「用户名不能为空」，
+    // 再邀请码空白 →「邀请码不能为空」，再按 (code, username) 命中邀请记录。
+    let Some(username) = non_blank(username) else {
+        return Err(DomainError::Business(ERR_USERNAME_REQUIRED.into()).into());
+    };
     let Some(code) = non_blank(code) else {
         return Err(DomainError::Business(ERR_CODE_REQUIRED.into()).into());
     };
@@ -353,9 +357,10 @@ pub async fn do_consume(
 
     let inv = inv_model::Entity::find_safety()
         .filter(inv_model::Column::Code.eq(&code))
+        .filter(inv_model::Column::Username.eq(&username))
         .one(&txn)
         .await?
-        // Java consumeInvitation：邀请码无效（不存在 / 已消费被软删）同文案
+        // Java consumeInvitation：邀请码无效（不存在 / 已消费被软删 / 与用户名不匹配）同文案
         .ok_or_else(|| DomainError::Business(ERR_CODE_INVALID.into()))?;
 
     // 条件软删抢占邀请码：并发消费时，后到的事务会等锁并在拿到行锁后重新
@@ -379,15 +384,6 @@ pub async fn do_consume(
         txn.rollback().await?;
         return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
     }
-
-    // 用户名解析顺序：请求体 → 邀请记录上的 username → 邀请码本身。
-    // Java 语义：邀请码是「给某个用户预留的入场券」，用户名来自邀请记录；
-    // 此前无条件回退 code 会让真实注册流程把用户名写成邀请码（前端只传
-    // code/password/nickname 时尤其明显）。
-    let username = username
-        .filter(|u| !u.is_empty())
-        .or_else(|| Some(inv.username.clone()).filter(|u| !u.is_empty()))
-        .unwrap_or_else(|| code.clone());
 
     // 用户已存在：不重复创建，返回 EXISTING 供前端直接走登录（回滚抢占，
     // 保留邀请码不被消耗）

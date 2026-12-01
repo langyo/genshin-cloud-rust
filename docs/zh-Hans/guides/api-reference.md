@@ -110,7 +110,10 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
   `DELETE /api/marker_link/delete`：ID 列表接受数字字符串，列表内的 null
   元素跳过。
 - `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 为模糊匹配
-  （`LIKE`）。`POST /system/device/update`：`id` 缺省或不存在返回
+  （`LIKE`）。每条记录带 `ipRegion`（Java `ClientUtils.Region` 的 6 个键）：
+  设置 `IP2REGION_XDB_PATH` 指向 ip2region v2 xdb 文件时据此解析，未设置、
+  读取失败或未命中时为 Java 的未知地区对象（`isUnknown: true`、
+  `country: "未知"`）。`POST /system/device/update`：`id` 缺省或不存在返回
   `data:false`；`status` 可选。
 - `POST /system/invitation/info`：`code` 与 `username` 均必填；邀请码不存在
   返回 `错误的邀请码，请重试`，邀请码属于其他用户名返回 `data:null`。
@@ -267,17 +270,19 @@ axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framew
 
 | 填充 `users` 的端点 | 取数记录 |
 | --- | --- |
+| `POST /api/area/get/list`、`POST /api/area/get/{areaId}` | 返回的地区 / 单个地区 |
 | `POST /api/history/get/list` | 当前页历史记录 |
 | `POST /api/icon/get/list`、`POST /api/icon/get/single/{iconId}` | 当前页 / 单个图标 |
 | `POST /api/icon_type/get/list` | 当前页图标分类 |
 | `POST /api/item/get/list`、`POST /api/item/get/list_byid` | 当前页 / 命中的物品 |
+| `POST /api/item_type/get/list/{self}`、`POST /api/item_type/get/list_all` | 当前页 / 全部物品类型 |
 | `POST /api/notice/get/list` | 当前页公告 |
+| `POST /system/action_log/list` | 当前页操作日志 |
 | `POST /system/invitation/list` | 当前页邀请 |
 | `POST /api/marker/get/list_byinfo`、`/list_byid`、`/page` | 返回的点位 |
 
-上表之外的端点目前 `users` 恒为 `{}`：`item_common` 与用户列表在 Java 侧
-同样不填充；其余（如 `item_type`、area 系）属于已知差距，见
-[Java 同步路线图](./sync-with-java-roadmap.md)。
+上表之外的端点 `users` 恒为 `{}`（`item_common`、用户列表与设备列表在 Java 侧
+同样不填充）；其余历史差异见 [Java 同步路线图](./sync-with-java-roadmap.md)。
 
 ## 列表过滤的 `typeIdList`
 
