@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{models::marker::jackson, types::MarkerLinkageLinkAction};
+use crate::models::marker::jackson;
 
 /// 点位关联查询请求（Java `MarkerLinkageSearchVo`）
 ///
@@ -87,8 +87,9 @@ pub struct MarkerLinkage {
     /// 关联 ID（新增时可不传）
     #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub id: Option<i64>,
-    /// 关联关系
-    pub link_action: Option<MarkerLinkageLinkAction>,
+    /// 关联关系（自由文本，对齐 Java `String linkAction`，未知值原样落库并在构图时跳过）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub link_action: Option<String>,
     /// 路线
     pub path: Option<Vec<Option<MarkerLinkagePathEdge>>>,
     /// 终止点点位 ID
@@ -116,6 +117,8 @@ pub struct MarkerLinkDeleteRequest {
     pub ids: Option<Vec<i64>>,
 }
 
+/// 点位关联对外 VO（对齐 Java `MarkerLinkageVo` 的 11 个字段；Java VO 无
+/// `creatorId`、含可空 `extra`，`None` 按 Jackson 语义序列化为 `"extra": null`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerLinkVO {
@@ -123,8 +126,6 @@ pub struct MarkerLinkVO {
     pub version: i64,
     /// ID
     pub id: i64,
-    /// 创建人
-    pub creator_id: Option<i64>,
     /// 更新人
     pub updater_id: Option<i64>,
     /// 更新时间（毫秒时间戳）
@@ -135,12 +136,14 @@ pub struct MarkerLinkVO {
     pub from_id: i64,
     /// 终止点点位 ID
     pub to_id: i64,
-    /// 关联操作类型
-    pub link_action: Option<crate::types::MarkerLinkageLinkAction>,
+    /// 关联操作类型（自由文本，原样透传存储值）
+    pub link_action: Option<String>,
     /// 是否反向
     pub link_reverse: Option<bool>,
     /// 路线
     pub path: Option<Vec<Option<MarkerLinkagePathEdge>>>,
+    /// 额外数据
+    pub extra: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

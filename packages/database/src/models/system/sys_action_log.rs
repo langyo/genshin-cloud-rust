@@ -1,10 +1,7 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use _utils::{
-    impl_safe_operation,
-    types::{SysActionLogExtra, SystemActionLogAction},
-};
+use _utils::{impl_safe_operation, types::SysActionLogExtra};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "sys_action_log")]
@@ -31,8 +28,10 @@ pub struct Model {
     pub ipv4: Option<String>,
     /// 设备编码
     pub device_id: String,
-    /// 操作名
-    pub action: SystemActionLogAction,
+    /// 操作名：自由字符串（Java 实体 `String action`）。共享库里有其它系统写入的
+    /// 动作（如 `DSP_ISSUE`），按枚举解码会让整页列表失败；本仓库自己只写
+    /// `"LOGIN"`（`SystemActionLogAction::Login`）。
+    pub action: String,
     /// 是否发生错误
     pub is_error: bool,
     /// 附加信息

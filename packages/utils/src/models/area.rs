@@ -82,7 +82,7 @@ pub struct AreaListRequest {
     pub hidden_flag: Option<crate::types::HiddenFlag>,
 }
 
-/// 地区返回值 VO
+/// 地区返回值 VO（对齐 Java `AreaVo` 的 15 个字段；Java VO 无 `iconTag`）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AreaVO {
@@ -95,7 +95,6 @@ pub struct AreaVO {
     pub name: String,
     pub code: Option<String>,
     pub content: Option<String>,
-    pub icon_tag: Option<String>,
     /// 图标 ID（远程 schema 列）
     pub icon_id: i64,
     pub parent_id: i64,

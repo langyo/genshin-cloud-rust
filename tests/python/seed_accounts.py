@@ -102,8 +102,10 @@ def main() -> int:
         if st == 200 and record:
             print(f"  {username}: already seeded — skip")
             continue
+        # 新建邀请时请求里的 code 不被采纳：Java 以新实体落库并按
+        # `sign1-sign2-uuid` 签名生成，Rust 对齐；码一律从 update 响应里读。
         st, pr = call("POST", "/system/invitation/update", token=admin, body={
-            "code": f"seed_{username}", "username": username,
+            "code": "", "username": username,
             "roleId": role, "remark": "regression seed", "accessPolicy": [],
         })
         if not (st == 200 and isinstance(pr, dict) and not pr.get("error")):
@@ -114,8 +116,13 @@ def main() -> int:
                 print(f"  {username}: invitation create failed st={st} {msg}")
             ok = False
             continue
+        code = ((pr.get("data") or {}).get("code")) if isinstance(pr.get("data"), dict) else None
+        if not code:
+            print(f"  {username}: invitation create returned no code: {str(pr)[:150]}")
+            ok = False
+            continue
         st, pr = call("POST", "/system/invitation/consume", token=admin, body={
-            "code": f"seed_{username}", "username": username,
+            "code": code, "username": username,
             "password": PASSWORD, "nickname": f"{username} nick",
         })
         if st == 200 and isinstance(pr, dict) and not pr.get("error"):

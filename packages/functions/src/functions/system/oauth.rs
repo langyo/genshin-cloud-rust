@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 
 use redis::{AsyncTypedCommands, SetOptions};
 use sea_orm::{
+    ActiveEnum,
     ActiveValue::{NotSet, Set},
     QueryOrder,
     prelude::*,
@@ -196,6 +197,18 @@ fn environment_id() -> String {
         .unwrap_or_else(|| "dev".to_string())
 }
 
+/// Java `AuthorizationServerConfiguration` tokenEnhancer 告警文案：
+/// 设备或 IP 策略不命中时随 token 响应返回，放行但提示前端告警。
+const DEVICE_ACCESS_WARNING_MESSAGE: &str = "账户登录设备或IP存在波动，请注意账号安全";
+
+fn device_access_message(device_accessible: bool) -> String {
+    if device_accessible {
+        String::new()
+    } else {
+        DEVICE_ACCESS_WARNING_MESSAGE.to_string()
+    }
+}
+
 /// 为用户签发 access/refresh token（含 Redis 会话存储，Redis 不可用时降级）。
 ///
 /// access 与 refresh 使用**不同的 jti**（S2：access token 无法冒充 refresh），
@@ -206,6 +219,7 @@ fn environment_id() -> String {
 async fn issue_token(
     db: &DatabaseConnectionMap,
     item: &models::system::sys_user::Model,
+    device_accessible: bool,
 ) -> Result<OauthLoginResponse> {
     let access_jti = Uuid::now_v7();
     let refresh_jti = Uuid::now_v7();
@@ -273,7 +287,7 @@ async fn issue_token(
         user_id: id,
         user_roles: vec![role_code(item.role_id)],
         env: Some(environment_id()),
-        message: Some(String::new()),
+        message: Some(device_access_message(device_accessible)),
     })
 }
 
@@ -311,11 +325,15 @@ async fn oauth_password_login_inner(
     // Java `AuthorizationServerConfiguration.checkDeviceAccess`：策略不命中只
     // 影响提示信息与审计日志，登录仍然成功 —— 对齐为「警告放行」而非拒绝。
     let policy: Vec<_> = item.access_policy.clone().map(|a| a.0).unwrap_or_default();
-    if let Err(e) = check_access_policy(db, item.id, &policy, ip, user_agent).await {
-        tracing::warn!(user_id = item.id, error = %e, "access policy violation (allowed through, Java-compatible)");
-    }
+    let device_accessible = match check_access_policy(db, item.id, &policy, ip, user_agent).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(user_id = item.id, error = %e, "access policy violation (allowed through, Java-compatible)");
+            false
+        },
+    };
 
-    issue_token(db, &item).await
+    issue_token(db, &item, device_accessible).await
 }
 
 /// 匿名（client_credentials）身份 VO：id=0 + VISITOR 角色。
@@ -568,7 +586,8 @@ async fn record_login_log(
         user_id: Set(user_id),
         ipv4: Set(Some(ip.ip().to_string())),
         device_id: Set(user_agent.to_string()),
-        action: Set(SystemActionLogAction::Login),
+        // 列是自由字符串（Java `String action`）；本仓库只写 "LOGIN"。
+        action: Set(SystemActionLogAction::Login.to_value()),
         is_error: Set(is_error),
         extra_data: Set(Some(Default::default())),
     }
@@ -925,9 +944,13 @@ pub async fn oauth_refresh(
     // 只影响审计日志与提示信息，登录/刷新仍然成功（「警告放行」）。
     // 无策略用户（空 policy）天然放行；SKIP_ACCESS_POLICY=true 时跳过。
     let policy: Vec<_> = user.access_policy.clone().map(|a| a.0).unwrap_or_default();
-    if let Err(e) = check_access_policy(db, user.id, &policy, ip, &user_agent).await {
-        tracing::warn!(user_id = user.id, error = %e, "access policy violation (allowed through, Java-compatible)");
-    }
+    let device_accessible = match check_access_policy(db, user.id, &policy, ip, &user_agent).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(user_id = user.id, error = %e, "access policy violation (allowed through, Java-compatible)");
+            false
+        },
+    };
 
     // 降级策略（与 oauth_parse_token 一致，补齐与密码登录 issue_token 的
     // 对齐，M1）：
@@ -951,7 +974,7 @@ pub async fn oauth_refresh(
         None => None,
     };
     let Some(mut redis_conn) = redis_conn else {
-        return issue_token(db, &user).await;
+        return issue_token(db, &user, device_accessible).await;
     };
 
     // 原子 claim 旧 refresh key（GETDEL）：返回 None 说明 key 已不存在
@@ -1037,13 +1060,22 @@ pub async fn oauth_refresh(
         user_id: claims.sub,
         user_roles: vec![role_code(user.role_id)],
         env: Some(environment_id()),
-        message: Some(String::new()),
+        message: Some(device_access_message(device_accessible)),
     })
 }
 
 #[cfg(test)]
 mod client_auth_tests {
     use super::*;
+
+    #[test]
+    fn device_access_message_matches_java_branches() {
+        assert_eq!(device_access_message(true), "");
+        assert_eq!(
+            device_access_message(false),
+            "账户登录设备或IP存在波动，请注意账号安全"
+        );
+    }
 
     /// `bcrypt` crate 自带的公开测试向量（cost 4 / 5，跨实现可验）：不是任何
     /// 环境的真实凭据。
@@ -1250,10 +1282,19 @@ mod role_code_tests {
             remark: None,
         };
 
-        let issued = issue_token(&db, &user).await.expect("issue token");
+        let issued = issue_token(&db, &user, true).await.expect("issue token");
         assert_eq!(issued.user_roles, vec!["MAP_BETA".to_owned()]);
         assert_eq!(issued.user_id, 7);
+        assert_eq!(issued.message.as_deref(), Some(""));
         assert!(!issued.access_token.is_empty());
         assert!(!issued.refresh_token.is_empty());
+
+        let warned = issue_token(&db, &user, false)
+            .await
+            .expect("issue token warned");
+        assert_eq!(
+            warned.message.as_deref(),
+            Some("账户登录设备或IP存在波动，请注意账号安全")
+        );
     }
 }

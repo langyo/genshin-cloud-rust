@@ -9,7 +9,10 @@ use axum::{
 
 use crate::middlewares::{ExtractAdmin, ExtractAuthInfo, ExtractIP, ExtractManager};
 use _functions::functions::system::user::*;
-use _utils::{models::Pagination, types::AccessPolicyItemEnum, types::SystemUserRole};
+use _utils::{
+    models::{Pagination, marker::jackson},
+    types::{AccessPolicyItemEnum, SystemUserRole},
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,15 +20,19 @@ pub struct UserRegisterParams {
     /// 权限策略
     pub access_policy: Option<Vec<AccessPolicyItemEnum>>,
     /// 头像链接
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub logo: Option<String>,
     /// 备注
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
     /// 角色列表
     pub role_id: Option<SystemUserRole>,
-    /// 用户名
-    pub username: String,
-    /// 初始密码
-    pub password: String,
+    /// 用户名（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub username: Option<String>,
+    /// 初始密码（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,15 +41,20 @@ pub struct UserRegisterQQParams {
     /// 权限策略
     pub access_policy: Option<Vec<AccessPolicyItemEnum>>,
     /// 头像链接
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub logo: Option<String>,
     /// 备注
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
-    /// 用户名（QQ 号）
-    pub username: String,
-    /// 初始密码
-    pub password: String,
+    /// 用户名（QQ 号；缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub username: Option<String>,
+    /// 初始密码（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub password: Option<String>,
     /// QQ 号（与 Java 契约一致：注册时 username 即 QQ 号，缺省时与
     /// username 相同；不做腾讯 OAuth 的 openid 语义）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub qq: Option<String>,
 }
 

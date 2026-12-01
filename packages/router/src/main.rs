@@ -1,9 +1,11 @@
 use anyhow::Result;
 use std::convert::Infallible;
 use std::future::Future;
-use std::io::Write;
+use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::pin;
+use std::time::Duration;
 
 use axum::{body::Body, extract::ConnectInfo, http::Request, response::Response};
 use hyper::body::Incoming;
@@ -12,7 +14,10 @@ use hyper_util::{
     server::conn::auto::Builder,
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
 use tower::{Service, ServiceExt};
 
 // The route table and middlewares live in the crate's lib target so the
@@ -231,13 +236,7 @@ where
 
     loop {
         let (io, remote_addr) = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(conn) => conn,
-                Err(err) => {
-                    log::warn!("failed to accept TCP connection: {err}");
-                    continue;
-                },
-            },
+            accepted = accept_with_backoff(&listener) => accepted,
             _ = signal_tx.closed() => break,
         };
 
@@ -252,7 +251,10 @@ where
 
         tokio::spawn(async move {
             let mut builder = Builder::new(TokioExecutor::new());
+            // HTTP/1 与 HTTP/2（明文 h2c）都关闭 hyper 的自动 `Date`，由
+            // framework::date_header 按组件归属补齐。
             builder.http1().auto_date_header(false);
+            builder.http2().auto_date_header(false);
 
             let mut conn = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
             let mut shutting_down = false;
@@ -279,4 +281,32 @@ where
     drop(close_rx);
     drop(listener);
     close_tx.closed().await;
+}
+
+/// 带退避的 accept，口径同 axum 0.8 `serve::listener::handle_accept_error`：
+/// - 单条连接的瞬时错误（拒绝 / 中止 / 重置）静默重试，不记日志；
+/// - 其余错误（典型如文件描述符耗尽 `EMFILE`）记一条 error 日志并退避 1 秒，
+///   否则 `accept` 会立即连续失败、空转打满一个核并刷爆日志。
+///
+/// 退避发生在本 future 内部：外层 `select!` 仍可用停机信号打断它。
+async fn accept_with_backoff(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(err) if is_connection_error(&err) => continue,
+            Err(err) => {
+                log::error!("accept error: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            },
+        }
+    }
+}
+
+fn is_connection_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
 }

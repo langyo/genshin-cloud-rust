@@ -109,14 +109,25 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
 - `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 與
   `DELETE /api/marker_link/delete`：ID 列表接受數字字串，列表內的 null
   元素跳過。
+- `POST /api/marker/get/page`：與 `list_byid` 同口徑，分頁只包含至少關聯一條
+  指向未刪且可見 `item` 及其未刪且可見 `area` 的連結的點位（Java
+  `selectPageFilterByHiddenFlag` 的 `valid_id_list` 過濾）。Java 該介面本身
+  返回 HTTP 500（其 Mapper 把 wrapper 片段與 `marker.hidden_flag` 直接拼接、
+  缺 `and`），沒有可用的 Java 基線可比；本倉庫保持介面可用並帶上該過濾。
 - `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 為模糊匹配
-  （`LIKE`）。`POST /system/device/update`：`id` 缺省或不存在返回
+  （`LIKE`）。每條記錄帶 `ipRegion`（Java `ClientUtils.Region` 的 6 個鍵）：
+  設定 `IP2REGION_XDB_PATH` 指向 ip2region v2 xdb 檔案時據此解析，未設定、
+  讀取失敗或未命中時為 Java 的未知地區物件（`isUnknown: true`、
+  `country: "未知"`）。`POST /system/device/update`：`id` 缺省或不存在返回
   `data:false`；`status` 可選。
-- `POST /system/invitation/info`：`code` 與 `username` 均必填；邀請碼不存在
-  返回 `错误的邀请码，请重试`，邀請碼屬於其他使用者名返回 `data:null`。
-  `POST /system/invitation/update`：`roleId` 缺省落 VISITOR、`remark` 缺省
-  落空串、`accessPolicy` 缺省落空列表；`DELETE /system/invitation/{id}`
-  冪等（恆 `data:true`）。
+- `POST /system/invitation/info`：`code` 與 `username` 均必填；不符合 Java 簽名
+  格式 `sign1-sign2-uuid` 的邀請碼返回 `错误的邀请码，请重试`（Java
+  `validateInviteCode`，先於查庫），格式正確但 `(code, username)` 未命中（屬於
+  其他使用者名、已消費或從未簽發）返回 `data:null`。`POST /system/invitation/consume`
+  同樣先做格式校驗。`POST /system/invitation/update`：建立邀請時不採納 `code`、
+  一律簽發 Java 格式的簽名碼，`code` 只有剛好屬於被編輯的 `(code, username)`
+  行時才保留；`roleId` 缺省落 VISITOR、`remark` 缺省落空字串、`accessPolicy`
+  缺省落空列表；`DELETE /system/invitation/{id}` 冪等（恆 `data:true`）。
 - `POST /api/score/data` 與 `POST /api/score/generate`：查詢範圍對齊到 +08:00
   日曆日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
 
@@ -134,11 +145,15 @@ Spring Security 5.3.9 的默認線上行為。
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `DENY` |
-| `X-XSS-Protection` | `1 ; mode=block` |
+| `X-XSS-Protection` | 閘道自產響應 `1 ; mode=block`；api-core 產出的響應 `1; mode=block`（分號前有無空格隨生成元件而異，Java 兩端實測如此） |
 | `Referrer-Policy` | `no-referrer` |
 | `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
 | `Pragma` | `no-cache` |
 | `Expires` | `0` |
+
+「閘道自產」指安全過濾器的 401/403 拒絕、未路由閘道 404、Socket.IO 閘道 400 與
+預檢拒絕；「api-core 產出」指業務 handler、框架拒絕、api-core 404、`/oauth/token`
+與自動 `OPTIONS` 等經路由產生的響應。
 
 禁緩存三件套按整組判定：端點自己聲明了 `Cache-Control` / `Pragma` / `Expires`
 任一，三件都不再補寫——`/oauth/token` 自帶的 `Cache-Control: no-store` +
@@ -156,13 +171,16 @@ Java 的三條獨立 `Vary` 頭（`Origin`、`Access-Control-Request-Method`、
 器的 401/403 拒絕、未路由網關 404 與 Socket.IO 網關 400）**不帶** `Date` 且
 保留 `Content-Length`；其餘路由產生的響應（業務 handler、框架拒絕、api-core
 404、`/oauth/token`、`/health`、`/metrics`、`/cdn`）帶標準 IMF-fixdate 形式
-的 `Date`（如 `Tue, 01 Dec 2026 10:55:00 GMT`）。其中路由產出的非空 JSON 響
+的 `Date`（如 `Tue, 01 Dec 2026 10:55:00 GMT`）；1xx 響應（裸 WebSocket 端點
+的 101 升級）不帶 `Date`。其中路由產出的非空 JSON 響
 應（任意 `application/json` 參數如 `;charset=UTF-8`，不含 1xx/204/304）剝離
 `Content-Length` 並以無定長流寫出（HTTP/1 上由 hyper 走
-`Transfer-Encoding: chunked`），網關自產 JSON 與非 JSON 響應（`*_doc` 二進
-制、`/cdn`、`/metrics`）保持 `Content-Length`。
+`Transfer-Encoding: chunked`），閘道自產 JSON 與非 JSON 響應（`*_doc` 二進
+制、`/cdn` 代理的圖片與 bz2、`/metrics`）保持 `Content-Length`；`/cdn` 回源若
+拿到 JSON 類型的內容，同樣按 JSON 規則分幀。
 
-`Allow` 標頭僅在 **405** 響應上發送（服務級邊界對 401/403 等非 405 響應一律剝
+`Allow` 標頭僅在 **405** 響應（以及下文 Spring 自動 `OPTIONS` 的 200 應答）上發送
+（服務級邊界對 401/403 等其餘響應一律剝
 離），格式為大寫 HTTP 方法名按字母序去重並以 `", "` 拼接（如 `GET, HEAD`、
 `POST`）。
 
@@ -192,15 +210,17 @@ Java 的三條獨立 `Vary` 頭（`Origin`、`Access-Control-Request-Method`、
 
 未註冊路徑按 Java 網關路由表與鑑權順序分三類應答：
 
-- **受保護的網關前綴**（`/api`、`/api/**`、`/system`、`/system/**`，含本倉庫
+- **受保護的閘道路徑**（`/api`、`/api/**`、`/system`、`/system/**`，含本倉庫
   有意不提供的 Java 域 `/api/route/**`、`/api/punctuate/**`、
-  `/api/punctuate_audit/**`）：先按與映射端點相同的規則鑑權——缺失或空
+  `/api/punctuate_audit/**`；以及 **EXACT 精確路由** `/login`——它不在閘道的
+  pass-filter 內，無權杖時 `/login` 與 `/login/` 均回 403）：先按與映射端點
+  相同的規則鑑權——缺失或空
   `Authorization` 在 `/api` 下返回 **401**（`WWW-Authenticate: Bearer`）、
-  在 `/system` 下返回 **403**，無效令牌返回 **401**（`invalid_token`），均為空
+  在其餘路徑下返回 **403**，無效令牌返回 **401**（`invalid_token`），均為空
   體且不帶 `Date` / `Vary` / `Allow`；認證通過後再返回下方 api-core **404**。
-- **已路由的公開路徑**（`/v3`、`/swagger-ui` 為前綴路由；`/login`、
+- **已路由的公開路徑**（`/v3`、`/swagger-ui` 為前綴路由；
   `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 為 **EXACT 精確
-  路由**——閘道只認路徑本身或恰好多一個尾斜線（`/login/`），更深的子路徑如
+  路由**——閘道只認路徑本身或恰好多一個尾斜線，更深的子路徑如
   `/login/callback`、`/oauth/token/extra` 屬未路由）：直接返回 api-core 側的
   Spring Boot `BasicErrorController` **404**（帶 `Date`、chunked 分幀，並附帶
   三條獨立 `Vary` 標頭 `Origin` / `Access-Control-Request-Method` /
@@ -267,17 +287,19 @@ axum 拒絕文案只寫入服務端日誌（WARN，target `genshin_cloud::framew
 
 | 填充 `users` 的端點 | 取數記錄 |
 | --- | --- |
+| `POST /api/area/get/list`、`POST /api/area/get/{areaId}` | 返回的地區 / 單個地區 |
 | `POST /api/history/get/list` | 當前頁歷史記錄 |
 | `POST /api/icon/get/list`、`POST /api/icon/get/single/{iconId}` | 當前頁 / 單個圖標 |
 | `POST /api/icon_type/get/list` | 當前頁圖標分類 |
 | `POST /api/item/get/list`、`POST /api/item/get/list_byid` | 當前頁 / 命中的物品 |
+| `POST /api/item_type/get/list/{self}`、`POST /api/item_type/get/list_all` | 當前頁 / 全部物品類型 |
 | `POST /api/notice/get/list` | 當前頁公告 |
+| `POST /system/action_log/list` | 當前頁操作日誌 |
 | `POST /system/invitation/list` | 當前頁邀請 |
 | `POST /api/marker/get/list_byinfo`、`/list_byid`、`/page` | 返回的點位 |
 
-上表之外的端點目前 `users` 恆為 `{}`：`item_common` 與用戶列表在 Java 側
-同樣不填充；其餘（如 `item_type`、area 系）屬於已知差距，見
-[Java 同步路線圖](./sync-with-java-roadmap.md)。
+上表之外的端點 `users` 恆為 `{}`（`item_common`、用戶列表與裝置列表在 Java 側
+同樣不填充）；其餘歷史差異見 [Java 同步路線圖](./sync-with-java-roadmap.md)。
 
 ## 列表過濾的 `typeIdList`
 

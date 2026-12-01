@@ -183,6 +183,25 @@ pub mod jackson {
     {
         Ok(Option::<super::LenientIds>::deserialize(deserializer)?.map(|ids| ids.0))
     }
+
+    /// `Option<String>` 字段（Java `String`）：缺省 / null → None；字符串原样返回；
+    /// 数字与布尔按 Jackson 2.12 默认标量强转为其文本表示（`12345` → `"12345"`、
+    /// `true` → `"true"`）；数组与对象保持反序列化失败（对应 Spring 400）。
+    pub fn optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        match v {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s)),
+            Value::Number(n) => Ok(Some(n.to_string())),
+            Value::Bool(b) => Ok(Some(b.to_string())),
+            other => Err(serde::de::Error::custom(format!(
+                "expected string or scalar, got {other}"
+            ))),
+        }
+    }
 }
 
 /// 裸 ID 数组（`[1,2,3]`）的宽容解析：元素为数字或数字字符串，null 元素跳过。
@@ -199,19 +218,18 @@ impl<'de> Deserialize<'de> for LenientIds {
     }
 }
 
-/// 点位物品关联（Java `MarkerItemLinkVo`；前端按 `itemList` 过滤/渲染点位，
-/// 缺失会导致任何点位都无法显示）。
+/// 点位物品关联（对齐 Java `MarkerItemLinkVo` 的 3 个字段；前端按 `itemList`
+/// 过滤/渲染点位，Java VO 无 `iconTag`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerItemLinkVo {
     pub item_id: i64,
     pub count: i32,
-    pub icon_tag: Option<String>,
     /// 图标 ID（远程 schema 列）
     pub icon_id: i64,
 }
 
-/// 点位对外返回 VO
+/// 点位对外返回 VO（对齐 Java `MarkerVo` 的 19 个字段；Java VO 无 `delFlag`）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerVO {
@@ -221,7 +239,6 @@ pub struct MarkerVO {
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
-    pub del_flag: bool,
 
     /// 仅兼容历史数据，业务层仍需读取旧记录
     pub marker_stamp: Option<String>,

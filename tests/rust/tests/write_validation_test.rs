@@ -40,7 +40,9 @@ use _database::models::{
 use _functions::functions::api::{
     area as area_fns, marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
 };
-use _functions::functions::system::{device as device_fns, invitation as invitation_fns};
+use _functions::functions::system::{
+    device as device_fns, invitation as invitation_fns, user as user_fns,
+};
 use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
@@ -370,6 +372,149 @@ async fn invitation_info_validates_code_and_username() {
     assert_eq!(business_message(err), "邀请码不能为空");
 }
 
+/// Java validateInviteCode：签名格式不对的邀请码在**触库之前**以「错误的邀请码，
+/// 请重试」被拒（checkInvitation 与 consumeInvitation 同口径；consume 的顺序是
+/// 用户名空白 → 邀请码空白 → 签名格式）。mock 库不预置任何查询结果，守卫一旦
+/// 放行到查询就会在这里失败。
+#[tokio::test]
+async fn non_signed_invite_code_is_rejected_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let ip = |last: u8| format!("203.0.113.{last}:40000").parse().unwrap();
+
+    for code in ["C-1", "RGXINV12345", "0123456789ab"] {
+        let err = invitation_fns::do_info_public(&map, ip(1), Some(code.into()), Some("u".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "错误的邀请码，请重试", "{code}");
+        let err = invitation_fns::do_info(&map, auth.clone(), Some(code.into()), Some("u".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "错误的邀请码，请重试", "{code}");
+    }
+
+    let err = invitation_fns::do_consume(&map, ip(2), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "用户名不能为空");
+    let err =
+        invitation_fns::do_consume(&map, ip(3), Some(" ".into()), Some("u".into()), None, None)
+            .await
+            .unwrap_err();
+    assert_eq!(business_message(err), "邀请码不能为空");
+    // 签名格式先于查库
+    let err = invitation_fns::do_consume(
+        &map,
+        ip(4),
+        Some("RGXINV12345".into()),
+        Some("u".into()),
+        Some("pw12345678".into()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "错误的邀请码，请重试");
+}
+
+/// QQ 注册的校验链顺序（Java `SysUserController.registerUserByQQ`，外加本仓库保留
+/// 的口令策略）：空参数 → QQ 号格式 → 口令策略，全部在查重与腾讯核验**之前**
+/// 被拒——被拒的输入既不发网络请求（注入的拉取器一被调用就 panic），也不碰
+/// 数据库（mock 库不预置任何查询结果）。限流在无 Redis 时按 IP 落进程内计数，
+/// 每个用例用不同的文档地址互不干扰。
+#[tokio::test]
+async fn register_qq_rejects_in_java_order_before_any_lookup() {
+    struct PanicFetcher;
+    impl user_fns::QqPortraitFetcher for PanicFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _qq: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<user_fns::QqPortraitResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { panic!("the QQ portrait lookup must not run for rejected input") })
+        }
+    }
+    let map = &mock_map();
+    let ip = |last: u8| format!("198.51.100.{last}:40000").parse().unwrap();
+    let message_of = |username: Option<String>, password: Option<String>, last: u8| async move {
+        user_fns::do_register_qq_with_fetcher(
+            map,
+            ip(last),
+            None,
+            None,
+            None,
+            username,
+            password,
+            None,
+            &PanicFetcher,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("rejected input must not register"))
+        .to_string()
+    };
+    let some = |value: &'static str| Some(value.to_string());
+
+    let blank = "请检查注册参数，不允许空qq号或者空密码";
+    assert_eq!(message_of(None, None, 1).await, blank);
+    assert_eq!(
+        message_of(some("12345"), Some("   ".into()), 2).await,
+        blank
+    );
+    assert_eq!(
+        message_of(Some(String::new()), some("pw12345678"), 3).await,
+        blank
+    );
+
+    let format = "qq号为空或格式不匹配";
+    for (i, name) in [
+        "__parity_nobody__",
+        "012345",
+        "1234",
+        "123456789012",
+        "１２３４５",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = message_of(some(name), some("pw12345678"), 10 + i as u8).await;
+        assert_eq!(message, format, "{name}");
+    }
+    // 格式先于口令策略：格式与口令同时不合格时报的是格式错误。
+    assert_eq!(message_of(some("1234"), some("short"), 20).await, format);
+    // 口令策略在查重与腾讯核验之前：合法 QQ 号 + 弱口令不会走到 PanicFetcher。
+    assert_eq!(
+        message_of(some("12345"), some("short"), 21).await,
+        "password must be at least 8 characters"
+    );
+}
+
+/// 管理员注册的空参数守卫与 Java 文案（`SysUserController.registerUser`），
+/// 同样先于查重（mock 库不预置任何查询结果）。
+#[tokio::test]
+async fn register_rejects_blank_parameters_with_java_message() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let some = |value: &'static str| Some(value.to_string());
+    for (username, password) in [
+        (None, None),
+        (some("  "), some("pw12345678")),
+        (some("newcomer"), Some(String::new())),
+    ] {
+        let err = user_fns::do_register(&map, auth.clone(), None, None, None, username, password)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            business_message(err),
+            "请检查注册参数，不允许空用户名或者空密码"
+        );
+    }
+}
+
 /// Java validateData：时间范围先于颗粒度校验，在任何查询之前执行。
 #[tokio::test]
 async fn score_range_validation_runs_before_any_query() {
@@ -522,6 +667,11 @@ where
     .into_owned()
 }
 
+/// 同一二进制内的用例默认并行运行，而 [`cleanup`] 按 `cstream_` 前缀清理：先
+/// 结束的 DB 用例会把另一个 DB 用例正在使用的数据一并删掉（CI 的 DB
+/// integration job 上实际发生过）。两个 DB 用例共用这把锁串行执行。
+static DB_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn test_db() -> Option<sea_orm::DatabaseConnection> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
@@ -673,6 +823,7 @@ async fn area_marker_link_write_paths_against_db() {
     let Some(db) = test_db().await else {
         return;
     };
+    let _serial = DB_TEST_SERIAL.lock().await;
     ensure_tables(&db).await.expect("ensure tables");
     cleanup(&db).await.expect("cleanup leftovers");
 
@@ -1012,33 +1163,24 @@ async fn area_marker_link_write_paths_against_db() {
             .is_empty()
     );
 
+    // Java `listMarkerById` inner-joins `valid_id_list`：没有任何存活且可见的
+    // 物品关联的点位不会被返回。m2 以 `itemList: null` 创建（不触发 Java 的
+    // NPE 500，属有意不复刻），此刻因此查不到——只回来 m1；m2 关联物品后再断言。
     let loaded = load_markers(&map, &admin, vec![m1, m2]).await;
     let vos = loaded.data.expect("markers");
-    assert_eq!(vos.len(), 2);
+    assert_eq!(vos.len(), 1, "m2 has no item link yet");
+    let vo1 = &vos[0];
+    assert_eq!(vo1.id, m1);
     assert_eq!(loaded.users[user_key.as_str()]["username"], json!(run));
-    let vo1 = vos.iter().find(|v| v.id == m1).expect("m1");
-    let vo2 = vos.iter().find(|v| v.id == m2).expect("m2");
     assert_eq!(
         vo1.marker_creator_id, user_id,
         "markerCreatorId is the caller (Java fix)"
     );
     assert_eq!(
-        vo2.marker_creator_id, user_id,
-        "request markerCreatorId is ignored"
-    );
-    assert_eq!(
         (vo1.hidden_flag, vo1.position.as_str()),
         (HiddenFlag::Visible, "0,0")
     );
-    assert_eq!(
-        (vo2.hidden_flag, vo2.position.as_str()),
-        (HiddenFlag::Visible, "1,2")
-    );
     assert_eq!(vo1.item_list.len(), 1);
-    assert!(
-        vo2.item_list.is_empty(),
-        "itemList: null is an empty list, not a 500"
-    );
     let v1_version = vo1.version;
 
     // 按地区 / 物品检索点位 ID（searchMarkerId）：经 marker_item_link 映射，
@@ -1084,6 +1226,10 @@ async fn area_marker_link_write_paths_against_db() {
     assert_eq!(
         vo2.position, "1,2",
         "missing position keeps the stored value"
+    );
+    assert_eq!(
+        vo2.marker_creator_id, user_id,
+        "request markerCreatorId is ignored on create"
     );
     assert!(vo2.version > v1_version);
     assert_eq!(vo2.item_list[0].count, 2);
@@ -1223,4 +1369,141 @@ async fn area_marker_link_write_paths_against_db() {
         .await
         .expect("count leftover items");
     assert_eq!(leftover_items, 0, "no cstream items left behind");
+}
+
+#[tokio::test]
+async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+
+    let run = format!(
+        "cstream_lbid_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("list_byid_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+    let visitor = stub_auth(user_id, SystemUserRole::Visitor);
+
+    let area_vis = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_a_vis"), "code": format!("CSTREAM_AV_{run}"), "hiddenFlag": 0}),
+    )
+    .await;
+    let area_beta = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_a_beta"), "code": format!("CSTREAM_AB_{run}"), "hiddenFlag": 2}),
+    )
+    .await;
+
+    let seed_item = |area_id: i64, name: String| {
+        let db = db.clone();
+        async move {
+            item_model::Entity::insert(item_model::ActiveModel {
+                version: Set(1),
+                id: NotSet,
+                create_time: Set(now),
+                update_time: Set(Some(now)),
+                creator_id: Set(Some(user_id)),
+                updater_id: Set(Some(user_id)),
+                del_flag: Set(false),
+                name: Set(name),
+                area_id: Set(area_id),
+                default_refresh_time: Set(0),
+                default_content: Set(None),
+                default_count: Set(1),
+                icon_id: Set(0),
+                icon_style_type: Set(_utils::types::IconStyleType::Default),
+                hidden_flag: Set(HiddenFlag::Visible),
+                sort_index: Set(0),
+                special_flag: Set(Some(0)),
+            })
+            .exec(&db)
+            .await
+            .expect("seed item")
+            .last_insert_id
+        }
+    };
+    let item_live = seed_item(area_vis, format!("{run}_i_live")).await;
+    let item_del = seed_item(area_vis, format!("{run}_i_del")).await;
+    let item_beta_area = seed_item(area_beta, format!("{run}_i_ba")).await;
+
+    let m_live = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_live, "count": 1}]}),
+    )
+    .await;
+    let m_del_item = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_del, "count": 1}]}),
+    )
+    .await;
+    let m_hidden_area = add_marker(
+        &map,
+        &admin,
+        json!({"itemList": [{"itemId": item_beta_area, "count": 1}]}),
+    )
+    .await;
+
+    // 软删 item_del（对应 Java 场景 bi.cross.delete-item-clears-marker）
+    item_model::Entity::update_many()
+        .col_expr(
+            item_model::Column::DelFlag,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(item_model::Column::Id.eq(item_del))
+        .exec(&db)
+        .await
+        .expect("soft-delete item");
+
+    // Visitor 仅能看到 hiddenFlag = Visible(0) 的 item/area
+    let got_visitor = load_markers(&map, &visitor, vec![m_live, m_del_item, m_hidden_area])
+        .await
+        .data
+        .expect("markers for visitor");
+    let got_visitor_ids: Vec<i64> = got_visitor.iter().map(|m| m.id).collect();
+    assert_eq!(got_visitor_ids, vec![m_live]);
+
+    // Admin 可见 Beta(2) 地区，但依然看不到已软删物品关联的点位
+    let got_admin = load_markers(&map, &admin, vec![m_live, m_del_item, m_hidden_area])
+        .await
+        .data
+        .expect("markers for admin");
+    let got_admin_ids = sorted(got_admin.iter().map(|m| m.id).collect());
+    assert_eq!(got_admin_ids, sorted(vec![m_live, m_hidden_area]));
+
+    cleanup(&db).await.expect("cleanup cstream rows");
 }

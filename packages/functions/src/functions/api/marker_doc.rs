@@ -867,7 +867,6 @@ mod tests {
             update_time: None,
             creator_id: Some(7),
             updater_id: None,
-            del_flag: false,
             marker_stamp: None,
             marker_title: title.map(str::to_string),
             position: "123.4,56.7".into(),
@@ -882,7 +881,6 @@ mod tests {
             item_list: vec![_utils::models::marker::MarkerItemLinkVo {
                 item_id: 42,
                 count: 2,
-                icon_tag: None,
                 icon_id: 9,
             }],
             linkage_id: Some("g1".into()),
@@ -961,7 +959,6 @@ mod tests {
         let link = _utils::models::marker::MarkerItemLinkVo {
             item_id: 42,
             count: 2,
-            icon_tag: None,
             icon_id: 9,
         };
         // {item_id:42, icon_id:9, count:2}：08 2a | 10 09 | 50 02。

@@ -17,6 +17,17 @@ use _database::DatabaseConnectionMap;
 use _utils::{errors::DomainError, jwt::AuthInfo, models::wrapper::CommonResponse};
 use serde::{Deserialize, Serialize};
 
+/// 资源查询 / 上传返回值 VO（对齐 Java `ResourceUploadVo`：`filePath` 与
+/// `fileUrl` 两个字符串字段默认均为空串 `""`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceUploadVo {
+    /// 文件路径
+    pub file_path: String,
+    /// 文件地址
+    pub file_url: String,
+}
+
 /// A file that passed the router's content-type/size gates and is ready to
 /// be stored in MinIO.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,8 +69,9 @@ fn public_url(public_base: &str, bucket: &str, key: &str) -> String {
 
 /// `GET /res/get?filePath=...`（Java `ResourceService.getResource`）：
 /// 查询对象存储中同路径资源是否已存在；存在则返回其公开访问 URL，
-/// 不存在返回空对象（前端 `getOrUploadImage` 以 `data.fileUrl` 判定，
-/// 空对象即「未命中 → 走上传」）。
+/// 不存在（或未提供合法路径）返回空串 VO `{"filePath": "", "fileUrl": ""}`
+/// （对齐 Java `ResourceUploadVo` 默认值；前端 `getOrUploadImage` 以
+/// `data.fileUrl` 判定，空串即「未命中 → 走上传」）。
 ///
 /// 前端把该端点用作**去重上传**的第一跳：命中则直接复用 URL，未命中才
 /// `PUT /res/upload/image`。请求失败时前端自动降级为直接上传，因此
@@ -67,14 +79,14 @@ fn public_url(public_base: &str, bucket: &str, key: &str) -> String {
 pub async fn do_get(
     db: &DatabaseConnectionMap,
     file_path: Option<String>,
-) -> Result<CommonResponse<serde_json::Value>> {
+) -> Result<CommonResponse<ResourceUploadVo>> {
     let Some(raw_path) = file_path else {
-        return Ok(CommonResponse::new(Ok(serde_json::json!({}))));
+        return Ok(CommonResponse::new(Ok(ResourceUploadVo::default())));
     };
     let Some(key) = sanitize_object_key(&raw_path) else {
         // 非法路径按「不存在」处理（Java 无此分支；Rust 侧路径校验的
         // 只读镜像——不把非法键回显给客户端）。
-        return Ok(CommonResponse::new(Ok(serde_json::json!({}))));
+        return Ok(CommonResponse::new(Ok(ResourceUploadVo::default())));
     };
     let client = db.minio_conn.clone().ok_or_else(|| {
         DomainError::Business(
@@ -94,12 +106,12 @@ pub async fn do_get(
     let exists = stat_build_send(stat).await?;
 
     let body = if exists {
-        serde_json::json!({
-            "filePath": key,
-            "fileUrl": super::rewrite_image_url(&public_url(&public_base, "images", &key)),
-        })
+        ResourceUploadVo {
+            file_url: super::rewrite_image_url(&public_url(&public_base, "images", &key)),
+            file_path: key,
+        }
     } else {
-        serde_json::json!({})
+        ResourceUploadVo::default()
     };
     Ok(CommonResponse::new(Ok(body)))
 }
@@ -141,9 +153,8 @@ async fn stat_build_send(stat: minio::s3::builders::StatObjectBldr) -> anyhow::R
 
 /// Store uploaded images in MinIO and return their public URLs.
 ///
-/// Returns `{"filePath": ..., "fileUrl": ...}` for the first uploaded file
-/// (对齐前端 `ResourceUploadVo` 契约：`filePath` 透传请求里的文本字段，
-/// 缺省时回退为 `fileUrl`）。
+/// Returns [`ResourceUploadVo`] (`{"filePath": ..., "fileUrl": ...}`) for the
+/// first uploaded file (对齐 Java `ResourceUploadVo` 契约).
 ///
 /// Fails explicitly when MinIO is not configured — a silent success would
 /// drop the upload on the floor and return a URL that doesn't exist.
@@ -152,7 +163,7 @@ pub async fn do_upload_image(
     auth: AuthInfo,
     payload: Vec<UploadedFile>,
     file_path: Option<String>,
-) -> Result<CommonResponse<serde_json::Value>> {
+) -> Result<CommonResponse<ResourceUploadVo>> {
     auth.require_non_anonymous()?;
 
     // 配置缺失属内部故障而非业务文案，保持 anyhow（router 层兜底原文返回）。
@@ -214,8 +225,20 @@ pub async fn do_upload_image(
         .context("upload to MinIO failed")?;
 
     let file_url = super::rewrite_image_url(&public_url(&public_base, "images", &key));
-    Ok(CommonResponse::new(Ok(serde_json::json!({
-        "filePath": key,
-        "fileUrl": file_url,
-    }))))
+    Ok(CommonResponse::new(Ok(ResourceUploadVo {
+        file_path: key,
+        file_url,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Java `ResourceUploadVo`：固定含 `filePath` / `fileUrl` 两键，默认值均为 `""`。
+    #[test]
+    fn resource_upload_vo_default_has_empty_strings() {
+        let wire = serde_json::to_value(ResourceUploadVo::default()).expect("serialize vo");
+        assert_eq!(wire, serde_json::json!({"filePath": "", "fileUrl": ""}));
+    }
 }

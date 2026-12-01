@@ -193,7 +193,7 @@ fn login_log_row() -> _database::models::system::sys_action_log::Model {
         user_id: Some(42),
         ipv4: Some("127.0.0.1".into()),
         device_id: String::new(),
-        action: _utils::types::SystemActionLogAction::Login,
+        action: "LOGIN".into(),
         is_error: false,
         extra_data: None,
     }

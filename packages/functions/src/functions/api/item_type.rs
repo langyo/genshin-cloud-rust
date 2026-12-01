@@ -270,7 +270,6 @@ pub async fn do_get_list(
     let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
 
     let total = query.clone().count(db).await?;
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     let mut items = query.limit(size).offset(offset).all(db).await?;
     // Java ItemTypeService.listItemType：取到当页记录后按 sortIndex 降序排
     // （内存排序，发生在分页之后，不改变分页结果）。
@@ -291,7 +290,6 @@ pub async fn do_get_list(
             creator_id: i.creator_id,
             updater_id: i.updater_id,
             name: i.name,
-            icon_tag: Some(icon_tag_map.get(&i.icon_id).cloned().unwrap_or_default()),
             icon_id: i.icon_id,
             content: i.content,
             parent_id: i.parent_id,
@@ -313,7 +311,6 @@ pub async fn do_get_list_all(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
 ) -> Result<CommonResponse<ItemTypeAllResponse>> {
-    let icon_tag_map = super::icon::icon_tag_map(&db.pg_conn).await?;
     // 可见性：list_all 与 list 同口径过滤。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     let items = item_type_model::Entity::find_safety()
@@ -334,7 +331,6 @@ pub async fn do_get_list_all(
             creator_id: i.creator_id,
             updater_id: i.updater_id,
             name: i.name,
-            icon_tag: Some(icon_tag_map.get(&i.icon_id).cloned().unwrap_or_default()),
             icon_id: i.icon_id,
             content: i.content,
             parent_id: i.parent_id,

@@ -23,26 +23,32 @@ use serde_json::json;
 use _database::{
     DatabaseConnectionMap,
     models::{
-        area::item_area_public,
+        area::{area as area_model, item_area_public},
         common::{history as history_model, notice as notice_model},
         icon::{icon as icon_model, icon_type as icon_type_model, icon_type_link},
-        item::{item as item_model, item_type_link},
-        marker::marker_item_link,
-        system::{sys_user, sys_user_invitation},
+        item::{item as item_model, item_type as item_type_model, item_type_link},
+        marker::{marker as marker_model, marker_item_link, marker_linkage},
+        system::{sys_action_log, sys_user, sys_user_device, sys_user_invitation},
     },
 };
 use _functions::functions::{
-    api::{history::do_get_list as history_list, icon, icon_type, item, item_common, notice},
-    system::{invitation, user},
+    api::{
+        area, history::do_get_list as history_list, icon, icon_type, item, item_common, item_type,
+        marker, marker_link, notice, res,
+    },
+    system::{action_log, device, invitation, user},
 };
 use _utils::{
     jwt::AuthInfo,
     models::{
-        HistoryListRequest, IconListRequest, IconTypeListRequest, ItemFilterRequest, ItemSort,
-        Pagination, SysUserVO,
+        AreaListRequest, HistoryListRequest, IconListRequest, IconTypeListRequest,
+        ItemFilterRequest, ItemSort, ItemTypeListRequest, MarkerLinkListRequest, Pagination,
+        SysUserVO,
         notice::{NoticeListRequest, NoticeSort},
     },
-    types::{HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole},
+    types::{
+        HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole, UserSort,
+    },
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -155,6 +161,102 @@ const JAVA_SYS_USER_INVITATION_VO: [&str; 11] = [
     "username",
     "version",
 ];
+const JAVA_AREA_VO: [&str; 15] = [
+    "code",
+    "content",
+    "createTime",
+    "creatorId",
+    "hiddenFlag",
+    "iconId",
+    "id",
+    "isFinal",
+    "name",
+    "parentId",
+    "sortIndex",
+    "specialFlag",
+    "updateTime",
+    "updaterId",
+    "version",
+];
+const JAVA_ITEM_TYPE_VO: [&str; 13] = [
+    "content",
+    "createTime",
+    "creatorId",
+    "hiddenFlag",
+    "iconId",
+    "id",
+    "isFinal",
+    "name",
+    "parentId",
+    "sortIndex",
+    "updateTime",
+    "updaterId",
+    "version",
+];
+const JAVA_MARKER_VO: [&str; 19] = [
+    "content",
+    "createTime",
+    "creatorId",
+    "extra",
+    "hiddenFlag",
+    "id",
+    "itemList",
+    "linkageId",
+    "markerCreatorId",
+    "markerStamp",
+    "markerTitle",
+    "picture",
+    "pictureCreatorId",
+    "position",
+    "refreshTime",
+    "updateTime",
+    "updaterId",
+    "version",
+    "videoPath",
+];
+const JAVA_MARKER_ITEM_LINK_VO: [&str; 3] = ["count", "iconId", "itemId"];
+const JAVA_MARKER_LINKAGE_VO: [&str; 11] = [
+    "extra",
+    "fromId",
+    "groupId",
+    "id",
+    "linkAction",
+    "linkReverse",
+    "path",
+    "toId",
+    "updateTime",
+    "updaterId",
+    "version",
+];
+const JAVA_SYS_ACTION_LOG_VO: [&str; 12] = [
+    "action",
+    "createTime",
+    "creatorId",
+    "deviceId",
+    "extraData",
+    "id",
+    "ipv4",
+    "isError",
+    "updateTime",
+    "updaterId",
+    "userId",
+    "version",
+];
+const JAVA_SYS_USER_DEVICE_VO: [&str; 12] = [
+    "createTime",
+    "creatorId",
+    "deviceId",
+    "id",
+    "ipRegion",
+    "ipv4",
+    "lastLoginTime",
+    "status",
+    "updateTime",
+    "updaterId",
+    "userId",
+    "version",
+];
+const JAVA_IP_REGION_VO: [&str; 6] = ["city", "country", "isUnknown", "isp", "province", "region"];
 
 fn ts(minute: u32) -> chrono::NaiveDateTime {
     chrono::NaiveDateTime::parse_from_str(
@@ -1348,4 +1450,696 @@ async fn invitation_list_attaches_creator_and_updater_users() {
     assert_eq!(wire["data"]["record"][0]["updaterId"], 16);
     assert_eq!(keys_sorted(&wire["users"]), ["1", "16", "201"]);
     assert_small_user(&wire, 1, Some("创始人"));
+}
+
+/// Java `updateInvitation` 新建邀请时以 `new SysUserInvitation()` 落库，其 code 为
+/// null，`createInviteCode` 一律签发 `sign1-sign2-uuid`：请求里自带的 code 不参与，
+/// 响应回的是签名码；只有 `(code, username)` 命中既有行时才保留请求里的 code。
+#[tokio::test]
+async fn invitation_create_ignores_request_code_and_issues_a_signed_one() {
+    fn has_java_shape(code: &str) -> bool {
+        let mut chunks = code.splitn(3, '-');
+        let (Some(sign1), Some(sign2), Some(uuid)) = (chunks.next(), chunks.next(), chunks.next())
+        else {
+            return false;
+        };
+        sign1.len() == 6
+            && sign2.len() == 8
+            && sign1
+                .bytes()
+                .chain(sign2.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+            && uuid.len() == 36
+            && [8, 13, 18, 23]
+                .iter()
+                .all(|&at| uuid.as_bytes()[at] == b'-')
+    }
+    let admin = auth(1, SystemUserRole::Admin);
+
+    // 新建：用户不存在、(code, username) 未命中、同名邀请不存在 → INSERT
+    //（Postgres 的 INSERT ... RETURNING 在 mock 库里按查询取结果；主键列是 bigint）
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([Vec::<sys_user_invitation::Model>::new()])
+        .append_query_results([Vec::<sys_user_invitation::Model>::new()])
+        .append_query_results([[BTreeMap::from([(
+            "id".to_string(),
+            sea_orm::Value::BigInt(Some(9)),
+        )])]]);
+    let db = db_map(mock);
+    let resp = invitation::do_update(
+        &db,
+        admin.clone(),
+        Some("WELCOME2026".into()),
+        Some("invitee".into()),
+        Some(4),
+        None,
+        vec![],
+    )
+    .await
+    .expect("create invitation");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    let code = wire["data"]["code"].as_str().expect("code is a string");
+    assert_ne!(code, "WELCOME2026", "the request code must be ignored");
+    assert!(
+        has_java_shape(code),
+        "{code} must look like sign1-sign2-uuid"
+    );
+    assert_eq!(wire["data"]["username"], "invitee");
+    let sql = sql_log(db);
+    let insert = sql
+        .iter()
+        .find(|s| s.starts_with("INSERT"))
+        .expect("one insert");
+    assert!(insert.contains(code), "{insert}");
+    assert!(!insert.contains("WELCOME2026"), "{insert}");
+
+    // 更新：(code, username) 命中既有行 → 保留请求里的 code（UPDATE ... RETURNING
+    // 同样按查询取结果，回的是更新后的那一行）
+    let mut existing = invitation_row(5, Some(1), None);
+    existing.code = "WELCOME2026".into();
+    existing.username = "invitee".into();
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[existing.clone()]])
+        .append_query_results([[existing]]);
+    let db = db_map(mock);
+    let resp = invitation::do_update(
+        &db,
+        admin,
+        Some("WELCOME2026".into()),
+        Some("invitee".into()),
+        Some(4),
+        None,
+        vec![],
+    )
+    .await
+    .expect("update invitation");
+    let kept = resp.data.expect("small vo").code;
+    assert_eq!(kept, "WELCOME2026");
+    assert!(
+        sql_log(db).iter().all(|s| !s.starts_with("INSERT")),
+        "the update path must not insert"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VO parity: area / item_type / marker / marker_link / action_log / device / res
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn area_row(id: i64, creator_id: Option<i64>, updater_id: Option<i64>) -> area_model::Model {
+    area_model::Model {
+        version: 2,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id,
+        updater_id,
+        del_flag: false,
+        name: format!("area-{id}"),
+        code: Some(format!("A:{id}")),
+        content: Some(String::new()),
+        icon_id: 9,
+        parent_id: -1,
+        is_final: true,
+        hidden_flag: HiddenFlag::Visible,
+        sort_index: 10,
+        special_flag: 0,
+    }
+}
+
+fn item_type_row(
+    id: i64,
+    creator_id: Option<i64>,
+    updater_id: Option<i64>,
+) -> item_type_model::Model {
+    item_type_model::Model {
+        version: 1,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id,
+        updater_id,
+        del_flag: false,
+        icon_id: 9,
+        name: format!("type-{id}"),
+        content: None,
+        parent_id: -1,
+        is_final: true,
+        hidden_flag: HiddenFlag::Visible,
+        sort_index: 5,
+    }
+}
+
+fn marker_row(id: i64, creator_id: Option<i64>, updater_id: Option<i64>) -> marker_model::Model {
+    marker_model::Model {
+        version: 4,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id,
+        updater_id,
+        del_flag: false,
+        marker_stamp: Some(String::new()),
+        marker_title: Some(format!("marker-{id}")),
+        position: "10.5,-20.25".into(),
+        content: Some("note".into()),
+        picture: None,
+        marker_creator_id: 1,
+        picture_creator_id: None,
+        video_path: None,
+        refresh_time: 0,
+        hidden_flag: HiddenFlag::Visible,
+        extra: None,
+    }
+}
+
+fn marker_item_link_row(id: i64, marker_id: i64, item_id: i64) -> marker_item_link::Model {
+    marker_item_link::Model {
+        version: 1,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id: None,
+        updater_id: None,
+        del_flag: false,
+        item_id,
+        marker_id,
+        count: 3,
+    }
+}
+
+fn marker_linkage_row(
+    id: i64,
+    from_id: i64,
+    to_id: i64,
+    extra: Option<serde_json::Value>,
+) -> marker_linkage::Model {
+    marker_linkage::Model {
+        version: 1,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id: Some(99),
+        updater_id: Some(16),
+        del_flag: false,
+        group_id: "grp-1".into(),
+        from_id,
+        to_id,
+        link_action: Some("TRIGGER".into()),
+        link_reverse: false,
+        path: Some(json!([])),
+        extra,
+    }
+}
+
+fn action_log_row(
+    id: i64,
+    creator_id: Option<i64>,
+    updater_id: Option<i64>,
+) -> sys_action_log::Model {
+    sys_action_log::Model {
+        version: 3,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id,
+        updater_id,
+        del_flag: false,
+        user_id: Some(7),
+        ipv4: Some("203.0.113.10".into()),
+        device_id: "Mozilla/5.0".into(),
+        // 列是自由字符串（Java `String action`）：这里特意用共享库里其它系统
+        // 写入的动作名，断言列表不再按枚举解码、整页失败。
+        action: "DSP_ISSUE".into(),
+        is_error: false,
+        extra_data: None,
+    }
+}
+
+fn device_row(id: i64, creator_id: Option<i64>, updater_id: Option<i64>) -> sys_user_device::Model {
+    sys_user_device::Model {
+        version: 2,
+        id,
+        create_time: ts(2),
+        update_time: Some(ts(3)),
+        creator_id,
+        updater_id,
+        del_flag: false,
+        user_id: Some(7),
+        device_id: "Mozilla/5.0".into(),
+        ipv4: Some("203.0.113.10".into()),
+        status: 1,
+        last_login_time: Some(ts(4)),
+    }
+}
+
+/// Java `AreaVo`：15 个字段（不含 `iconTag`）；列表与单个查询不再扫描 `tag` 表，
+/// 且继续填充 `users`。
+#[tokio::test]
+async fn area_list_and_get_match_java_vo_without_icon_tag() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[area_row(10, Some(1), Some(16))]])
+        .append_query_results([[
+            user_row(1, Some("创始人"), false),
+            user_row(16, None, false),
+        ]]);
+    let db = db_map(mock);
+
+    let resp = area::do_list(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        AreaListRequest {
+            is_traverse: None,
+            parent_id: None,
+            hidden_flag: None,
+        },
+    )
+    .await
+    .expect("area list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(keys_sorted(&wire["data"][0]), java_keys(JAVA_AREA_VO));
+    assert_eq!(keys_sorted(&wire["users"]), ["1", "16"]);
+    let sql = sql_log(db);
+    assert_eq!(sql.len(), 2, "areas + users (no tag scan): {sql:?}");
+    assert!(!sql.iter().any(|s| s.contains(r#""tag""#)), "{sql:?}");
+
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[area_row(10, Some(1), None)]])
+        .append_query_results([[user_row(1, Some("创始人"), false)]]);
+    let db = db_map(mock);
+    let resp = area::do_get(&db, auth(7, SystemUserRole::MapManager), 10)
+        .await
+        .expect("area get");
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_eq!(keys_sorted(&wire["data"]), java_keys(JAVA_AREA_VO));
+    assert_eq!(keys_sorted(&wire["users"]), ["1"]);
+    let sql = sql_log(db);
+    assert_eq!(sql.len(), 2, "area + users (no tag scan): {sql:?}");
+}
+
+/// Java `ItemTypeVo`：13 个字段（不含 `iconTag`）；分页与全量列表均不再扫描 `tag`
+/// 表，且填充 `users`。
+#[tokio::test]
+async fn item_type_list_and_all_match_java_vo_without_icon_tag() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(1)]])
+        .append_query_results([[item_type_row(1, Some(1), Some(16))]])
+        .append_query_results([[
+            user_row(1, Some("创始人"), false),
+            user_row(16, None, false),
+        ]]);
+    let db = db_map(mock);
+
+    let resp = item_type::do_get_list(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        true,
+        ItemTypeListRequest {
+            type_id_list: Some(vec![-1]),
+            page: Pagination {
+                current: None,
+                size: None,
+            },
+        },
+    )
+    .await
+    .expect("item type list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(
+        keys_sorted(&wire["data"]["record"][0]),
+        java_keys(JAVA_ITEM_TYPE_VO)
+    );
+    assert_eq!(keys_sorted(&wire["users"]), ["1", "16"]);
+    let sql = sql_log(db);
+    assert_eq!(sql.len(), 3, "count + page + users (no tag scan): {sql:?}");
+    assert!(!sql.iter().any(|s| s.contains(r#""tag""#)), "{sql:?}");
+
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[item_type_row(1, Some(1), None)]])
+        .append_query_results([[user_row(1, Some("创始人"), false)]]);
+    let db = db_map(mock);
+    let resp = item_type::do_get_list_all(&db, auth(7, SystemUserRole::MapManager))
+        .await
+        .expect("item type all");
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_eq!(keys_sorted(&wire["data"][0]), java_keys(JAVA_ITEM_TYPE_VO));
+    assert_eq!(keys_sorted(&wire["users"]), ["1"]);
+    let sql = sql_log(db);
+    assert_eq!(sql.len(), 2, "items + users (no tag scan): {sql:?}");
+}
+
+/// Java `MarkerVo`（19 键，无 `delFlag`）与 `MarkerItemLinkVo`（3 键，无 `iconTag`）；
+/// `marker_item_map` 不再扫描 `tag` 表。
+#[tokio::test]
+async fn marker_page_matches_java_vo_and_item_link_vo() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(1)]])
+        .append_query_results([[marker_row(100, Some(1), Some(16))]])
+        .append_query_results([[marker_item_link_row(1, 100, 50)]])
+        .append_query_results([[item_row(50, 1, None, None)]])
+        .append_query_results([Vec::<marker_linkage::Model>::new()])
+        .append_query_results([[
+            user_row(1, Some("创始人"), false),
+            user_row(16, None, false),
+        ]]);
+    let db = db_map(mock);
+
+    let resp = marker::do_get_page(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        Pagination {
+            current: Some(1),
+            size: Some(10),
+        },
+    )
+    .await
+    .expect("marker page");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    let rec = &wire["data"]["record"][0];
+    assert_eq!(keys_sorted(rec), java_keys(JAVA_MARKER_VO));
+    assert_eq!(
+        keys_sorted(&rec["itemList"][0]),
+        java_keys(JAVA_MARKER_ITEM_LINK_VO)
+    );
+    assert_eq!(keys_sorted(&wire["users"]), ["1", "16"]);
+    let sql = sql_log(db);
+    assert!(
+        !sql.iter().any(|s| s.contains(r#""tag""#)),
+        "marker_item_map no longer scans tag table: {sql:?}"
+    );
+    // 分页与计数都带 Java selectPageFilterByHiddenFlag 的 valid_id_list 联表
+    //（点位至少关联一条指向未删物品及其未删地区的链接），与 list_byid 同口径。
+    let page_sql: Vec<&String> = sql
+        .iter()
+        .filter(|s| s.contains(r#"FROM "marker" WHERE"#))
+        .collect();
+    assert_eq!(page_sql.len(), 2, "count + page: {sql:?}");
+    for s in page_sql {
+        assert!(
+            s.contains(r#""marker_item_link""#)
+                && s.contains(r#"JOIN "item""#)
+                && s.contains(r#"JOIN "area""#)
+                && s.contains(r#""hidden_flag" IN"#),
+            "page SQL must carry the valid_id_list join: {s}"
+        );
+    }
+}
+
+/// Java `MarkerLinkageVo`：11 键（无 `creatorId`，含可空 `extra` —— 为空时显式输出
+/// `"extra": null`，非空时透传对象）。
+#[tokio::test]
+async fn marker_link_list_matches_java_vo_with_nullable_extra() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results([[
+        marker_linkage_row(1, 10, 20, None),
+        marker_linkage_row(2, 20, 30, Some(json!({"label": "portal"}))),
+    ]]);
+    let db = db_map(mock);
+
+    let resp = marker_link::do_get_list(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        MarkerLinkListRequest {
+            is_traverse: Some(true),
+            group_ids: None,
+        },
+    )
+    .await
+    .expect("marker link list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    let arr = wire["data"]["grp-1"].as_array().expect("group array");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(keys_sorted(&arr[0]), java_keys(JAVA_MARKER_LINKAGE_VO));
+    assert!(
+        arr[0].get("extra").is_some_and(serde_json::Value::is_null),
+        "missing extra must serialize as null"
+    );
+    assert_eq!(arr[1]["extra"], json!({"label": "portal"}));
+}
+
+/// Java `SysActionLogController.searchActionLog`：记录为 `SysActionLogVo` 全 12 键
+/// （含 `version`/`creatorId`/`updaterId`），`action` 按自由字符串原样输出（夹具
+/// 用的是共享库里其它系统写入的 `"DSP_ISSUE"`——按枚举解码会整页失败），且追加
+/// `users` 字典（创建者 ∪ 编辑者，含软删用户）。
+#[tokio::test]
+async fn action_log_list_carries_audit_fields_and_users() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(1)]])
+        .append_query_results([[action_log_row(1, Some(1), Some(201))]])
+        .append_query_results([[
+            user_row(1, Some("创始人"), false),
+            user_row(201, None, true),
+        ]]);
+    let db = db_map(mock);
+
+    let resp = action_log::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        None,
+        Some("LOGIN".into()),
+        None,
+        None,
+        None,
+        Some(vec!["updateTime-".into()]),
+        10,
+        1,
+    )
+    .await
+    .expect("action log list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(keys_sorted(&wire["data"]), ["record", "size", "total"]);
+    let rec = &wire["data"]["record"][0];
+    assert_eq!(keys_sorted(rec), java_keys(JAVA_SYS_ACTION_LOG_VO));
+    assert_eq!(rec["version"], 3);
+    assert_eq!(rec["creatorId"], 1);
+    assert_eq!(rec["updaterId"], 201);
+    assert_eq!(rec["action"], "DSP_ISSUE");
+    assert_eq!(keys_sorted(&wire["users"]), ["1", "201"]);
+    assert_small_user(&wire, 1, Some("创始人"));
+    assert_small_user(&wire, 201, None);
+
+    let sql = sql_log(db);
+    assert!(
+        sql[0].contains(r#""sys_action_log"."action" = 'LOGIN'"#),
+        "{}",
+        sql[0]
+    );
+    assert!(
+        sql[1].contains(r#"ORDER BY "sys_action_log"."update_time" DESC"#),
+        "{}",
+        sql[1]
+    );
+}
+
+/// Java `SysActionLogSearchVo.action` 是自由 `String`：未知动作（如 `"5"` / `"UNKNOWN"`）
+/// 走正常等值查询并返回标准 `PageListVo`（不含自造的 `note` 字段）；空白串不过滤。
+#[tokio::test]
+async fn action_log_unknown_and_blank_action_filters_match_java() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([Vec::<sys_action_log::Model>::new()]);
+    let db = db_map(mock);
+
+    let resp = action_log::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        None,
+        Some("5".into()),
+        None,
+        None,
+        None,
+        None,
+        10,
+        1,
+    )
+    .await
+    .expect("unknown action returns empty page");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(keys_sorted(&wire["data"]), ["record", "size", "total"]);
+    assert_eq!(wire["data"], json!({"total": 0, "size": 10, "record": []}));
+    assert_eq!(wire["users"], json!({}));
+    let sql = sql_log(db);
+    assert!(
+        sql[0].contains(r#""sys_action_log"."action" = '5'"#),
+        "{}",
+        sql[0]
+    );
+
+    // 空白串不附加 action 过滤（Java StrUtil.isNotBlank）
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([Vec::<sys_action_log::Model>::new()]);
+    let db = db_map(mock);
+    action_log::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        None,
+        Some("   ".into()),
+        None,
+        None,
+        None,
+        None,
+        10,
+        1,
+    )
+    .await
+    .expect("blank action");
+    let sql = sql_log(db);
+    assert!(
+        !sql[0].contains(r#""sys_action_log"."action" ="#),
+        "blank action must not emit filter: {}",
+        sql[0]
+    );
+}
+
+/// Java `SysUserDeviceVo`：全 12 键（含 `version`/`creatorId`/`updaterId`/`ipRegion`），
+/// `ipRegion` 为 6 键 `ClientUtils.Region`（未配置 xdb 时为未知回退），不追加 `users`。
+#[tokio::test]
+async fn device_list_carries_audit_fields_and_ip_region() {
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(1)]])
+        .append_query_results([[device_row(5, Some(1), Some(16))]]);
+    let db = db_map(mock);
+
+    let resp = device::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        Some(7),
+        None,
+        None,
+        None,
+        None,
+        10,
+        1,
+    )
+    .await
+    .expect("device list");
+
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(wire["users"], json!({}));
+    let rec = &wire["data"]["record"][0];
+    assert_eq!(keys_sorted(rec), java_keys(JAVA_SYS_USER_DEVICE_VO));
+    assert_eq!(rec["version"], 2);
+    assert_eq!(rec["creatorId"], 1);
+    assert_eq!(rec["updaterId"], 16);
+    assert_eq!(keys_sorted(&rec["ipRegion"]), java_keys(JAVA_IP_REGION_VO));
+    assert_eq!(
+        rec["ipRegion"],
+        json!({
+            "isUnknown": true,
+            "country": "未知",
+            "region": "",
+            "province": "",
+            "city": "",
+            "isp": "",
+        })
+    );
+}
+
+/// Java `SysUserDao.searchPage`：nickname / username 均为子串模糊匹配（转义 `%` / `_`），
+/// 空白值不过滤；`roleIds` 为 `None` 或 `[]` 均不过滤，非空时走 `IN`；排序不受影响。
+#[tokio::test]
+async fn user_list_filters_use_escaped_substring_like_and_ignore_empty_role_ids() {
+    // 1. nickname / username 含通配符 + 非空 roleIds + 排序
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([Vec::<sys_user::Model>::new()]);
+    let db = db_map(mock);
+    user::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        Pagination {
+            current: Some(1),
+            size: Some(10),
+        },
+        Some("100%_nick".into()),
+        Some(vec![SystemUserRole::Admin, SystemUserRole::MapManager]),
+        Some(vec![UserSort::NicknameReverse, UserSort::Id]),
+        Some("adm_in%1".into()),
+    )
+    .await
+    .expect("filtered user list");
+    let sql = sql_log(db);
+    assert!(
+        sql[1].contains(r#""sys_user"."nickname" LIKE E'%100\\%\\_nick%'"#),
+        "nickname must be escaped substring LIKE: {}",
+        sql[1]
+    );
+    assert!(
+        sql[1].contains(r#""sys_user"."username" LIKE E'%adm\\_in\\%1%'"#),
+        "username must be escaped substring LIKE: {}",
+        sql[1]
+    );
+    assert!(
+        sql[1].contains(r#""sys_user"."role_id" IN (0, 1)"#),
+        "non-empty roleIds must emit IN: {}",
+        sql[1]
+    );
+    assert!(
+        sql[1].contains(r#"ORDER BY "sys_user"."nickname" DESC, "sys_user"."id" ASC"#),
+        "sorting must still apply after filters: {}",
+        sql[1]
+    );
+
+    // 2. roleIds: [] / None 以及空白 nickname / username 均不产生对应 WHERE 谓词
+    for role_ids in [None, Some(vec![])] {
+        let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(0)]])
+            .append_query_results([Vec::<sys_user::Model>::new()]);
+        let db = db_map(mock);
+        user::do_list(
+            &db,
+            auth(1, SystemUserRole::Admin),
+            Pagination {
+                current: Some(1),
+                size: Some(10),
+            },
+            Some("   ".into()),
+            role_ids,
+            Some(vec![UserSort::CreateTimeReverse]),
+            Some(String::new()),
+        )
+        .await
+        .expect("unfiltered user list");
+        let sql = sql_log(db);
+        let where_clause = sql[1].split_once(" WHERE ").expect("WHERE clause").1;
+        assert!(
+            !where_clause.contains("LIKE") && !where_clause.contains("role_id"),
+            "blank name filters and empty/null roleIds must not filter: {}",
+            sql[1]
+        );
+        assert!(
+            sql[1].contains(r#"ORDER BY "sys_user"."create_time" DESC"#),
+            "{}",
+            sql[1]
+        );
+    }
+}
+
+/// Java `ResourceService.getResource`：未命中 / 未提供路径 / 非法路径均返回含两个空串的
+/// `ResourceUploadVo`（`{"filePath": "", "fileUrl": ""}`），不再返回空对象 `{}`。
+#[tokio::test]
+async fn res_get_unresolved_returns_empty_string_resource_upload_vo() {
+    let db = db_map(sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres));
+    for path in [None, Some(String::new()), Some("../secret.png".into())] {
+        let resp = res::do_get(&db, path).await.expect("res do_get");
+        let wire = serde_json::to_value(&resp).expect("serialize envelope");
+        assert_success_envelope(&wire);
+        assert_eq!(wire["data"], json!({"filePath": "", "fileUrl": ""}));
+        assert_eq!(keys_sorted(&wire["data"]), ["filePath", "fileUrl"]);
+    }
 }

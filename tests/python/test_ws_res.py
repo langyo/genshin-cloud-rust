@@ -100,9 +100,9 @@ async def ws_run():
             "position": "1.0,1.0", "refreshTime": 0, "videoPath": None})
         mid = pr["data"]["id"] if isinstance(pr.get("data"), dict) else pr["data"]
 
-        # 缓存失效广播：DELETE /api/cache/marker 走**非节流**的 ws_broadcast（事件
-        # 名 MarkerBinaryPurged）——debounce 版本对 30s 内的重复事件只发首条，
-        # 跨套件运行时可能已被前一套件抢占窗口，改用确定性通道断言。
+        # 缓存失效广播：DELETE /api/cache/marker → MarkerBinaryPurged，与 Java
+        # 一致经 30s 尾沿去抖（同一事件 30s 内的重复调用合并为末次调用后
+        # 30s 的一条）——下方 45s 收集窗口覆盖整个去抖窗口。
         call("DELETE", "/api/cache/marker", token=admin)
 
         # notice write -> NoticeAdded (admin)

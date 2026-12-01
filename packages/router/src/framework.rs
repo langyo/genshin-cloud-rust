@@ -5,8 +5,10 @@
 //! 表达的部分，均由 [`crate::routes::router`] 或 [`crate::routes::service`] 挂载：
 //!
 //! - [`cache_headers`]：Spring Security 禁缓存三件套（`Cache-Control` /
-//!   `Pragma` / `Expires`）的整组判定（固定安全头由 `SetResponseHeaderLayer`
-//!   负责，见 router）；
+//!   `Pragma` / `Expires`）的整组判定；
+//! - [`xss_protection_header`]：`X-XSS-Protection` 按组件归属取值（网关自产
+//!   `1 ; mode=block`，api-core 产出 `1; mode=block`）；其余固定安全头由
+//!   `SetResponseHeaderLayer` 负责，见 router；
 //! - [`rewrite_framework_rejection`]：axum 提取器 / 方法路由的纯文本拒绝改写为
 //!   Spring Boot `BasicErrorController` 错误体（400 / 405 / 415，422 归并为 400）；
 //! - [`spring_error_response`] / [`spring_not_found_response`] /
@@ -159,11 +161,17 @@ pub fn gateway_not_found_response(path: &str) -> Response {
     gateway_error_response_with_message(StatusCode::NOT_FOUND, path, None)
 }
 
-/// Spring Security 5.3 `HeadersConfigurer` 默认安全响应头（`X-XSS-Protection`
-/// 保留 Spring Security 5.3 的字面量空格 `1 ; mode=block`）。
+/// Spring Security `HeadersConfigurer` 默认安全响应头。`X-XSS-Protection` 的
+/// 字面量随生成组件而异（双端实测）：网关自产响应写 `1 ; mode=block`（分号前有
+/// 空格），api-core 产出的响应（业务信封、Spring MVC 错误体、`/oauth/token`、
+/// 自动 OPTIONS）写 `1; mode=block`。其余三个头两端同值。
 pub(crate) const X_CONTENT_TYPE_OPTIONS_VALUE: HeaderValue = HeaderValue::from_static("nosniff");
 pub(crate) const X_FRAME_OPTIONS_VALUE: HeaderValue = HeaderValue::from_static("DENY");
+/// 网关自产响应的取值（鉴权 401/403、未路由 404、`/ws` 400、预检拒绝）。
 pub(crate) const X_XSS_PROTECTION_VALUE: HeaderValue = HeaderValue::from_static("1 ; mode=block");
+/// api-core 产出响应的取值（路由 handler、框架拒绝、api-core 404 等）。
+pub(crate) const X_XSS_PROTECTION_API_CORE_VALUE: HeaderValue =
+    HeaderValue::from_static("1; mode=block");
 pub(crate) const REFERRER_POLICY_VALUE: HeaderValue = HeaderValue::from_static("no-referrer");
 
 const SECURITY_HEADERS: [(header::HeaderName, HeaderValue); 4] = [
@@ -417,6 +425,11 @@ pub(crate) fn is_cors_preflight(method: &Method, headers: &HeaderMap) -> bool {
 /// 安全头 + 禁缓存三件套、无 `Date`（[`GatewayGenerated`] 标记）。拒绝构造复用
 /// [`crate::middlewares::missing_authorization_response`]，与普通鉴权拒绝的
 /// 401/403 分流完全同源。
+///
+/// 已知取舍：预检请求一律按「无凭据」口径分流，不解析它可能携带的
+/// `Authorization` 头——浏览器按 Fetch 规范不会在预检上带凭据，该差别只影响
+/// 合成探测（Java 对带无效令牌的预检回 `invalid_token`、带有效令牌的预检回
+/// 403 + `Vary`）。
 pub(crate) fn gateway_preflight_rejection(path: &str) -> Response {
     let mut response = crate::middlewares::missing_authorization_response(path);
     let status = response.status();
@@ -456,6 +469,9 @@ pub async fn date_header(request: Request, next: Next) -> Response {
 
 fn apply_date_header(response: &mut Response) {
     if response.extensions().get::<GatewayGenerated>().is_some()
+        // RFC 9110 §6.6.1：1xx 响应不得携带 `Date`（裸 WS 端点 `/ws/{userId}`
+        // 的 101 升级在 router() 之内，会经过本层）。
+        || response.status().is_informational()
         || response.headers().contains_key(header::DATE)
     {
         return;
@@ -466,6 +482,28 @@ fn apply_date_header(response: &mut Response) {
     if let Ok(value) = HeaderValue::from_str(&formatted) {
         response.headers_mut().insert(header::DATE, value);
     }
+}
+
+/// 路由响应的 `X-XSS-Protection`（overriding）：按组件归属取 Java 侧的字面量——
+/// 带 [`GatewayGenerated`] 标记的响应用网关值 [`X_XSS_PROTECTION_VALUE`]，其余
+/// （api-core 产出）用 [`X_XSS_PROTECTION_API_CORE_VALUE`]。挂在路由内的其余
+/// 安全头层同一位置；`/ws` 上下文层与服务级预检拒绝在 router() 之外，自行写
+/// 网关值。
+pub async fn xss_protection_header(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    apply_xss_protection_header(&mut response);
+    response
+}
+
+fn apply_xss_protection_header(response: &mut Response) {
+    let value = if response.extensions().get::<GatewayGenerated>().is_some() {
+        X_XSS_PROTECTION_VALUE
+    } else {
+        X_XSS_PROTECTION_API_CORE_VALUE
+    };
+    response
+        .headers_mut()
+        .insert(header::X_XSS_PROTECTION, value);
 }
 
 /// 判断状态码在 HTTP 语义下是否允许携带响应体（排除 1xx / 204 / 304）。
@@ -1099,6 +1137,48 @@ mod tests {
         assert_eq!(
             only_header(preset.headers(), "date"),
             Some("Tue, 01 Dec 2026 10:55:00 GMT")
+        );
+    }
+
+    /// `apply_date_header`：1xx 响应（裸 WS 端点 `/ws/{userId}` 的 101 升级在
+    /// router() 之内、会经过本层）不得补 `Date`（RFC 9110 §6.6.1，也与 Java 网关
+    /// 的 101 实测一致）。
+    #[test]
+    fn date_header_skips_informational_responses() {
+        let mut switching_protocols = plain(StatusCode::SWITCHING_PROTOCOLS, None);
+        apply_date_header(&mut switching_protocols);
+        assert!(
+            !switching_protocols.headers().contains_key(header::DATE),
+            "101 must carry no Date"
+        );
+
+        let mut early_hints = plain(StatusCode::from_u16(103).unwrap(), None);
+        apply_date_header(&mut early_hints);
+        assert!(!early_hints.headers().contains_key(header::DATE));
+    }
+
+    /// `apply_xss_protection_header`：按组件归属取 Java 侧的字面量——带
+    /// `GatewayGenerated` 标记的网关自产响应写 `1 ; mode=block`，其余（api-core
+    /// 产出）写 `1; mode=block`，且覆盖 handler 自带的值。
+    #[test]
+    fn xss_protection_literal_follows_the_generating_component() {
+        let mut api_core = plain(StatusCode::OK, Some("application/json"));
+        api_core.headers_mut().insert(
+            header::X_XSS_PROTECTION,
+            HeaderValue::from_static("handler value"),
+        );
+        apply_xss_protection_header(&mut api_core);
+        assert_eq!(
+            only_header(api_core.headers(), "x-xss-protection"),
+            Some("1; mode=block")
+        );
+
+        let mut gateway = plain(StatusCode::FORBIDDEN, None);
+        gateway.extensions_mut().insert(GatewayGenerated);
+        apply_xss_protection_header(&mut gateway);
+        assert_eq!(
+            only_header(gateway.headers(), "x-xss-protection"),
+            Some("1 ; mode=block")
         );
     }
 

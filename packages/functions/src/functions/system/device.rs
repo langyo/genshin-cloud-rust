@@ -1,5 +1,7 @@
 //! User device business logic — mirrors Java `SysUserDeviceService`.
 
+use std::{net::Ipv4Addr, sync::OnceLock};
+
 use anyhow::Result;
 use sea_orm::{ActiveValue::Set, ColumnTrait, QueryFilter, QueryOrder, QuerySelect, prelude::*};
 
@@ -8,9 +10,93 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{SysUserDeviceVo, wrapper::CommonResponse},
+    models::{IpRegionVo, SysUserDeviceVo, wrapper::CommonResponse},
     types::DeviceSort,
 };
+
+/// ip2region v2 xdb 文件头长度（字节）。
+const XDB_HEADER_LEN: usize = 256;
+/// ip2region v2 向量索引维度（256 × 256，每项 8 字节）。
+const XDB_VECTOR_INDEX_COLS: usize = 256;
+const XDB_VECTOR_INDEX_ENTRY_SIZE: usize = 8;
+/// ip2region v2 段索引记录长度（start_ip u32 + end_ip u32 + data_len u16 + data_ptr u32）。
+const XDB_SEGMENT_INDEX_SIZE: usize = 14;
+
+/// 进程级懒加载的 ip2region.xdb 缓冲区（可选环境变量 `IP2REGION_XDB_PATH`）。
+/// 未配置或读取失败时返回 `None`，调用方按 Java `Region.setUnknown(true)` 回退。
+static IP2REGION_XDB: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn loaded_xdb() -> Option<&'static [u8]> {
+    IP2REGION_XDB
+        .get_or_init(|| {
+            let path = std::env::var("IP2REGION_XDB_PATH").ok()?;
+            let path = path.trim();
+            if path.is_empty() {
+                return None;
+            }
+            match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    log::warn!("failed to load IP2REGION_XDB_PATH ({path}): {err}");
+                    None
+                },
+            }
+        })
+        .as_deref()
+}
+
+/// 纯 Rust ip2region v2 xdb 查询（对齐 Java `org.lionsoul.ip2region.xdb.Searcher`）。
+///
+/// 布局：256 字节文件头 + 256×256×8 字节向量索引 + 14 字节有序段索引 + UTF-8 地区串。
+/// 非法 IPv4、截断数据或未命中均返回 `None`（不 panic）。
+pub(crate) fn search_xdb_bytes(xdb: &[u8], ipv4: &str) -> Option<String> {
+    let addr: Ipv4Addr = ipv4.trim().parse().ok()?;
+    let ip = u32::from(addr);
+    let il0 = ((ip >> 24) & 0xFF) as usize;
+    let il1 = ((ip >> 16) & 0xFF) as usize;
+    let vec_idx =
+        XDB_HEADER_LEN + (il0 * XDB_VECTOR_INDEX_COLS + il1) * XDB_VECTOR_INDEX_ENTRY_SIZE;
+    let entry = xdb.get(vec_idx..vec_idx.checked_add(XDB_VECTOR_INDEX_ENTRY_SIZE)?)?;
+    let s_ptr = u32::from_le_bytes(entry[0..4].try_into().ok()?) as usize;
+    let e_ptr = u32::from_le_bytes(entry[4..8].try_into().ok()?) as usize;
+    if s_ptr == 0 || e_ptr == 0 || e_ptr < s_ptr {
+        return None;
+    }
+
+    let mut l: usize = 0;
+    let mut h: usize = (e_ptr - s_ptr) / XDB_SEGMENT_INDEX_SIZE;
+    while l <= h {
+        let m = l + (h - l) / 2;
+        let p = s_ptr.checked_add(m.checked_mul(XDB_SEGMENT_INDEX_SIZE)?)?;
+        let seg = xdb.get(p..p.checked_add(XDB_SEGMENT_INDEX_SIZE)?)?;
+        let sip = u32::from_le_bytes(seg[0..4].try_into().ok()?);
+        if ip < sip {
+            if m == 0 {
+                return None;
+            }
+            h = m - 1;
+        } else {
+            let eip = u32::from_le_bytes(seg[4..8].try_into().ok()?);
+            if ip > eip {
+                l = m + 1;
+            } else {
+                let data_len = u16::from_le_bytes(seg[8..10].try_into().ok()?) as usize;
+                let data_ptr = u32::from_le_bytes(seg[10..14].try_into().ok()?) as usize;
+                let data_end = data_ptr.checked_add(data_len)?;
+                let raw = xdb.get(data_ptr..data_end)?;
+                return std::str::from_utf8(raw).ok().map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// 解析设备 IPv4 的地区信息（对齐 Java `SysUserDeviceDto` 构造器里调用的
+/// `ClientUtils.getClientIpRegion(this.ipv4)`）。
+fn resolve_ip_region(ipv4: Option<&str>) -> IpRegionVo {
+    let full = ipv4.and_then(|ip| loaded_xdb().and_then(|xdb| search_xdb_bytes(xdb, ip)));
+    IpRegionVo::from_full_region(full.as_deref())
+}
 
 /// Java `SysUserDeviceSearchVo` 的字符串过滤条件：空白值（null / 全空白）
 /// 不参与过滤（`StrUtil.isNotBlank`）。
@@ -83,17 +169,24 @@ pub async fn do_list(
     let items = query.limit(size).offset(offset).all(db).await?;
     let record: Vec<SysUserDeviceVo> = items
         .into_iter()
-        .map(|d| SysUserDeviceVo {
-            id: d.id,
-            create_time: d.create_time.and_utc().timestamp_millis() as f64,
-            update_time: d.update_time.map(|t| t.and_utc().timestamp_millis() as f64),
-            user_id: d.user_id,
-            device_id: d.device_id,
-            ipv4: d.ipv4,
-            status: d.status,
-            last_login_time: d
-                .last_login_time
-                .map(|t| t.and_utc().timestamp_millis() as f64),
+        .map(|d| {
+            let ip_region = resolve_ip_region(d.ipv4.as_deref());
+            SysUserDeviceVo {
+                version: d.version,
+                id: d.id,
+                creator_id: d.creator_id,
+                create_time: d.create_time.and_utc().timestamp_millis() as f64,
+                updater_id: d.updater_id,
+                update_time: d.update_time.map(|t| t.and_utc().timestamp_millis() as f64),
+                user_id: d.user_id,
+                device_id: d.device_id,
+                ipv4: d.ipv4,
+                ip_region,
+                status: d.status,
+                last_login_time: d
+                    .last_login_time
+                    .map(|t| t.and_utc().timestamp_millis() as f64),
+            }
         })
         .collect();
 
@@ -163,5 +256,80 @@ mod tests {
             like_filter(Some(" 1.2.3.4 ".into())),
             Some(" 1.2.3.4 ".into())
         );
+    }
+
+    /// 构造最小可用的 ip2region v2 xdb 内存镜像，验证二分查表、边界、未命中与
+    /// 异常输入的安全性（不 panic、零第三方依赖）。
+    #[test]
+    fn search_xdb_bytes_resolves_segments_and_handles_edge_cases() {
+        let vec_table_len =
+            XDB_VECTOR_INDEX_COLS * XDB_VECTOR_INDEX_COLS * XDB_VECTOR_INDEX_ENTRY_SIZE;
+        let mut buf = vec![0u8; XDB_HEADER_LEN + vec_table_len];
+
+        // 写入两条地区文本：RFC 5737 文档网段 203.0.113.0–203.0.113.10 与 203.0.113.20–203.0.113.30
+        let region_a = b"China|0|Jiangsu|Nanjing|Telecom";
+        let ptr_a = buf.len() as u32;
+        buf.extend_from_slice(region_a);
+        let region_b = b"0|0|0|Internal|Internal";
+        let ptr_b = buf.len() as u32;
+        buf.extend_from_slice(region_b);
+
+        // 写入 2 条 14 字节段索引（落在 (203, 0) 向量槽位内）
+        let s_ptr = buf.len() as u32;
+        let push_seg = |buf: &mut Vec<u8>, start: Ipv4Addr, end: Ipv4Addr, len: usize, ptr: u32| {
+            buf.extend_from_slice(&u32::from(start).to_le_bytes());
+            buf.extend_from_slice(&u32::from(end).to_le_bytes());
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&ptr.to_le_bytes());
+        };
+        push_seg(
+            &mut buf,
+            Ipv4Addr::new(203, 0, 113, 0),
+            Ipv4Addr::new(203, 0, 113, 10),
+            region_a.len(),
+            ptr_a,
+        );
+        let e_ptr = buf.len() as u32;
+        push_seg(
+            &mut buf,
+            Ipv4Addr::new(203, 0, 113, 20),
+            Ipv4Addr::new(203, 0, 113, 30),
+            region_b.len(),
+            ptr_b,
+        );
+
+        let vec_idx = XDB_HEADER_LEN + (203 * XDB_VECTOR_INDEX_COLS) * XDB_VECTOR_INDEX_ENTRY_SIZE;
+        buf[vec_idx..vec_idx + 4].copy_from_slice(&s_ptr.to_le_bytes());
+        buf[vec_idx + 4..vec_idx + 8].copy_from_slice(&e_ptr.to_le_bytes());
+
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.0").as_deref(),
+            Some("China|0|Jiangsu|Nanjing|Telecom")
+        );
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.5").as_deref(),
+            Some("China|0|Jiangsu|Nanjing|Telecom")
+        );
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.25").as_deref(),
+            Some("0|0|0|Internal|Internal")
+        );
+        // 段区间两端闭区间：恰好等于 end_ip 的地址仍命中本段。
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.10").as_deref(),
+            Some("China|0|Jiangsu|Nanjing|Telecom")
+        );
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.30").as_deref(),
+            Some("0|0|0|Internal|Internal")
+        );
+        // 低于首段起点：二分走到 m == 0 仍未命中 → None（不下溢、不 panic）。
+        assert_eq!(search_xdb_bytes(&buf, "203.0.0.1"), None);
+        // 缝隙与范围外 → None → 上层回退 IpRegionVo::unknown()
+        assert_eq!(search_xdb_bytes(&buf, "203.0.113.15"), None);
+        assert_eq!(search_xdb_bytes(&buf, "198.51.100.1"), None);
+        assert_eq!(search_xdb_bytes(&buf, "not-an-ip"), None);
+        // 截断文件不 panic
+        assert_eq!(search_xdb_bytes(&[0u8; 16], "203.0.113.5"), None);
     }
 }
