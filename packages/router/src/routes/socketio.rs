@@ -15,13 +15,17 @@
 //! 自身只按路径前缀分流（`starts_with(req_path)`），直接挂在 `/ws` 会把裸端点
 //! 一并吞掉。因此由 [`SocketIoContextLayer`] 先按请求判定去向（纯函数
 //! [`target`]）：
-//! - 上下文本体（`/ws`、`/ws/`）恒归 Socket.IO——这是 engine.io 握手端点；
-//!   不带 engine.io 参数的裸探测（`GET /ws/`）由 engine.io 应答 400 + JSON，
-//!   与 Java 对同一探测的 400 + JSON 一致；
-//! - 更深的路径仅当携带 engine.io 协议参数（`EIO` + `transport`，每个
-//!   engine.io 请求都带，如轮询会话请求
-//!   `/ws/<sid>/?EIO=4&transport=polling&sid=…`）才归 Socket.IO，否则交给
-//!   路由——裸端点 `/ws/{userId}` 因此原样可达；
+//! - 上下文本体（`/ws`、`/ws/`）恒归 Socket.IO——这是 engine.io 端点，但**仅放行
+//!   WebSocket 升级请求**（`Connection: upgrade` + `Upgrade: websocket`）；其余
+//!   任何非升级 HTTP 请求（包括裸探测 `GET /ws/`、轮询握手
+//!   `GET /ws/?EIO=4&transport=polling` 等）均不进入 socketioxide，直接由本层
+//!   返回 Java 网关（Spring Cloud Gateway `lb:ws://` 路由）的 400 JSON 错误体
+//!   与 Spring Security 默认头。前端固定使用 `transports: ['websocket']`，因此
+//!   不提供轮询传输，与 Java 公网入口完全一致；
+//! - 更深的路径仅当携带 engine.io 协议参数（`EIO` + `transport`，例如
+//!   `/ws/<sid>/?EIO=4&transport=polling&sid=…` 或升级请求）才归 Socket.IO，
+//!   其中非升级请求同样返回网关 400、升级请求放行给 socketioxide；不带协议
+//!   参数的路径交给路由——裸端点 `/ws/{userId}` 因此原样可达；
 //! - 上下文之外的路径一律交给路由（按路径段判定，`/wsfoo` 不属于 `/ws`）。
 //!
 //! 与裸 WS 的复用关系：
@@ -35,8 +39,10 @@
 //!   另实现 Java 的 `rttcheck` 回环（带时间戳回显）；
 //! - 优雅停机：复用 `functions::ws::shutdown_subscribe`，收到停机即断开。
 //!
-//! 分层位置：本层由组合根（main）包在 `router()` 外侧，engine.io 应答（101
-//! 升级、轮询、400 探测）不经过路由内的超时 / CORS / 安全头 / 访问日志层。
+//! 分层位置：本层由组合根（main）包在 `router()` 外侧，engine.io 101 升级应答
+//! 不经过路由内的超时 / CORS / 安全头 / 访问日志层；本层拦截的非升级 400 应答
+//! 显式携带 Spring Security 安全头与禁缓存三件套（由
+//! `crate::framework::gateway_error_response` 构造）。
 
 use std::{
     collections::HashMap,
@@ -48,7 +54,12 @@ use std::{
 };
 
 use anyhow::Result;
-use axum::{body::Body, extract::Request, response::Response};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+};
 use socketioxide::{SocketIo, layer::SocketIoLayer, service::SocketIoService};
 use tower::{Layer, Service};
 
@@ -114,7 +125,8 @@ pub(crate) fn resolve_path(raw: Option<&str>) -> Result<String> {
 /// `/ws` 上下文下请求的去向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
-    /// 交给 Socket.IO（engine.io 握手 / 轮询 / 升级）。
+    /// 交给 Socket.IO 上下文（仅 WebSocket 升级放行给 socketioxide，其余一律
+    /// 由本层直接返回 Java 网关 400）。
     SocketIo,
     /// 交给路由（裸端点 `/ws/{userId}` 及一切无关路径）。
     Router,
@@ -147,6 +159,24 @@ fn has_param(query: &str, name: &str) -> bool {
         pair.strip_prefix(name)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
     })
+}
+
+/// 判定请求是否为 WebSocket 升级请求：`Connection` 含 `upgrade` token
+/// （逗号分隔、大小写不敏感、兼容多行头）且 `Upgrade` 含 `websocket` token。
+pub(crate) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade_conn = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    let has_ws_upgrade = headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("websocket"));
+    has_upgrade_conn && has_ws_upgrade
 }
 
 /// `/ws` 上下文仲裁层：包在 [`SocketIoLayer`] 外侧，按 [`target`] 把
@@ -206,6 +236,15 @@ where
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         if target(req.uri().path(), req.uri().query(), &self.path) == Target::SocketIo {
+            if !is_websocket_upgrade(req.headers()) {
+                let path = req.uri().path().to_owned();
+                return Box::pin(async move {
+                    Ok(crate::framework::gateway_error_response(
+                        StatusCode::BAD_REQUEST,
+                        &path,
+                    ))
+                });
+            }
             // 状态、头与 extensions 原样透传：101 升级响应只需 body 归一为
             // axum 的 Body（升级由 hyper 依据 101 + Upgrade 头完成）。
             let fut = self.socketio.call(req);
@@ -466,5 +505,42 @@ mod tests {
             .parse::<axum::http::Uri>()
             .unwrap();
         assert_eq!(handshake_query(&uri), (String::new(), None));
+    }
+
+    /// WebSocket 升级判定：多 token `Connection`、大小写不敏感、多行头均应命中；
+    /// 普通请求、仅 `keep-alive`、缺少任一头均拒绝。
+    #[test]
+    fn websocket_upgrade_detection_checks_connection_and_upgrade_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "keep-alive, Upgrade".parse().unwrap());
+        headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+        assert!(is_websocket_upgrade(&headers));
+
+        // 大小写不敏感 + 多行 Connection 头
+        let mut headers = HeaderMap::new();
+        headers.append(header::CONNECTION, "keep-alive".parse().unwrap());
+        headers.append(header::CONNECTION, "UPGRADE".parse().unwrap());
+        headers.insert(header::UPGRADE, "WebSocket".parse().unwrap());
+        assert!(is_websocket_upgrade(&headers));
+
+        // 负例：空头 / 仅 keep-alive / 仅 Upgrade / 仅 Connection: upgrade / 非 websocket 升级
+        assert!(!is_websocket_upgrade(&HeaderMap::new()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "keep-alive".parse().unwrap());
+        assert!(!is_websocket_upgrade(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+        assert!(!is_websocket_upgrade(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "upgrade".parse().unwrap());
+        assert!(!is_websocket_upgrade(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "upgrade".parse().unwrap());
+        headers.insert(header::UPGRADE, "h2c".parse().unwrap());
+        assert!(!is_websocket_upgrade(&headers));
     }
 }

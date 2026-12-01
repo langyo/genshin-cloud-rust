@@ -148,6 +148,16 @@ ws-frontend-contract 的 2026-11-29 节）。
 
 token、WS 握手鉴权、JWKS 端点、不提供 route / punctuate 三域与
 
-`/v3/api-docs`、删除被引用图标的保护、不复刻 Java 的 500 崩溃）需要在前端侧
+`/v3/api-docs`、不复刻 Java 的 500 崩溃、`/oauth/token` 不下发会话 Cookie、
+
+无效令牌的 `WWW-Authenticate` 使用固定文案）需要在前端侧
 
 登记豁免，而不是改回 Java 行为。
+
+1. **图标引用守卫尚未实现（待定）**：删除仍被引用的图标目前与 Java 一致
+
+（不校验引用，直接软删）。此前本文件把它列为有意偏离，属误记，已于
+
+2026-12-01 核实并更正。是否补实现待定；补实现后即属有意偏离，需在前端侧
+
+登记豁免，背景见 `docs/zh-Hans/guides/sync-with-java-roadmap.md`。

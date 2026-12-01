@@ -16,7 +16,7 @@
 | `test_e_docs.py` | `*_doc` md5 清单与 bin 载荷：gzip 解码、伪造 md5 拒绝、角色过滤分页与越权取页拒绝 |
 | `test_g_user.py` | 用户信息可见性、自助改名、越权/提权拦截、改口令、注册、角色表、档案八件套、邀请码、公告、app 触发器、res 探测、缓存清理 |
 | `test_ws_res.py` | WS 握手鉴权（无 token 401、冒用 userId 403）、MarkerAdded/NoticeAdded/BinaryPurged 广播、res 图片上传（依赖本地 MinIO） |
-| `test_ws_socketio.py` | Socket.IO 兼容通道（Java 上下文路径 `/ws`，即 `WS_SOCKETIO_PATH` 默认值；socketioxide）：上下文端点探测（裸 `GET /ws/` → 400 + JSON）、与裸 WS 端点的共存、握手鉴权矩阵（只认「传输已建立且由服务端断开」，连不上不算拒绝）、`message` 事件信封、`rttcheck` 回环、轮询传输 |
+| `test_ws_socketio.py` | Socket.IO 兼容通道（Java 上下文路径 `/ws`，即 `WS_SOCKETIO_PATH` 默认值；socketioxide）：上下文端点探测（裸 `GET /ws/` 与轮询握手均返回 Java 网关 400 + Spring 头）、与裸 WS 端点的共存、握手鉴权矩阵（只认「传输已建立且由服务端断开」，连不上不算拒绝）、`message` 事件信封、`rttcheck` 回环 |
 各套件创建的数据一律以 `regress` 前缀命名，并在套件结尾清理（清理本身也
 在验证递归删除等路径）。
 
@@ -112,5 +112,5 @@ REGRESSION_PASSWORD=... OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... \
 
 依赖：Python 3.10+ 标准库即可；`test_ws_res.py` 需要 `pip install "websockets>=14"`、
 `test_ws_socketio.py` 需要 `pip install "python-socketio>=5" aiohttp`（`AsyncClient` 的
-websocket 与轮询传输都依赖 `aiohttp`；任一未安装时该套件自跳过），
+websocket 传输依赖 `aiohttp`；任一未安装时该套件自跳过），
 `scripts/seed_oauth_client.py` 需要 `pip install psycopg2-binary`。

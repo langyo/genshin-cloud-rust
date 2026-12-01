@@ -4,10 +4,11 @@ use std::{collections::HashMap, net::SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Json, Multipart, Query, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
+use crate::framework;
 use crate::middlewares::{ExtractIP, ExtractUserAgent};
 use _functions::functions::system::oauth::{
     ClientCredentials, ClientCredentialsChannel, OauthClientAuthError, authenticate_oauth_client,
@@ -44,6 +45,10 @@ const BASIC_CHALLENGE: &str = "Basic realm=\"oauth2/client\"";
 const FORM_INVALID_CLIENT_CHALLENGE: &str = "Form realm=\"oauth2/client\", \
      Bearer error=\"invalid_client\", error_description=\"Bad client credentials\"";
 
+/// `/oauth/token` 实际服务的 HTTP 方法列表（规整后的 `Allow` 头格式：大写、
+/// 字母序、`", "` 分隔；`HEAD` 由 `GET` 隐式提供）。
+const TOKEN_ALLOW_HEADER: &str = "GET, HEAD, POST";
+
 /// `/oauth/token` 的错误响应：Spring OAuth2 错误体
 /// （`{"error": …, "error_description": …}`）或 Spring Boot 默认错误体，外加该
 /// 响应在 Java 侧附带的头。
@@ -53,18 +58,31 @@ const FORM_INVALID_CLIENT_CHALLENGE: &str = "Form realm=\"oauth2/client\", \
 /// 写的 `application/json;charset=UTF-8` 不同——这是 Java 的实测行为，不是笔误。
 pub struct OAuthError {
     status: StatusCode,
-    body: serde_json::Value,
+    /// 已序列化的 JSON 文本：Spring Boot 默认错误体经
+    /// [`framework::spring_error_body`] 构造以保持 Java 键序
+    /// （`timestamp`, `status`, `error`, `message`, `path`），避免
+    /// `serde_json::Value`（`BTreeMap`）按键名字母序重排；OAuth2 错误体
+    /// `{"error","error_description"}` 本身已是 Java 键序。
+    body: String,
     /// OAuth2 错误体带 `Cache-Control: no-store` / `Pragma: no-cache`（Spring
     /// `handleOAuth2Exception` 对每个响应都设）。Spring Boot 默认错误体不带：
     /// Java 上它由网关的 Spring Security 响应头层补齐，本仓库由全局响应头层负责。
     no_store: bool,
     www_authenticate: Option<HeaderValue>,
+    allow: Option<HeaderValue>,
 }
 
 impl IntoResponse for OAuthError {
     fn into_response(self) -> Response {
-        let mut response = Json(self.body).into_response();
-        *response.status_mut() = self.status;
+        let mut response = (
+            self.status,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            self.body,
+        )
+            .into_response();
         let headers = response.headers_mut();
         if self.no_store {
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -72,6 +90,9 @@ impl IntoResponse for OAuthError {
         }
         if let Some(value) = self.www_authenticate {
             headers.insert(header::WWW_AUTHENTICATE, value);
+        }
+        if let Some(value) = self.allow {
+            headers.insert(header::ALLOW, value);
         }
         response
     }
@@ -85,23 +106,12 @@ fn oauth_error(code: StatusCode, error: &str, description: &str) -> OAuthError {
         body: serde_json::json!({
             "error": error,
             "error_description": description,
-        }),
+        })
+        .to_string(),
         no_store: true,
         www_authenticate: None,
+        allow: None,
     }
-}
-
-/// Spring Boot 默认错误体（`BasicErrorController`）：
-/// `{"timestamp","status","error","message","path"}`。`message` 恒为空串——
-/// Boot 2.3 默认 `server.error.include-message=never`。
-fn spring_boot_error(status: StatusCode, path: &str) -> serde_json::Value {
-    serde_json::json!({
-        "timestamp": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3f+00:00").to_string(),
-        "status": status.as_u16(),
-        "error": status.canonical_reason().unwrap_or("Error"),
-        "message": "",
-        "path": path,
-    })
 }
 
 /// 未携带客户端凭据 / Basic 通道凭据无效 / 客户端表查询失败：401 + Spring Boot
@@ -111,9 +121,10 @@ fn spring_boot_error(status: StatusCode, path: &str) -> serde_json::Value {
 fn client_auth_required(path: &str) -> OAuthError {
     OAuthError {
         status: StatusCode::UNAUTHORIZED,
-        body: spring_boot_error(StatusCode::UNAUTHORIZED, path),
+        body: framework::spring_error_body(StatusCode::UNAUTHORIZED, path),
         no_store: false,
         www_authenticate: Some(HeaderValue::from_static(BASIC_CHALLENGE)),
+        allow: None,
     }
 }
 
@@ -126,9 +137,22 @@ fn client_auth_invalid_form() -> OAuthError {
         body: serde_json::json!({
             "error": "invalid_client",
             "error_description": "Bad client credentials",
-        }),
+        })
+        .to_string(),
         no_store: true,
         www_authenticate: Some(HeaderValue::from_static(FORM_INVALID_CLIENT_CHALLENGE)),
+        allow: None,
+    }
+}
+
+/// 客户端鉴权通过后的方法不匹配：405 + Spring Boot 默认错误体 + 规整后的 `Allow`。
+fn method_not_allowed(path: &str) -> OAuthError {
+    OAuthError {
+        status: StatusCode::METHOD_NOT_ALLOWED,
+        body: framework::spring_error_body(StatusCode::METHOD_NOT_ALLOWED, path),
+        no_store: false,
+        www_authenticate: None,
+        allow: Some(HeaderValue::from_static(TOKEN_ALLOW_HEADER)),
     }
 }
 
@@ -217,6 +241,7 @@ pub async fn oauth(
     //   Java 的 `request.getParameter` 同样只认 query 与 urlencoded 表单，
     //   把表单字段放进 JSON 体等于没带（B4）。
     let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
     let content_type = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -322,6 +347,13 @@ pub async fn oauth(
             });
         },
     };
+
+    // ①b 方法校验：Java 先在过滤器层完成客户端鉴权，再在 `TokenEndpoint`
+    // 拒绝非允许方法——无凭据的 `DELETE /oauth/token` 因此返回 401 而非 405。
+    // 仅在客户端凭据通过后拒绝其余方法（保留 POST 与 GET，HEAD 由 GET 隐式提供）。
+    if !matches!(method, Method::POST | Method::GET | Method::HEAD) {
+        return Err(method_not_allowed(&path));
+    }
 
     // ② grant 校验，顺序同 `TokenEndpoint.postAccessToken` → 各 TokenGranter：
     //    缺 grant_type → 不支持的 grant → 该客户端未获授权使用此 grant。
@@ -565,5 +597,50 @@ mod tests {
         .expect("payload without colon");
         assert_eq!(creds.client_id, "web");
         assert_eq!(creds.client_secret, "");
+    }
+
+    /// `/oauth/token` 的 Spring Boot 错误体（401 / 405）经 `framework::spring_error_body`
+    /// 输出，键序保持 Java 的 `timestamp, status, error, message, path`（不按
+    /// 字母序重排）；405 附带规整后的 `Allow: GET, HEAD, POST`。
+    #[tokio::test]
+    async fn spring_boot_oauth_errors_preserve_java_key_order_and_headers() {
+        use axum::http::header;
+        use axum::response::IntoResponse;
+
+        let unauth = super::client_auth_required("/oauth/token").into_response();
+        assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth.headers().get(header::WWW_AUTHENTICATE),
+            Some(&HeaderValue::from_static("Basic realm=\"oauth2/client\""))
+        );
+        assert!(unauth.headers().get(header::ALLOW).is_none());
+        let bytes = axum::body::to_bytes(unauth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.starts_with("{\"timestamp\":\""), "body = {text}");
+        let tail = text.find(",\"status\":").expect("status follows timestamp");
+        assert_eq!(
+            &text[tail..],
+            ",\"status\":401,\"error\":\"Unauthorized\",\"message\":\"\",\"path\":\"/oauth/token\"}"
+        );
+
+        let mna = super::method_not_allowed("/oauth/token").into_response();
+        assert_eq!(mna.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            mna.headers().get(header::ALLOW),
+            Some(&HeaderValue::from_static("GET, HEAD, POST"))
+        );
+        assert!(mna.headers().get(header::WWW_AUTHENTICATE).is_none());
+        let bytes = axum::body::to_bytes(mna.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.starts_with("{\"timestamp\":\""), "body = {text}");
+        let tail = text.find(",\"status\":").expect("status follows timestamp");
+        assert_eq!(
+            &text[tail..],
+            ",\"status\":405,\"error\":\"Method Not Allowed\",\"message\":\"\",\"path\":\"/oauth/token\"}"
+        );
     }
 }

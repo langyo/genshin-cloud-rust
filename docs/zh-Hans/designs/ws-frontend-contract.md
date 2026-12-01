@@ -142,19 +142,23 @@ transports: ['websocket'] })`（socket.io-client 4.x），即 engine.io 请求
 
   1. 上下文本体（`/ws`、`/ws/`）恒归 Socket.IO；
 
-  1. 更深的路径仅当带 engine.io 协议参数（`EIO` + `transport`，每个
-     engine.io 请求都带，如轮询会话请求
-     `/ws/<sid>/?EIO=4&transport=polling&sid=…`）才归 Socket.IO；
+  1. 更深的路径仅当带 engine.io 协议参数（`EIO` + `transport`，例如
+     `/ws/<sid>/?EIO=4&transport=websocket&sid=…` 或轮询请求）才归 Socket.IO；
 
   1. 其余一律交给路由——裸端点 `GET /ws/{userId}`（含 `?token=` 通道）原样
      可达，鉴权、上限、心跳、事件均不变；上下文之外的路径不受影响（按
      路径段判定，`/wsfoo` 不属于 `/ws`）。
 
-- **`GET /ws/` 裸探测**（报告场景 `ws.endpoint.probe`）：上下文本体即
-
-engine.io 端点，不带 engine.io 参数的探测由 engine.io 应答 **400 + JSON**
-（`{"code":"0","message":"Transport unknown"}`）——与 Java 对同一探测的
-400 + JSON 一致，不落入未知路由的兜底响应。
+- **仅放行 WebSocket 升级；非升级请求返回 Java 网关 400**（2026-12-01 更新；
+  报告场景 `ws.endpoint.probe`）：Java 网关将 `Path=/ws,/ws/**` 路由到
+  `lb:ws://`，只转发 WebSocket 升级请求，其余所有 HTTP 请求（裸探测
+  `GET /ws/`、轮询握手 `GET /ws/?EIO=4&transport=polling` 等）均由网关以
+  WebFlux **400 + JSON**
+  （`{"timestamp","path","status":400,"error":"Bad Request","message":"","requestId"}`）
+  与 Spring Security 默认头直接应答。前端固定使用 `transports: ['websocket']`，
+  因此不提供轮询传输。凡分流到 `Target::SocketIo` 但不带 WebSocket 升级头
+  （`Connection: upgrade` + `Upgrade: websocket`）的请求均由上下文层直接返回
+  该网关 400，不进入 socketioxide。
 
 - **握手鉴权不放宽（有意偏离）**：通道换了路径，鉴权规则与 2026-10-23 决策
 
@@ -168,15 +172,15 @@ socket.io 的 CONNECT 确认先于应用层鉴权（与 Java 的 connect listene
 
 - **分层位置（未变）**：上下文层由组合根（`main`）经 `routes::socketio_layer`
 
-包在 `router()` 外侧，engine.io 应答（101 升级、轮询、400 探测）不经过
-路由内的 60 秒超时、CORS、安全响应头与访问日志层——与此前 `/socket.io`
-的部署行为相同。WebSocket 传输不受 CORS 约束；若将来要启用跨域轮询，需把
-该层移入路由的中间件栈。
+包在 `router()` 外侧，engine.io 101 升级应答不经过路由内的 60 秒超时、CORS、
+安全响应头与访问日志层——与此前 `/socket.io` 的部署行为相同；本层合成的非升级
+400 应答显式附带 Spring Security 5.3 默认安全头与禁缓存三件套（不带 `Date`
+与 `Vary`）。
 
-- **测试**：`routes/socketio.rs` 单测覆盖路径解析与分流矩阵；
+- **测试**：`routes/socketio.rs` 单测覆盖路径解析、分流矩阵与 WebSocket 升级
 
-`tests/rust/tests/http_layer_test.rs` 以 oneshot 驱动完整装配（`/ws/` 上的
-engine.io 握手与 `/ws/<sid>/` 上的升级请求、101 升级透传、裸探测 400、裸端点
-不受影响、鉴权开/关两种形态的握手、`WS_SOCKETIO_PATH` 覆盖）；
-`tests/python/test_ws_socketio.py` 已指向 `/ws` 并新增端点探测、共存与轮询
-传输断言，需活体后端才能运行。
+判定；`tests/rust/tests/http_layer_test.rs` 以 oneshot 驱动完整装配（`/ws/` 与
+`/ws/<sid>/` 的 101 升级透传、裸探测与轮询请求的网关 400 + Spring 头、裸端点
+不受影响、`WS_SOCKETIO_PATH` 覆盖）；`tests/python/test_ws_socketio.py` 指向
+`/ws`，验证裸探测与轮询握手的网关 400、共存、握手鉴权、`message` 信封与
+`rttcheck` 回环，需活体后端才能运行。

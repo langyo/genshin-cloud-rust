@@ -40,7 +40,7 @@
 //! - `/oauth/token` without valid **client** credentials → 401, never a token
 //!   (`BasicAuthenticationEntryPoint` / `OAuth2AuthenticationEntryPoint`).
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
@@ -311,8 +311,25 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .expect("header is UTF-8")
 }
 
-/// Spring Boot 默认错误体（`BasicErrorController`）的完整形状断言。
+/// Spring Boot 默认错误体（`BasicErrorController`）的完整形状与线上键序断言：
+/// `{"timestamp":"…","status":401,"error":"Unauthorized","message":"","path":"…"}`。
 fn assert_spring_boot_unauthorized(body: &[u8], path: &str) {
+    let text = std::str::from_utf8(body).expect("body is UTF-8");
+    assert!(
+        text.starts_with("{\"timestamp\":\""),
+        "body must start with timestamp key (Java key order): {text}"
+    );
+    let tail = text
+        .find(",\"status\":")
+        .expect("status key follows timestamp");
+    assert_eq!(
+        &text[tail..],
+        format!(
+            ",\"status\":401,\"error\":\"Unauthorized\",\"message\":\"\",\"path\":\"{path}\"}}"
+        ),
+        "wire key order mismatch: {text}"
+    );
+
     let value: serde_json::Value = serde_json::from_slice(body).expect("body is JSON");
     let mut keys: Vec<&str> = value
         .as_object()
@@ -1149,6 +1166,115 @@ fn assert_token_success_headers(headers: &HeaderMap) {
         "token responses carry no Expires header: {headers:?}"
     );
     assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+    // 路由产出的 JSON（含 `;charset=UTF-8`）不带 Content-Length，交由 hyper 走 chunked。
+    assert!(
+        !headers.contains_key(header::CONTENT_LENGTH),
+        "token JSON responses use chunked framing (no Content-Length): {headers:?}"
+    );
+}
+
+/// `/oauth/token` 先鉴权客户端，再做方法校验（对齐 Java 过滤器先于端点执行）：
+/// - `DELETE /oauth/token` 无凭据 → 401 + Spring Boot 错误体（Java 键序）+
+///   Basic challenge，无 `Allow`、无 `Content-Length`（chunked）、带 `Date`；
+/// - `DELETE /oauth/token` 带有效客户端凭据 → 405 + Spring Boot 405 错误体 +
+///   `Allow: GET, HEAD, POST`，无 `Content-Length`（chunked）、带 `Date`；
+/// - `GET /oauth/token` 带有效客户端凭据仍照常签发 200（保留现有 GET 兼容）。
+#[tokio::test]
+async fn token_endpoint_authenticates_client_before_method_check() {
+    setup();
+    let stored = format!("{{noop}}{TEST_CLIENT_SECRET}");
+
+    // (a) DELETE without credentials -> 401 (client auth before method check).
+    let (status, headers, body) = call(
+        router().await,
+        with_connect_info(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/oauth/token")
+                .body(Body::empty())
+                .expect("build request"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        BASIC_CLIENT_CHALLENGE
+    );
+    assert!(headers.get(header::ALLOW).is_none());
+    assert!(headers.get(header::CONTENT_LENGTH).is_none());
+    assert!(headers.contains_key(header::DATE));
+    assert_spring_boot_unauthorized(&body, "/oauth/token");
+
+    // (b) DELETE with valid Basic client credentials (driven through the
+    // service wrapper as in main.rs) -> 405 + Spring MVC body + handler's
+    // already-normalised `Allow: GET, HEAD, POST` preserved verbatim.
+    let response = _router::routes::service(
+        router_with(client_db(vec![client_row(
+            TEST_CLIENT_ID,
+            &stored,
+            Some("client_credentials,password,refresh_token"),
+        )]))
+        .await,
+    )
+    .oneshot(with_connect_info(
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/oauth/token")
+            .header(
+                header::AUTHORIZATION,
+                basic_auth(TEST_CLIENT_ID, TEST_CLIENT_SECRET),
+            )
+            .body(Body::empty())
+            .expect("build request"),
+    ))
+    .await
+    .expect("call service");
+    let (status, headers, body) = unwrap_response(response).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(header_value(&headers, "allow"), "GET, HEAD, POST");
+    assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+    assert!(headers.get(header::CONTENT_LENGTH).is_none());
+    assert!(headers.contains_key(header::DATE));
+    let text = std::str::from_utf8(&body).expect("405 body is UTF-8");
+    assert!(text.starts_with("{\"timestamp\":\""), "body = {text}");
+    let tail = text
+        .find(",\"status\":")
+        .expect("status key follows timestamp");
+    assert_eq!(
+        &text[tail..],
+        ",\"status\":405,\"error\":\"Method Not Allowed\",\"message\":\"\",\"path\":\"/oauth/token\"}"
+    );
+
+    // (c) GET with valid client credentials keeps working byte-identically.
+    let (status, headers, body) = call(
+        router_with(client_db(vec![client_row(
+            TEST_CLIENT_ID,
+            &stored,
+            Some("client_credentials"),
+        )]))
+        .await,
+        with_connect_info(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/oauth/token?grant_type=client_credentials&scope=all")
+                .header(
+                    header::AUTHORIZATION,
+                    basic_auth(TEST_CLIENT_ID, TEST_CLIENT_SECRET),
+                )
+                .body(Body::empty())
+                .expect("build request"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_token_success_headers(&headers);
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
+    assert!(
+        value["access_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
 }
 
 /// 完整密码登录：客户端鉴权 → grant 校验 → 签发，令牌响应的头对齐 Java
@@ -1367,13 +1493,14 @@ async fn ws_handshake_auth_rejects_missing_and_garbage_tokens() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-/// 7. Unknown path → the fallback: Spring Boot `BasicErrorController`-shaped
-/// 404 JSON (the Java gateway / MVC answer for an unmapped path), no longer the
-/// old 501 text. Header/body details live in `http_framework_test.rs`.
+/// 7. Unrouted unknown path → the gateway-shaped 404 fallback: Spring Cloud
+/// Gateway WebFlux 404 (`message: null`, `requestId`, `Content-Length`, no
+/// `Date`, no `Vary`). Full unmatched-path matrix lives in
+/// `http_framework_test.rs`.
 #[tokio::test]
 async fn unknown_path_hits_404_fallback() {
     setup();
-    let (status, _, body) = call(
+    let (status, headers, body) = call(
         router().await,
         Request::builder()
             .uri("/nonexistent")
@@ -1383,11 +1510,20 @@ async fn unknown_path_hits_404_fallback() {
     .await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!headers.contains_key(header::DATE));
+    assert!(!headers.contains_key(header::VARY));
+    assert_eq!(
+        header_value(&headers, "content-length")
+            .parse::<usize>()
+            .ok(),
+        Some(body.len())
+    );
     let v: serde_json::Value = serde_json::from_slice(&body).expect("fallback body is JSON");
     assert_eq!(v["status"], serde_json::json!(404));
     assert_eq!(v["error"], "Not Found");
-    assert_eq!(v["message"], "");
+    assert!(v["message"].is_null(), "unrouted 404 message must be null");
     assert_eq!(v["path"], "/nonexistent");
+    assert!(v["requestId"].is_string(), "gateway 404 carries requestId");
 }
 
 /// 8. `/health` never panics on a non-database environment: the mock
@@ -1514,87 +1650,71 @@ async fn body_string(res: axum::response::Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("body is UTF-8")
 }
 
-/// Open an engine.io v4 polling session on the context path with the
-/// frontend-shaped query (custom query on the handshake URL); returns the
-/// engine.io `sid` read from the OPEN packet.
-async fn open_polling_session(app: &Router, user_id: &str) -> String {
-    let res = app
-        .clone()
-        .oneshot(get(&format!(
-            "/ws/?EIO=4&transport=polling&userId={user_id}"
-        )))
-        .await
-        .expect("call router");
-    assert_eq!(res.status(), StatusCode::OK);
-    let open = body_string(res).await;
-    let packet: serde_json::Value =
-        serde_json::from_str(open.strip_prefix('0').unwrap_or_default())
-            .unwrap_or_else(|e| panic!("engine.io OPEN packet expected, got {open:?}: {e}"));
-    packet["sid"]
+/// Assert that `res` is the Java gateway (Spring Cloud Gateway / WebFlux)
+/// 400 response for non-upgrade requests on the Socket.IO context: status 400,
+/// `content-type: application/json`, Spring Security 5.3 default security +
+/// no-cache headers, no `Vary`, and the WebFlux JSON body shape.
+async fn assert_gateway_400(res: axum::response::Response, expected_path: &str) {
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let headers = res.headers();
+    for (name, expected) in [
+        ("content-type", "application/json"),
+        (
+            "cache-control",
+            "no-cache, no-store, max-age=0, must-revalidate",
+        ),
+        ("pragma", "no-cache"),
+        ("expires", "0"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("x-xss-protection", "1 ; mode=block"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        assert_eq!(
+            headers.get(name).and_then(|v| v.to_str().ok()),
+            Some(expected),
+            "header {name} mismatch on gateway 400"
+        );
+    }
+    assert!(
+        !headers.contains_key(header::VARY),
+        "gateway 400 must not carry Vary"
+    );
+    assert!(
+        !headers.contains_key(header::DATE),
+        "gateway 400 must not carry Date"
+    );
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+
+    let text = body_string(res).await;
+    assert_eq!(
+        content_length,
+        Some(text.len()),
+        "gateway 400 must carry Content-Length matching its body"
+    );
+    let body: serde_json::Value = serde_json::from_str(&text).expect("gateway 400 body is JSON");
+    assert_eq!(body["path"], expected_path);
+    assert_eq!(body["status"], 400);
+    assert_eq!(body["error"], "Bad Request");
+    assert_eq!(body["message"], "");
+    let req_id = body["requestId"]
         .as_str()
-        .expect("OPEN packet carries the sid")
-        .to_string()
+        .expect("gateway 400 carries requestId");
+    assert_eq!(req_id.len(), 11, "requestId shape: {req_id}");
+    assert_eq!(&req_id[8..9], "-");
 }
 
-/// URL shape of an engine.io session request after the handshake. Clients
-/// differ: socket.io-client and python-socketio stay on the context root
-/// (`/ws/?...&sid=`), other engine.io clients put the sid in a path segment
-/// (`/ws/<sid>/?...`). The deeper shape is the one the dispatch rule has to
-/// tell apart from the raw endpoint `/ws/{userId}` — it is Socket.IO traffic
-/// only because it carries the engine.io params.
-#[derive(Clone, Copy)]
-enum SessionShape {
-    Root,
-    Deep,
-}
-
-fn session_uri(shape: SessionShape, sid: &str) -> String {
-    match shape {
-        SessionShape::Root => format!("/ws/?EIO=4&transport=polling&sid={sid}"),
-        SessionShape::Deep => format!("/ws/{sid}/?EIO=4&transport=polling&sid={sid}"),
-    }
-}
-
-/// Send the socket.io CONNECT packet (`40`, namespace `/`) on an engine.io
-/// polling session — what socket.io-client does right after the handshake.
-async fn post_socketio_connect(app: &Router, shape: SessionShape, sid: &str) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(session_uri(shape, sid))
-        .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-        .body(Body::from("40"))
-        .expect("build request");
-    let res = app.clone().oneshot(req).await.expect("call router");
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(body_string(res).await, "ok");
-}
-
-/// One engine.io polling GET on an open session. Returns the payload, or
-/// `None` when no packet arrived within the window (the pending poll is simply
-/// dropped — the server releases its session lock when the request future is
-/// dropped, so later polls keep working).
-async fn poll_once(app: &Router, shape: SessionShape, sid: &str) -> Option<String> {
-    let poll = app.clone().oneshot(get(&session_uri(shape, sid)));
-    match tokio::time::timeout(Duration::from_millis(300), poll).await {
-        Ok(Ok(res)) => Some(body_string(res).await),
-        Ok(Err(_)) => panic!("call router"),
-        Err(_elapsed) => None,
-    }
-}
-
-/// 10. The `/ws` context serves engine.io on Java's context path: the polling
-/// handshake (frontend-shaped URL) answers the engine.io OPEN packet, and the
-/// websocket handshake answers 101 with its headers intact — the upgrade
-/// response passes through the context layer untouched. The polling-to-
-/// websocket upgrade request sits on a deeper path (`/ws/<sid>/?...`) and
-/// must reach Socket.IO just the same.
+/// 10. The `/ws` context forwards WebSocket upgrade requests to Socket.IO on
+/// Java's context path (101 with its headers intact — the upgrade response
+/// passes through the context layer untouched), including deeper paths
+/// carrying engine.io params (`/ws/<sid>/?...`).
 #[tokio::test]
 async fn socketio_context_serves_engine_io_handshakes_at_ws() {
     setup();
     let app = with_socketio(router().await);
-
-    let sid = open_polling_session(&app, "42").await;
-    assert!(!sid.is_empty(), "engine.io session id");
 
     let res = app
         .clone()
@@ -1615,11 +1735,10 @@ async fn socketio_context_serves_engine_io_handshakes_at_ws() {
         Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
     );
 
-    // Polling → websocket upgrade: same engine.io session, deeper path.
+    // Deeper path carrying engine.io params + WebSocket upgrade headers also
+    // reaches Socket.IO.
     let res = app
-        .oneshot(ws_upgrade(&format!(
-            "/ws/{sid}/?EIO=4&transport=websocket&sid={sid}"
-        )))
+        .oneshot(ws_upgrade("/ws/some-sid/?EIO=4&transport=websocket"))
         .await
         .expect("call router");
     assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
@@ -1632,38 +1751,120 @@ async fn socketio_context_serves_engine_io_handshakes_at_ws() {
     );
 }
 
-/// 11. A bare `GET /ws/` (no engine.io params) is the context's engine.io
-/// endpoint, so engine.io answers it: 400 with a JSON error — the same status
-/// and body family Java gives the `ws.endpoint.probe` scenario. It must not
-/// fall through to the router's unknown-route response.
+/// 11. Any non-upgrade HTTP request on the `/ws` Socket.IO context — bare
+/// `GET /ws/`, polling handshake `GET /ws/?EIO=4&transport=polling`, or a
+/// deeper polling POST `/ws/<sid>/?EIO=4&transport=polling&sid=x` — is
+/// answered with the Java gateway's 400 + WebFlux JSON body + Spring headers.
 #[tokio::test]
 async fn socketio_context_bare_probe_is_400_json() {
     setup();
     let app = with_socketio(router().await);
 
-    let res = app.oneshot(get("/ws/")).await.expect("call router");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        res.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/json")
+    let res = app.clone().oneshot(get("/ws/")).await.expect("call router");
+    assert_gateway_400(res, "/ws/").await;
+
+    let res = app
+        .clone()
+        .oneshot(get("/ws/?EIO=4&transport=polling"))
+        .await
+        .expect("call router");
+    assert_gateway_400(res, "/ws/").await;
+
+    let post_req = Request::builder()
+        .method("POST")
+        .uri("/ws/some-sid/?EIO=4&transport=polling&sid=x")
+        .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+        .body(Body::from("40"))
+        .expect("build request");
+    let res = app.oneshot(post_req).await.expect("call router");
+    assert_gateway_400(res, "/ws/some-sid/").await;
+}
+
+/// 11b. A bare `OPTIONS` on the `/ws` context is a non-upgrade request like any
+/// other: it bypasses the CORS layer (bare `OPTIONS` is routed, not treated as a
+/// preflight) and reaches the context layer, which answers the Java gateway 400.
+#[tokio::test]
+async fn socketio_context_bare_options_is_gateway_400() {
+    setup();
+    let app = with_socketio(router().await);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/ws/")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call router");
+    assert_gateway_400(res, "/ws/").await;
+}
+
+/// 11c. A real CORS preflight (`OPTIONS` + `Origin` +
+/// `Access-Control-Request-Method`) on the `/ws` context never reaches the
+/// Socket.IO context layer: with no origins configured, `routes::service` (the
+/// composition-root entry point, which wraps the context layer) rejects it like
+/// the Java gateway security layer — 403 empty + the three separate `Vary`
+/// lines, no `Date` — instead of the context layer's non-upgrade 400.
+#[tokio::test]
+async fn socketio_context_preflight_is_rejected_before_the_context_layer() {
+    setup();
+    let app = _router::routes::service(with_socketio(router().await));
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/ws/")
+                .header(header::ORIGIN, "https://example.com")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call service");
+
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(
+        res.headers().get(header::WWW_AUTHENTICATE).is_none(),
+        "403 preflight rejection carries no challenge"
     );
-    assert_eq!(
-        body_string(res).await,
-        r#"{"code":"0","message":"Transport unknown"}"#
+    assert!(
+        !res.headers().contains_key(header::DATE),
+        "preflight rejection must carry no Date"
     );
+    let vary: Vec<&str> = res
+        .headers()
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(
+        vary,
+        [
+            "Origin",
+            "Access-Control-Request-Method",
+            "Access-Control-Request-Headers",
+        ]
+    );
+    let bytes = to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    assert!(bytes.is_empty(), "preflight rejection body must be empty");
 }
 
 /// A router response made comparable across two calls: a JSON body with the
-/// Spring error-body `timestamp` removed (the fallback and the framework
-/// rejections stamp every response with the current time, so two calls never
-/// produce byte-identical bodies); any other body is compared verbatim.
+/// Spring error-body `timestamp` and the gateway 404's `requestId` removed
+/// (the fallback stamps every response with the current time / a fresh id, so
+/// two calls never produce byte-identical bodies); any other body is compared
+/// verbatim.
 fn comparable(body: &str) -> serde_json::Value {
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(mut value) => {
             if let Some(object) = value.as_object_mut() {
                 object.remove("timestamp");
+                object.remove("requestId");
             }
             value
         },
@@ -1723,122 +1924,10 @@ async fn socketio_context_leaves_router_responses_untouched() {
     }
 }
 
-/// 13. The frontend-shaped handshake succeeds on `/ws` when auth is off
-/// (`WS_AUTH_REQUIRED=false`, the documented Java pass-filter equivalent):
-/// `io(origin, { path: '/ws', query: { userId } })` carries no token. A
-/// targeted push then reaches the socket as the `message` event, payload =
-/// the `W<T>` envelope as a JSON string.
-#[tokio::test]
-async fn socketio_frontend_shaped_handshake_connects_when_auth_is_off() {
-    setup();
-    let _serial = WS_AUTH_LOCK.lock().await;
-    // SAFETY: WS_AUTH_LOCK serializes every reader of WS_AUTH_REQUIRED in
-    // this binary.
-    unsafe { std::env::set_var("WS_AUTH_REQUIRED", "false") };
-
-    let user = "sio_ctx_ok";
-    let shape = SessionShape::Root;
-    let app = with_socketio(router().await);
-    let sid = open_polling_session(&app, user).await;
-    post_socketio_connect(&app, shape, &sid).await;
-
-    // The connect handler registers the socket asynchronously: keep pushing
-    // until the event comes back (a push that loses the race is dropped).
-    let (mut connected, mut delivered) = (false, None);
-    for _ in 0..20 {
-        _functions::functions::ws::ws_send_to_users(
-            &[user.to_string()],
-            "MarkerAdded",
-            serde_json::json!({ "id": 7 }),
-        );
-        if let Some(payload) = poll_once(&app, shape, &sid).await {
-            for packet in payload.split('\x1e') {
-                if packet.starts_with("40") {
-                    connected = true;
-                }
-                if packet.starts_with("42") {
-                    delivered = Some(packet.to_string());
-                }
-            }
-        }
-        if connected && delivered.is_some() {
-            break;
-        }
-    }
-    assert!(connected, "the socket.io CONNECT ack was never delivered");
-    let event = delivered.expect("the pushed event was never delivered");
-    // socket.io EVENT packet: `42[<event>, <args...>]`
-    let args: serde_json::Value = serde_json::from_str(&event[2..])
-        .unwrap_or_else(|e| panic!("EVENT packet carries a JSON array, got {event:?}: {e}"));
-    assert_eq!(args[0], "message");
-    let envelope: serde_json::Value = serde_json::from_str(
-        args[1]
-            .as_str()
-            .expect("the payload is the envelope as a JSON string"),
-    )
-    .expect("envelope is a JSON string");
-    assert_eq!(envelope["event"], "MarkerAdded");
-    assert_eq!(envelope["data"], serde_json::json!({ "id": 7 }));
-}
-
-/// 14. Aligning the path does not weaken the handshake auth: on `/ws`, a
-/// frontend-shaped handshake without a token is rejected by default
-/// (`WS_AUTH_REQUIRED` unset). Java connecting anonymously (the parity
-/// report's `ws.handshake.without-token`) is a deliberate deviation. The
-/// engine.io and socket.io CONNECT acks precede the application-level check
-/// — same as Java's connect listener, which disconnects after the fact — so
-/// the observable contract is: the CONNECT ack arrives, the server then
-/// disconnects the socket (`41`), and nothing is ever pushed to the rejected
-/// identity. The session requests use the deeper `/ws/<sid>/?...` shape, so
-/// this also proves that shape is Socket.IO traffic end to end.
-#[tokio::test]
-async fn socketio_handshake_without_token_is_rejected_by_default() {
-    setup();
-    let _serial = WS_AUTH_LOCK.lock().await;
-    // SAFETY: an ambient `WS_AUTH_REQUIRED=false` would flip the contract
-    // under test (auth on by default); the removal is serialized by
-    // WS_AUTH_LOCK.
-    unsafe { std::env::remove_var("WS_AUTH_REQUIRED") };
-
-    let user = "sio_ctx_denied";
-    let shape = SessionShape::Deep;
-    let app = with_socketio(router().await);
-    let sid = open_polling_session(&app, user).await;
-    post_socketio_connect(&app, shape, &sid).await;
-
-    let (mut connected, mut disconnected, mut packets) = (false, false, Vec::new());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
-    while tokio::time::Instant::now() < deadline && !(connected && disconnected) {
-        _functions::functions::ws::ws_send_to_users(
-            &[user.to_string()],
-            "MarkerAdded",
-            serde_json::json!(7),
-        );
-        if let Some(payload) = poll_once(&app, shape, &sid).await {
-            for packet in payload.split('\x1e').filter(|p| !p.is_empty()) {
-                connected |= packet.starts_with("40");
-                disconnected |= packet.starts_with("41");
-                packets.push(packet.to_string());
-            }
-        }
-    }
-    assert!(
-        connected,
-        "the socket.io CONNECT ack never arrived on /ws/<sid>/: {packets:?}"
-    );
-    assert!(
-        disconnected,
-        "the server never disconnected the rejected socket: {packets:?}"
-    );
-    assert!(
-        !packets.iter().any(|p| p.contains("MarkerAdded")),
-        "a rejected identity received a push: {packets:?}"
-    );
-}
-
-/// 15. `WS_SOCKETIO_PATH` still moves the context: with the pre-2026-11-29
-/// default `/socket.io`, engine.io is served there and `/ws/` is back on the
-/// router (a plain route-table answer, not an engine.io packet).
+/// 13. `WS_SOCKETIO_PATH` still moves the context: with the pre-2026-11-29
+/// default `/socket.io`, WebSocket upgrades are served there, non-upgrade
+/// requests there get the gateway 400, and `/ws/` is back on the router (a
+/// plain route-table answer).
 #[tokio::test]
 async fn socketio_context_path_override_moves_the_channel() {
     setup();
@@ -1856,25 +1945,24 @@ async fn socketio_context_path_override_moves_the_channel() {
 
     let res = app
         .clone()
+        .oneshot(ws_upgrade("/socket.io/?EIO=4&transport=websocket"))
+        .await
+        .expect("call router");
+    assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let res = app
+        .clone()
         .oneshot(get("/socket.io/?EIO=4&transport=polling"))
         .await
         .expect("call router");
-    assert_eq!(res.status(), StatusCode::OK);
-    assert!(
-        body_string(res).await.starts_with("0{\"sid\":\""),
-        "engine.io OPEN packet expected on /socket.io/"
-    );
+    assert_gateway_400(res, "/socket.io/").await;
 
     let res = app
         .clone()
         .oneshot(get("/socket.io/"))
         .await
         .expect("call router");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body_string(res).await,
-        r#"{"code":"0","message":"Transport unknown"}"#
-    );
+    assert_gateway_400(res, "/socket.io/").await;
 
     // `/ws/` is no longer the context: it answers exactly like the route
     // table alone (the fallback's status is the route table's business).
@@ -1890,12 +1978,9 @@ async fn socketio_context_path_override_moves_the_channel() {
         .expect("call router");
     let status = res.status();
     let body = body_string(res).await;
-    // The fallback's Spring error body carries a per-request `timestamp`;
-    // compare status and everything but that field.
+    // The fallback's gateway 404 body carries a per-request `timestamp` and
+    // `requestId`; compare status and everything but those two fields.
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(status, baseline.0);
     assert_eq!(comparable(&body), comparable(&baseline.1));
-    assert!(
-        !body.contains("\"sid\""),
-        "/ws/ still reached engine.io with the context moved away: {body:?}"
-    );
 }

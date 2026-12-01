@@ -198,8 +198,15 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
   （Java `calculateSpan`），首尾两个不完整日不再被丢弃。
 
 有意不复制（Java 的缺陷或崩溃）：`isTraverse` 缺省、点位 `id` 缺省、点位
-`itemList` 缺省、地区不存在时的更新 / 删除——Java 均为 NPE 500；图标仍被
-引用时禁止删除的完整性守卫；地区名过长时返回 200 + `请求失败` 而非 500。
+`itemList` 缺省、地区不存在时的更新 / 删除——Java 均为 NPE 500；地区名过长时
+返回 200 + `请求失败` 而非 500。
+
+尚无实现、待定（2026-12-01 核实）：删除仍被引用的图标目前**与 Java 一致**——
+`DELETE /api/icon/delete/{iconId}` 不校验引用，直接软删，物品 / 标签保留悬空
+`iconId`（图标文档只含未删除的图标，受影响条目在客户端拿不到图标定义）。此前
+本文档把它写成「有意偏离」，实际从未有过该守卫。是否补实现待定；补实现后即属
+有意偏离，需在前端侧为对齐套件的 `invariant.icon.dangling-ref` 与
+`cross-entity.test.ts` 的对应用例登记豁免。
 
 本轮之后仍未闭合的跟进项：地区更新不校验客户端 `version`（Java 对过期
 版本返回 `data:false`）。

@@ -134,7 +134,7 @@ Spring Security 5.3.9 的默认线上行为。
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `DENY` |
-| `X-XSS-Protection` | `1; mode=block` |
+| `X-XSS-Protection` | `1 ; mode=block` |
 | `Referrer-Policy` | `no-referrer` |
 | `Cache-Control` | `no-cache, no-store, max-age=0, must-revalidate` |
 | `Pragma` | `no-cache` |
@@ -144,20 +144,80 @@ Spring Security 5.3.9 的默认线上行为。
 任一，三件都不再补写——`/oauth/token` 自带的 `Cache-Control: no-store` +
 `Pragma: no-cache` 因此保持原样、不附带 `Expires`，与 Java 一致。
 
-`Vary` 仅在请求携带 `Origin` 头时返回（值为 `origin`，含 CORS 预检）；同源
-GET 与 API 客户端的请求不带 `Vary`，与 Java 一致。
+`Vary` 对齐 Java 实测规则：仅请求携带 `Origin` 不再给映射端点、鉴权拒绝
+（401/403）或未路由网关 404 追加 `Vary`。CORS 预检响应（请求带 `Origin` 且
+CORS 层返回了 `Access-Control-Allow-Methods`）与 api-core 侧 404 响应带
+Java 的三条独立 `Vary` 头（`Origin`、`Access-Control-Request-Method`、
+`Access-Control-Request-Headers`）；非预检跨域响应仅在实际输出
+`Access-Control-Allow-Origin`（如配置 `CORS_ALLOW_ORIGIN` 或 `/cdn`）时附带
+`Vary: origin`。
+
+`Date` 头与 HTTP/1 分帧随 Java 组件归属分流：网关层直接生成的响应（安全过滤
+器的 401/403 拒绝、未路由网关 404 与 Socket.IO 网关 400）**不带** `Date` 且
+保留 `Content-Length`；其余路由产生的响应（业务 handler、框架拒绝、api-core
+404、`/oauth/token`、`/health`、`/metrics`、`/cdn`）带标准 IMF-fixdate 形式
+的 `Date`（如 `Tue, 01 Dec 2026 10:55:00 GMT`）。其中路由产出的非空 JSON 响
+应（任意 `application/json` 参数如 `;charset=UTF-8`，不含 1xx/204/304）剥离
+`Content-Length` 并以无定长流写出（HTTP/1 上由 hyper 走
+`Transfer-Encoding: chunked`），网关自产 JSON 与非 JSON 响应（`*_doc` 二进
+制、`/cdn`、`/metrics`）保持 `Content-Length`。
+
+`Allow` 头仅在 **405** 响应上发送（服务级边界对 401/403 等非 405 响应一律剥
+离），格式为大写 HTTP 方法名按字母序去重并以 `", "` 拼接（如 `GET, HEAD`、
+`POST`）。
+
+### `OPTIONS` 请求
+
+`OPTIONS` 按 Java 的三岔行为应答，而不是一律 200：
+
+- **bare `OPTIONS`**（`Origin` 与 `Access-Control-Request-Method` 未同时携带）
+  不再被 CORS 层短路：与其它方法一样走鉴权与路由——受保护路径无令牌返回
+  403、`/api` 下返回 401 + 裸 `Bearer`、未路由路径返回网关 404、`/ws` 上下文
+  返回网关 400。
+- bare `OPTIONS` 打在**已映射路由**上（该路由未注册 `OPTIONS`）时，得到
+  Spring MVC 的自动 `OPTIONS` 应答：**200**、空体（`Content-Length: 0`、无
+  `Content-Type`）、`Allow: <声明方法>,OPTIONS`（声明序、无空格——仅 POST 的
+  路由给 `POST,OPTIONS`，仅 GET 的路由给 `GET,HEAD,OPTIONS`），并带常规的
+  `Date` 与 Spring Security 头。以鉴权拒绝（401/403）或 404 收场的 bare
+  `OPTIONS` 不带 `Allow`。
+- **真 CORS 预检**（`OPTIONS` 且同时携带 `Origin` 与
+  `Access-Control-Request-Method`）在未配置白名单时（默认部署；Java 从不放行
+  跨域调用方）于路由之前被网关安全层拒绝：`/api` 下 **401** + 裸 `Bearer`
+  challenge（无 `Vary`），其余一切路径（含未路由路径、公开端点与 `/ws`）
+  **403** 空体 + 三条独立 `Vary`（`Origin`、`Access-Control-Request-Method`、
+  `Access-Control-Request-Headers`）；两者均无 `Date`。配置了
+  `CORS_ALLOW_ORIGIN` 时预检照旧由 CORS 层应答（可选的跨域能力保持不变）。
 
 ### 未匹配路由
 
-未注册的路径返回 **404**（早期版本为 501），响应体是 Spring Boot
-`BasicErrorController` 形状的 JSON：
+未注册路径按 Java 网关路由表与鉴权顺序分三类应答：
+
+- **受保护的网关前缀**（`/api`、`/api/**`、`/system`、`/system/**`，含本仓库
+  有意不提供的 Java 域 `/api/route/**`、`/api/punctuate/**`、
+  `/api/punctuate_audit/**`）：先按与映射端点相同的规则鉴权——缺失或空
+  `Authorization` 在 `/api` 下返回 **401**（`WWW-Authenticate: Bearer`）、
+  在 `/system` 下返回 **403**，无效令牌返回 **401**（`invalid_token`），均为空
+  体且不带 `Date` / `Vary` / `Allow`；认证通过后再返回下方 api-core **404**。
+- **已路由的公开路径**（`/v3`、`/swagger-ui` 为前缀路由；`/login`、
+  `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 **EXACT 精确
+  路由**——网关只认路径本身或恰好多一个尾斜杠（`/login/`），更深的子路径如
+  `/login/callback`、`/oauth/token/extra` 属未路由）：直接返回 api-core 侧的
+  Spring Boot `BasicErrorController` **404**（带 `Date`、chunked 分帧，并附带
+  三条独立 `Vary` 头 `Origin` / `Access-Control-Request-Method` /
+  `Access-Control-Request-Headers`）：
 
 ```json
 {"timestamp":"2026-11-13T09:14:37.903+00:00","status":404,"error":"Not Found","message":"","path":"/api/__parity_not_exists__"}
 ```
 
-本仓库有意不提供的 Java 域（`/api/route/**`、`/api/punctuate/**`、
-`/api/punctuate_audit/**`、`/v3/api-docs`）同样以此 404 应答。
+- **未路由路径**（其余全部路径，按路径段匹配，如 `/`、`/does-not-exist`、
+  `/oauth/does-not-exist`、`/api-does-not-exist`）：返回 Spring Cloud Gateway
+  （WebFlux）**404**（`message` 为 JSON `null`，保留 `Content-Length`，带
+  Spring Security 默认头，不带 `Date` 与 `Vary`）：
+
+```json
+{"timestamp":"2026-11-13T09:14:37.903+00:00","path":"/does-not-exist","status":404,"error":"Not Found","message":null,"requestId":"5381f3bb-13"}
+```
 
 ### 框架级请求拒绝
 
@@ -170,7 +230,7 @@ GET 与 API 客户端的请求不带 `Vary`，与 Java 一致。
 | JSON 合法但字段类型不符 / 缺字段 | 400 | `Bad Request` |
 | JSON 语法错误、路径 / 查询参数无法解析 | 400 | `Bad Request` |
 | 缺少 `Content-Type: application/json` | 415 | `Unsupported Media Type` |
-| 路径存在但方法不匹配 | 405（保留 `Allow` 头） | `Method Not Allowed` |
+| 路径存在但方法不匹配 | 405（规整后的 `Allow` 头） | `Method Not Allowed` |
 
 `message` 恒为空串（Java 侧自 Spring Boot 2.3 起默认不外泄异常文案）；原始的
 axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framework`）。
@@ -192,6 +252,9 @@ axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framew
 
 - 失败：HTTP 200 + `error: true`（业务异常 `errorStatus` 500、参数校验
   501），`message` 为业务文案；鉴权失败走真实的 401 / 403 状态码。
+
+- `time`：本地时间，截断至微秒精度（亚秒为 0 时无小数位、整毫秒 3 位、其余
+  微秒 6 位，截断不补零，对齐 Java `LocalDateTime` / `DateTimeFormatter` 分组）。
 
 - `users`：`{"<用户 id>": SysUserSmallVo}`，值固定为 `username` /
   `nickname` / `qq` / `phone` / `logo` / `remark` 六个字符串字段（可为
@@ -256,9 +319,12 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 
 ### `/oauth/token` 的客户端鉴权
 
-每一类 grant（`password` / `refresh_token` / `client_credentials`）都先校验
-**OAuth 客户端**凭据，对照 `oauth_client_details` 表（Java
-`clients.withClientDetails(...)`）。凭据可经两种通道携带，优先级同 Java：
+`/oauth/token` 上任意 HTTP 方法的请求都先校验 **OAuth 客户端**凭据，对照
+`oauth_client_details` 表（Java `clients.withClientDetails(...)`），鉴权通过
+后再检查 HTTP 方法——未携带凭据的非允许方法（如 `DELETE /oauth/token`）因此
+返回与 `POST` 相同的 401 Basic challenge，认证通过后的非允许方法才返回 405
+（`Method Not Allowed`）并附带 `Allow: GET, HEAD, POST`。凭据可经两种通道携
+带，优先级同 Java：
 
 1. 请求参数 `client_id` / `client_secret`（query、`application/x-www-form-urlencoded`
    或 multipart 表单；Java `allowFormAuthenticationForClients()`）；

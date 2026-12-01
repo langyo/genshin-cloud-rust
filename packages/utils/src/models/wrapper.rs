@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, SubsecRound};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -13,6 +13,20 @@ pub const SUCCESS_MESSAGE: &str = "成功";
 /// users 字段的序列化默认值：空对象（前端 `Record<string, SysUserSmallVo>`）
 fn default_users() -> serde_json::Value {
     serde_json::json!({})
+}
+
+/// 将 `CommonResponse.time` 截断到微秒精度后再走 chrono 的默认 ISO 序列化
+/// （`%.f` 分组：亚秒为 0 时无小数位、整毫秒 3 位、其余微秒 6 位，截断不补零），
+/// 对齐 Java `LocalDateTime`（`DateTimeFormatter.ISO_LOCAL_DATE_TIME`）的线上输出。
+/// 反序列化仍沿用 chrono 默认实现，接受客户端传入的任意亚秒位数。
+fn serialize_time_micros<S>(
+    time: &NaiveDateTime,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    time.trunc_subsecs(6).serialize(serializer)
 }
 
 /// 收集 `CommonResponse.users` 的用户 id —— Java
@@ -44,7 +58,9 @@ pub fn audit_user_ids<T>(
 /// - 失败：`message` 为错误文案，`errorStatus` 由调用方按场景指定
 ///   （Java `RestException`：业务异常 500、参数校验 501）；
 /// - `users`：`{用户 id: SysUserSmallVo}`，仅部分端点填充（见各域业务函数），
-///   其余端点为空对象。
+///   其余端点为空对象；
+/// - `time`：本地时间，至多保留微秒精度（截断纳秒、不补零），线上按 0 / 3 / 6
+///   位小数分组输出，与 Java `LocalDateTime` 一致。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommonResponse<T> {
@@ -57,6 +73,7 @@ pub struct CommonResponse<T> {
     ///（Java `SysUserSmallVo`，前端按 key 取昵称）
     #[serde(default = "default_users")]
     pub users: serde_json::Value,
+    #[serde(serialize_with = "serialize_time_micros")]
     pub time: NaiveDateTime,
 }
 
@@ -108,7 +125,9 @@ impl<T> Default for CommonResponse<T> {
             message: SUCCESS_MESSAGE.to_string(),
             data: None,
             users: serde_json::json!({}),
-            time: chrono::Local::now().naive_local(),
+            // 截断至微秒精度（保留本地时钟）：对齐 Java `LocalDateTime` 的
+            // 0 / 3 / 6 位小数分组，不再输出 9 位纳秒。
+            time: chrono::Local::now().naive_local().trunc_subsecs(6),
         }
     }
 }
@@ -210,7 +229,71 @@ mod tests {
         assert_eq!(wire["errorData"], serde_json::Value::Null);
         assert_eq!(wire["data"], serde_json::json!({"id": 7}));
         assert_eq!(wire["users"]["7"]["nickname"], "空荧");
-        assert!(wire["time"].is_string(), "time is an ISO local date-time");
+        let time = wire["time"]
+            .as_str()
+            .expect("time is an ISO local date-time");
+        let frac_len = time
+            .split_once('.')
+            .map(|(_, frac)| frac.len())
+            .unwrap_or(0);
+        assert!(
+            matches!(frac_len, 0 | 3 | 6),
+            "time must use Java microsecond grouping (0/3/6 fractional digits), got {time}"
+        );
+    }
+
+    /// `time` 精度与分组：默认构造成员本身已截断到微秒（无纳秒残余）；序列化对
+    /// 任意纳秒值截断不进位、不补零（整秒 0 位、整毫秒 3 位、其余微秒 6 位）；
+    /// 反序列化仍接受客户端可能发来的任意精度。
+    #[test]
+    fn time_truncates_to_microseconds_and_deserializes_any_precision() {
+        use chrono::{NaiveDate, Timelike};
+
+        let fresh: CommonResponse<()> = CommonResponse::default();
+        assert_eq!(
+            fresh.time.nanosecond() % 1_000,
+            0,
+            "default time must carry at most microsecond precision: {}",
+            fresh.time
+        );
+
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let cases = [
+            // 纳秒截断（不进位）-> 6 位小数
+            (705_961_468, "2026-12-01T11:07:37.705961"),
+            (705_961_999, "2026-12-01T11:07:37.705961"),
+            // 整微秒末位为 0（非整毫秒）-> 6 位小数
+            (668_490_000, "2026-12-01T11:07:37.668490"),
+            // 恰好在毫秒边界 / 截断后落在毫秒边界 -> 3 位小数
+            (668_000_000, "2026-12-01T11:07:37.668"),
+            (668_000_999, "2026-12-01T11:07:37.668"),
+            // 亚秒为 0 / 截断后为 0 -> 无小数位
+            (0, "2026-12-01T11:07:37"),
+            (999, "2026-12-01T11:07:37"),
+        ];
+        for (nanos, expected) in cases {
+            let resp = CommonResponse::<()> {
+                time: base_date.and_hms_nano_opt(11, 7, 37, nanos).unwrap(),
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&resp).expect("serialize envelope");
+            assert_eq!(wire["time"], expected, "nanos = {nanos}");
+        }
+
+        // 反序列化兼容 0 / 3 / 6 / 9 位小数输入。
+        for raw_time in [
+            "2026-12-01T11:07:37",
+            "2026-12-01T11:07:37.668",
+            "2026-12-01T11:07:37.668499",
+            "2026-12-01T11:07:37.705961468",
+        ] {
+            let payload = format!(
+                r#"{{"error":false,"errorStatus":200,"errorData":null,"message":"成功","data":null,"users":{{}},"time":"{raw_time}"}}"#
+            );
+            let parsed: CommonResponse<()> = serde_json::from_str(&payload)
+                .unwrap_or_else(|e| panic!("failed to deserialize time {raw_time}: {e}"));
+            assert_eq!(parsed.time.date(), base_date);
+        }
     }
 
     /// 反序列化：请求方不带 `users`（旧客户端/旧缓存）时回落为空对象。

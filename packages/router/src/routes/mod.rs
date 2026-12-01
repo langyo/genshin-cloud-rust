@@ -9,20 +9,29 @@ mod system;
 // （`ws_handshake_key`）只能在函数层直测。
 pub mod ws;
 
+use std::{
+    convert::Infallible,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+
 use anyhow::Result;
 
 use axum::{
     Json, Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::header::{
         HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_XSS_PROTECTION,
     },
-    http::{StatusCode, Uri},
+    http::{Method, StatusCode},
     middleware::{from_extractor, from_fn},
-    response::IntoResponse,
-    routing::{get, post},
+    response::{IntoResponse, Response},
+    routing::{any, get},
 };
 
+use tower::{Layer, Service};
+use tower_http::cors::Cors;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
@@ -150,6 +159,90 @@ pub fn socketio_layer(router: Router, db: SharedDb) -> Result<Router> {
     socketio::mount(router, db)
 }
 
+/// 将装配好的 `Router`（含组合根追加的 `/ws` 上下文层）包装为服务级入口，在
+/// 整棵路由之外补齐两件 Java 网关行为：
+///
+/// 1. **未配置 CORS 白名单时的真预检拒绝**（[`framework::gateway_preflight_rejection`]）：
+///    在一切路由、中间件与 `/ws` 上下文层之前应答——Java 的网关安全层从不放行
+///    跨域预检（`/api` 401，其余 403 + 三条 `Vary`）。必须放在最外层：`/ws`
+///    上下文层位于 `router()` 之外，预检若先进入路由会撞上 Socket.IO 的非升级
+///    400，与 Java 实测的 403 不符。已配置白名单时预检照旧交给 tower-http
+///    （`CORS_ALLOW_ORIGIN` 的放行语义不变）；
+/// 2. **bare `OPTIONS` 的 Spring 自动 `OPTIONS` 应答与 `Allow` 规整**
+///    （[`framework::spring_auto_options_response`] /
+///    [`framework::normalize_allow_header`]）：bare `OPTIONS` 撞出的带 `Allow`
+///    的 405（axum `MethodRouter` 方法不匹配兜底）改写为 200 + `Allow: …,OPTIONS`
+///    并标 [`framework::SpringAutoOptions`]；`Allow` 规整对非 405 一律剥离
+///    （带该标记的应答除外），405 规整为 Java 的大写字母序 `", "` 格式。
+///
+/// axum 在所有 `Router::layer` 之外才由 `MethodRouter` 附着 `Allow`，因此第 2 件
+/// 必须作为服务级响应映射执行；组合根（`main.rs`）经本函数交付传输层。
+pub fn service(
+    router: Router,
+) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
++ Clone
++ Send
++ 'static {
+    GatewayParityService {
+        inner: router,
+        cors_configured: cors_allowed_origins().is_some(),
+    }
+}
+
+/// [`service`] 的载体（取舍见其文档）：预检拦截在 `call` 入口、`Allow` 规整在
+/// 响应出口，两者都必须位于整棵路由之外。白名单配置与 [`cors_layer`] 读的是
+/// 同一份 `CORS_ALLOW_ORIGIN` 解析（[`cors_allowed_origins`]），保证两处对
+/// 「是否配置了白名单」的判定一致。
+#[derive(Clone)]
+struct GatewayParityService<S> {
+    inner: S,
+    cors_configured: bool,
+}
+
+/// 两个分支（入口短路 / 响应映射）的 future 形状不同，统一装箱——与
+/// `socketio::SocketIoContextService` 同一取舍：每请求一次小分配换零 unsafe。
+type BoxParityFuture = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
+
+impl<S> Service<Request> for GatewayParityService<S>
+where
+    S: Service<Request, Response = Response, Error = Infallible> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = BoxParityFuture;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        let is_preflight = framework::is_cors_preflight(req.method(), req.headers());
+        if is_preflight && !self.cors_configured {
+            let path = req.uri().path().to_owned();
+            return Box::pin(async move { Ok(framework::gateway_preflight_rejection(&path)) });
+        }
+        // bare `OPTIONS` 的自动 `OPTIONS` 改写只在服务边界可行：axum 由
+        // `MethodRouter` 的最外层 future 在所有 `Router::layer` 之外附着
+        // `Allow`，路由内的任何层看到的 405 都还没有 `Allow` 可追加。
+        let is_bare_options = req.method() == Method::OPTIONS && !is_preflight;
+        let future = self.inner.call(req);
+        Box::pin(async move {
+            future.await.map(|response| {
+                let response = if is_bare_options
+                    && response.status() == StatusCode::METHOD_NOT_ALLOWED
+                    && response.headers().contains_key(axum::http::header::ALLOW)
+                {
+                    framework::spring_auto_options_response(response)
+                } else {
+                    response
+                };
+                framework::normalize_allow_header(response)
+            })
+        })
+    }
+}
+
 /// 组装整棵路由树。
 ///
 /// 泛型走向：所有子路由（`api::router` / `system::router` 及其下各域）都
@@ -164,13 +257,17 @@ pub async fn router(db: SharedDb) -> Result<Router> {
 
     // 中间件顺序（自外向内；每层只看得见其内侧产生的响应，`Router::layer`
     // 只作用于调用之前已注册的路由）：
-    //   access_log → 禁缓存三件套 → 安全头 ×4 → Timeout(408) → BodyLimit(413)
-    //   → ExtractUserAgent → ExtractIP → cors_vary → CORS → 框架拒绝改写 → 路由
+    //   access_log → chunked_json → date_header → 禁缓存三件套 → 安全头 ×4
+    //   → Timeout(408) → BodyLimit(413) → ExtractUserAgent → ExtractIP
+    //   → cors_vary → CORS 分流（OptionsAwareCorsLayer）→ 框架拒绝改写 → 路由
     // handler 输出的响应头（含 /oauth/token 的缓存指令）产生于所有响应头层的
     // 内侧，因而对它们可见。在 `router()` 返回之后由组合根追加的层（如
-    // Socket.IO）位于 access_log 之外，不经过这里的任何一层。
+    // Socket.IO）与服务级预检拦截 + `Allow` 规整（[`service`]）位于
+    // access_log 之外。
     let ret = Router::new()
-        .route("/oauth/token", post(system::oauth::oauth).get(system::oauth::oauth))
+        // `/oauth/token` 用 `any` 接住所有方法：Java 先在过滤器层做客户端鉴权，
+        // 鉴权通过后才由端点对非允许方法返回 405（见 `system::oauth::oauth`）。
+        .route("/oauth/token", any(system::oauth::oauth))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/health", get(observability::health))
         .route("/metrics", get(observability::metrics))
@@ -191,9 +288,16 @@ pub async fn router(db: SharedDb) -> Result<Router> {
         // 的路由，上游的错误体因此原样透传，不会被替换成应用自己的 JSON。
         .layer(from_fn(framework::rewrite_framework_rejection))
         .nest_service("/cdn", cdn::cdn_proxy())
+        // CORS 分流层（OptionsAwareCorsLayer，取舍见其文档）：非 OPTIONS 与
+        // 已配置白名单下的真预检走 tower-http Cors（CORS_ALLOW_ORIGIN 语义
+        // 不变）；bare OPTIONS 绕过 CORS 直入路由（Java 不短路非 CORS 的
+        // OPTIONS，tower-http 0.7 却把一切 OPTIONS 当预检放行）；未配置白名单
+        // 的预检已由 service 在最外层拦截，此处仅作 cors_layer_from 单独使用
+        // 时的兜底。
         .layer(cors_layer())
-        // `Vary` 仅在请求带 `Origin` 时出现；必须包在 CORS 层外——预检响应由
-        // CORS 层短路返回，不再经过内层。
+        // `Vary` 按 Java 口径仅写给 CORS 预检（三条独立头）或实际带
+        // `Access-Control-Allow-Origin` 的跨域响应；必须包在 CORS 层外——预检
+        // 响应由 CORS 层短路返回，不再经过内层。
         .layer(from_fn(framework::cors_vary))
         .layer(from_extractor::<crate::middlewares::ExtractUserAgent>())
         .layer(from_extractor::<crate::middlewares::ExtractIP>())
@@ -213,29 +317,37 @@ pub async fn router(db: SharedDb) -> Result<Router> {
         // - nosniff：禁止浏览器对响应体做 MIME 嗅探——/cdn 图片代理硬编码
         //   `Content-Type: image/png`（不随真实文件类型变化），该路径尤其
         //   需要这层兜底；
-        // - X-Frame-Options: DENY、X-XSS-Protection: 1; mode=block（Spring
-        //   Security 5.4 起默认值改为 `0`；Boot 2.3.12 解析到 5.3.9，取 5.3 值）；
+        // - X-Frame-Options: DENY、X-XSS-Protection: 1 ; mode=block（Spring
+        //   Security 5.3.9 字面量带分号前空格；5.4 起默认值改为 `0`，Boot 2.3.12
+        //   解析到 5.3.9，取 5.3 值）；
         // - Referrer-Policy: no-referrer：不向第三方泄漏站内 URL。
         // HSTS 留给 TLS 终结层（本服务纯 HTTP，在此声明反而误导）。
         .layer(SetResponseHeaderLayer::overriding(
             X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
+            framework::X_CONTENT_TYPE_OPTIONS_VALUE,
         ))
         .layer(SetResponseHeaderLayer::overriding(
             X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
+            framework::X_FRAME_OPTIONS_VALUE,
         ))
         .layer(SetResponseHeaderLayer::overriding(
             X_XSS_PROTECTION,
-            HeaderValue::from_static("1; mode=block"),
+            framework::X_XSS_PROTECTION_VALUE,
         ))
         .layer(SetResponseHeaderLayer::overriding(
             REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
+            framework::REFERRER_POLICY_VALUE,
         ))
         // 禁缓存三件套（Cache-Control / Pragma / Expires）：端点已声明缓存指令
         // 时整组不写（/oauth/token 自带 no-store），判定见 `framework::cache_headers`。
         .layer(from_fn(framework::cache_headers))
+        // `Date` 头补齐：关闭 hyper `auto_date_header` 后，仅跳过带
+        // `GatewayGenerated` 标记的网关自产响应（鉴权 401/403、未路由 404），
+        // 其余路由响应补齐 IMF-fixdate。
+        .layer(from_fn(framework::date_header))
+        // 路由产出的非空 JSON 改用流式无定长体（HTTP/1 走 chunked 分帧，对齐
+        // Java api-core）；网关自产响应与非 JSON 响应原样保留 `Content-Length`。
+        .layer(from_fn(framework::chunked_json))
         // 访问日志 + HTTP 指标：最后添加 => 最外层，观察到的 status 是最终值
         // （含超时 408 / fallback 404），且全仓仅此一处打印，不会重复。
         .layer(axum::middleware::from_fn(observability::access_log))
@@ -247,20 +359,117 @@ pub async fn router(db: SharedDb) -> Result<Router> {
     Ok(ret)
 }
 
-/// 未知路由兜底：Spring Boot `BasicErrorController` 形状的 404（Java 网关 /
-/// MVC 对未映射路径的应答）。本仓库不提供的域（`/api/route/**`、
-/// `/api/punctuate/**`、`/api/punctuate_audit/**`、`/v3/api-docs`）同样落
-/// 到这里。
-async fn not_found(uri: Uri) -> axum::response::Response {
-    framework::spring_error_response(StatusCode::NOT_FOUND, uri.path())
+/// 未匹配路径在 Java 网关路由表（`bootstrap.yml` + `TokenConvertFilter`）中的归类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmatchedPath {
+    /// 网关路由且受鉴权保护的前缀（`/api`、`/api/**`、`/system`、`/system/**`）：
+    /// 兜底前先跑与提取器同源的鉴权（缺头 401/403，无效令牌 401），令牌有效后
+    /// 再返回 api-core 侧的 MVC 404。
+    RoutedProtected,
+    /// 网关路由且无需 Bearer 鉴权的路径：`/v3`、`/swagger-ui` 为前缀路由；
+    /// `/login`、`/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为
+    /// EXACT 精确路径（Spring `Path=` 精确模式只多容忍一个尾斜杠），更深的
+    /// 子路径（`/login/callback`、`/oauth/token/extra`）网关未配置路由，归
+    /// [`UnmatchedPath::Unrouted`]。命中时直达 api-core 侧 MVC 404（带三条
+    /// 独立 `Vary` 与 `Date`）。
+    RoutedPublic,
+    /// 网关未配置路由的路径（`/`、`/does-not-exist`、`/oauth/does-not-exist`、
+    /// `/api-does-not-exist` 等）：由网关直接回 WebFlux 404（`message: null`，
+    /// 无 `Date` / 无 `Vary` / 保留 `Content-Length`）。
+    Unrouted,
+}
+
+/// 按路径段判定 `path` 是否落在 `prefix` 之下（精确相等或紧跟 `/`）。
+fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 判定 `path` 是否为网关的 EXACT 精确路由（Spring Cloud Gateway `Path=/login`
+/// 形态）：路径本身，或恰好多一个尾斜杠（`/login/`）。再深一层（`/login//`、
+/// `/login/callback`）都不算——精确模式不做前缀展开，子路径一律未路由。
+fn matches_exact_path(path: &str, exact: &str) -> bool {
+    path == exact || path.strip_prefix(exact) == Some("/")
+}
+
+/// 纯函数：将未命中任何已注册路由的请求路径按 Java 网关路由表分类。
+pub(crate) fn classify_unmatched_path(path: &str) -> UnmatchedPath {
+    const PROTECTED_PREFIXES: [&str; 2] = ["/api", "/system"];
+    const PUBLIC_ROUTED_PREFIXES: [&str; 2] = ["/v3", "/swagger-ui"];
+    // Java 网关按 EXACT 精确路径路由的四条（实测：`/login/` 已路由，
+    // `/login/callback` / `/oauth/token/extra` 未路由回网关 404）。
+    const PUBLIC_ROUTED_EXACT: [&str; 4] = [
+        "/login",
+        "/oauth/token",
+        "/oauth/authorize",
+        "/oauth/check_token",
+    ];
+    if PROTECTED_PREFIXES
+        .iter()
+        .any(|prefix| matches_segment_prefix(path, prefix))
+    {
+        UnmatchedPath::RoutedProtected
+    } else if PUBLIC_ROUTED_PREFIXES
+        .iter()
+        .any(|prefix| matches_segment_prefix(path, prefix))
+        || PUBLIC_ROUTED_EXACT
+            .iter()
+            .any(|exact| matches_exact_path(path, exact))
+    {
+        UnmatchedPath::RoutedPublic
+    } else {
+        UnmatchedPath::Unrouted
+    }
+}
+
+/// 未知路由兜底，按 Java 网关路由表与鉴权顺序分流：
+///
+/// - `/api`、`/api/**` 与 `/system`、`/system/**`（含本仓库不提供的 Java 域
+///   `/api/route/**`、`/api/punctuate/**`、`/api/punctuate_audit/**`）：先复
+///   用 [`crate::middlewares::authenticate_request_parts`] 鉴权（缺头按路径给
+///   401 / 403 空体、无效令牌给 401 空体，均标 `GatewayGenerated`、无 `Date` /
+///   `Vary`）；认证通过后才返回 api-core 侧的 Spring MVC 404（`message: ""`，
+///   带三条独立 `Vary` 与 `Date`，chunked）；
+/// - 其余已路由公开路径（`/v3`、`/swagger-ui` 为前缀路由；`/login`、
+///   `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确
+///   路由，仅路径本身或恰好多一个尾斜杠）：直接返回上述 api-core 404；
+/// - 未路由路径（`/`、`/does-not-exist`、`/oauth/does-not-exist`、
+///   `/api-does-not-exist` 等）：直接返回网关 WebFlux 404（`message: null`，
+///   标 `GatewayGenerated`、无 `Date` / `Vary`、保留 `Content-Length`）。
+async fn not_found(req: Request) -> Response {
+    let (mut parts, _body) = req.into_parts();
+    let path = parts.uri.path().to_owned();
+    match classify_unmatched_path(&path) {
+        UnmatchedPath::Unrouted => framework::gateway_not_found_response(&path),
+        UnmatchedPath::RoutedPublic => framework::spring_not_found_response(&path),
+        UnmatchedPath::RoutedProtected => {
+            if let Err(rejection) = crate::middlewares::authenticate_request_parts(&mut parts).await
+            {
+                return *rejection;
+            }
+            framework::spring_not_found_response(&path)
+        },
+    }
 }
 
 /// 可配置的 CORS 策略：
 /// - `CORS_ALLOW_ORIGIN` 设置允许的源（逗号分隔），未设置时**不允许**任何
 ///   跨域请求（浏览器前端应走同源/Vite 代理）；
 /// - 允许的源会收到 `Authorization` 头放行与标准的 GET/POST/PUT/DELETE。
-fn cors_layer() -> tower_http::cors::CorsLayer {
-    let allowed = std::env::var("CORS_ALLOW_ORIGIN")
+///
+/// 返回 [`OptionsAwareCorsLayer`] 而非裸 `CorsLayer`：在 CORS 放行语义完全
+/// 不变的前提下按请求分流预检 / bare `OPTIONS`（理由见该层文档）。
+fn cors_layer() -> OptionsAwareCorsLayer {
+    cors_layer_from(cors_allowed_origins())
+}
+
+/// `CORS_ALLOW_ORIGIN` 的解析：逗号分隔白名单；未设置 / 空白 = 未配置。
+/// [`cors_layer`] 与 [`service`] 的预检拦截共享同一份解析，保证两处对
+/// 「是否配置了白名单」的判定一致。
+fn cors_allowed_origins() -> Option<Vec<String>> {
+    std::env::var("CORS_ALLOW_ORIGIN")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(|v| {
@@ -268,20 +477,20 @@ fn cors_layer() -> tower_http::cors::CorsLayer {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
-        });
-
-    cors_layer_from(allowed)
+        })
 }
 
 /// [`cors_layer`] 的纯函数形态：显式传入允许的源列表（`None` / 空 = 不允许
 /// 任何源），便于不经进程级环境变量测试已配置 CORS 的分支。
 ///
 /// `Vary` 钉死为空：tower-http 0.7 默认对每个响应无条件追加 `Vary: origin`，
-/// 与 Java（普通响应不带 `Vary`）不一致；改由 [`crate::framework::cors_vary`]
-/// 只在请求携带 `Origin` 时写出。
-pub fn cors_layer_from(allowed: Option<Vec<String>>) -> tower_http::cors::CorsLayer {
+/// 与 Java（普通响应与鉴权拒绝均不带 `Vary`）不一致；改由
+/// [`crate::framework::cors_vary`] 按 Java 口径仅在预检或实际返回
+/// `Access-Control-Allow-Origin` 时写出。
+pub fn cors_layer_from(allowed: Option<Vec<String>>) -> OptionsAwareCorsLayer {
     use tower_http::cors::{AllowOrigin, CorsLayer, Vary};
 
+    let cors_configured = matches!(&allowed, Some(origins) if !origins.is_empty());
     let base = CorsLayer::new()
         .allow_methods([
             axum::http::Method::GET,
@@ -296,13 +505,106 @@ pub fn cors_layer_from(allowed: Option<Vec<String>>) -> tower_http::cors::CorsLa
         ])
         .vary(Vary::list(std::iter::empty()));
 
-    match allowed {
+    let cors = match allowed {
         Some(origins) if !origins.is_empty() => {
             let origins: Vec<HeaderValue> = origins.iter().filter_map(|o| o.parse().ok()).collect();
             base.allow_origin(AllowOrigin::list(origins))
         },
         // 未配置白名单：不发送任何 CORS 头，浏览器默认阻止跨域读取。
         _ => base,
+    };
+    OptionsAwareCorsLayer {
+        cors,
+        cors_configured,
+    }
+}
+
+/// CORS 分流层：占据 `router()` 中 CORS 层的位置（`cors_vary` 之外、框架拒绝
+/// 改写之内），按请求把流量分给两份内层服务（取舍对齐 Java 实测）：
+///
+/// - **非 `OPTIONS` 请求**与**已配置白名单时的真预检** → tower-http `Cors`：
+///   `CORS_ALLOW_ORIGIN` 的放行语义完全不变（真预检仍由 CORS 层直接应答，
+///   `cors_vary` 照常补三条 `Vary`）；
+/// - **未配置白名单时的真预检** → [`framework::gateway_preflight_rejection`]。
+///   生产路径上 [`service`] 已在整棵路由之外先行拦截（覆盖 `/ws` 上下文层），
+///   这里是 [`cors_layer_from`] 被单独使用时的兜底；
+/// - **bare `OPTIONS`**（其余一切 `OPTIONS`，含只带 `Origin` 或只带
+///   `Access-Control-Request-Method` 之一的）→ 绕过 `Cors` 直入路由。Java 从不
+///   短路非 CORS 的 `OPTIONS`（照常鉴权、路由、404、405），而 tower-http 0.7
+///   把所有 `OPTIONS` 一律当预检 200 放行且无法豁免，只能旁路；响应头层
+///   （安全头 / 禁缓存 / `Date` / 访问日志）都在本层之外，对 bare `OPTIONS`
+///   照常生效。
+///
+/// 公开类型：[`cors_layer_from`]（本 crate 的公开 API，HTTP 层测试直接挂载
+/// toy 路由用）返回本层。
+#[derive(Clone)]
+pub struct OptionsAwareCorsLayer {
+    cors: tower_http::cors::CorsLayer,
+    cors_configured: bool,
+}
+
+impl<S> Layer<S> for OptionsAwareCorsLayer
+where
+    S: Service<Request, Response = Response, Error = Infallible> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    type Service = OptionsAwareCors<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        OptionsAwareCors {
+            // `Cors` 包一份内层克隆；bare `OPTIONS` 走另一份未包 CORS 的直通。
+            cors: self.cors.layer(inner.clone()),
+            bare: inner,
+            cors_configured: self.cors_configured,
+        }
+    }
+}
+
+/// [`OptionsAwareCorsLayer`] 产生的服务；分流规则见该层文档。公开类型
+/// （公开层的关联 `Service`），字段不外泄。
+#[derive(Clone)]
+pub struct OptionsAwareCors<S> {
+    cors: Cors<S>,
+    bare: S,
+    cors_configured: bool,
+}
+
+/// 两个分支的 future 类型不同（`Cors` 的预检应答是它自己的包装类型），统一
+/// 装箱——每个请求一次小分配，换零 unsafe / 零手写 pin 投影（与
+/// `socketio::SocketIoContextService` 同一取舍）。
+type BoxOptionsFuture = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
+
+impl<S> Service<Request> for OptionsAwareCors<S>
+where
+    S: Service<Request, Response = Response, Error = Infallible> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = BoxOptionsFuture;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        ready!(self.cors.poll_ready(cx))?;
+        self.bare.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        if req.method() != Method::OPTIONS {
+            return Box::pin(self.cors.call(req));
+        }
+        if framework::is_cors_preflight(req.method(), req.headers()) {
+            if self.cors_configured {
+                // 已配置白名单：真预检仍由 tower-http 应答（放行语义不变）。
+                return Box::pin(self.cors.call(req));
+            }
+            let path = req.uri().path().to_owned();
+            return Box::pin(async move { Ok(framework::gateway_preflight_rejection(&path)) });
+        }
+        // bare OPTIONS：绕过 CORS 层直入路由（鉴权 / 路由 / 兜底照常判定）。
+        // 405 → Spring 自动 OPTIONS 的改写不在路由内完成：axum 在所有
+        // `Router::layer` 之外才附着 `Allow`，故由服务边界的 [`service`]
+        //（[`framework::spring_auto_options_response`]）执行。
+        Box::pin(self.bare.call(req))
     }
 }
 
@@ -420,5 +722,81 @@ mod tests {
         assert!(body.error);
         assert_eq!(body.error_status, 403);
         assert_eq!(body.message, "Forbidden");
+    }
+
+    /// 未知路径分类器（Java 网关路由表）：受保护前缀与 `/v3` / `/swagger-ui`
+    /// 按路径段切分；`/login` 等四条是 EXACT 精确路由——只认路径本身或恰好
+    /// 一个尾斜杠，更深子路径（`/login/callback`、`/oauth/token/extra`）网关
+    /// 未配置路由，回网关 404。边界段名不串味。
+    #[test]
+    fn classify_unmatched_path_matches_java_gateway_route_table() {
+        for path in [
+            "/api",
+            "/api/",
+            "/api/does-not-exist",
+            "/api/__parity_not_exists__",
+            "/system",
+            "/system/",
+            "/system/does-not-exist/x",
+            "/system/role/list/",
+        ] {
+            assert_eq!(
+                classify_unmatched_path(path),
+                UnmatchedPath::RoutedProtected,
+                "{path}"
+            );
+        }
+
+        for path in [
+            "/v3",
+            "/v3/",
+            "/v3/does-not-exist",
+            "/v3/api-docs",
+            "/swagger-ui",
+            "/swagger-ui/",
+            "/swagger-ui/does-not-exist",
+            // EXACT 精确路由：路径本身 + 恰好多一个尾斜杠。
+            "/login",
+            "/login/",
+            "/oauth/token",
+            "/oauth/token/",
+            "/oauth/authorize",
+            "/oauth/check_token",
+        ] {
+            assert_eq!(
+                classify_unmatched_path(path),
+                UnmatchedPath::RoutedPublic,
+                "{path}"
+            );
+        }
+
+        for path in [
+            "/",
+            "/does-not-exist",
+            "/foo/bar",
+            "/oauth",
+            "/oauth/does-not-exist",
+            "/oauth/token2",
+            "/api-does-not-exist",
+            "/apifoo",
+            "/system2",
+            "/v30",
+            "/swagger-ui2",
+            "/login-extra",
+            // 精确路由的更深子路径 / 双尾斜杠：网关未配置路由。
+            "/login/callback",
+            "/login//",
+            "/oauth/token/extra",
+            "/favicon.ico",
+            "/webjars/x",
+            "/actuator/health",
+            "/cdn/x",
+        ] {
+            assert_eq!(
+                classify_unmatched_path(path),
+                UnmatchedPath::Unrouted,
+                "{path}"
+            );
+        }
     }
 }

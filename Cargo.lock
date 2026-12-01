@@ -88,6 +88,8 @@ dependencies = [
  "bzip2",
  "chrono",
  "env_logger",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "log",
  "md5",

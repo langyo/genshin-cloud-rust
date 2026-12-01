@@ -177,9 +177,8 @@ per request (`routes/socketio.rs`; the decision is the pure function
   1. The context itself (`/ws`, `/ws/`) always goes to Socket.IO.
 
   1. A deeper path goes to Socket.IO only when it carries the engine.io
-     protocol params (`EIO` + `transport`, present on every engine.io request,
-     e.g. a polling session request
-     `/ws/<sid>/?EIO=4&transport=polling&sid=…`).
+     protocol params (`EIO` + `transport`, e.g.
+     `/ws/<sid>/?EIO=4&transport=websocket&sid=…` or polling requests).
 
   1. Everything else goes to the router — the raw endpoint
      `GET /ws/{userId}` (including the `?token=` channel) stays reachable
@@ -187,12 +186,17 @@ per request (`routes/socketio.rs`; the decision is the pure function
      the context are not affected (matched on path segments: `/wsfoo` is not
      under `/ws`).
 
-- **Bare `GET /ws/` probe** (report scenario `ws.endpoint.probe`): the context
-
-root is the engine.io endpoint, so a probe without engine.io params is
-answered by engine.io with **400 + JSON**
-(`{"code":"0","message":"Transport unknown"}`) — the same 400 + JSON Java
-gives the same probe, instead of the unknown-route fallback.
+- **WebSocket upgrades only; non-upgrade requests get Java gateway 400**
+  (updated 2026-12-01; report scenario `ws.endpoint.probe`): the Java gateway
+  routes `Path=/ws,/ws/**` to an `lb:ws://` route, forwarding only WebSocket
+  upgrades and answering every other HTTP request on `/ws/**` (bare `GET /ws/`,
+  polling handshake `GET /ws/?EIO=4&transport=polling`, etc.) with a WebFlux
+  **400 + JSON** (`{"timestamp","path","status":400,"error":"Bad Request","message":"","requestId"}`)
+  and Spring Security headers. The frontend only ever uses
+  `transports: ['websocket']`, so polling transport is not offered. Any
+  request routed to `Target::SocketIo` without WebSocket upgrade headers
+  (`Connection: upgrade` + `Upgrade: websocket`) is answered directly by the
+  context layer with that gateway 400 instead of reaching socketioxide.
 
 - **Handshake auth is not relaxed (deliberate deviation)**: the channel moved
 
@@ -210,19 +214,19 @@ identity never receives a push.
 
 - **Layering (unchanged)**: the composition root (`main`) wraps `router()` in
 
-the context layer through `routes::socketio_layer`, so engine.io responses
-(the 101 upgrade, polling, the 400 probe) do not pass through the router's
-60 s timeout, CORS, security headers or access log — the same behaviour the
-`/socket.io` deployment had. The websocket transport is not subject to CORS;
-enabling cross-origin polling later would require moving the layer into the
-router's middleware stack.
+the context layer through `routes::socketio_layer`, so engine.io 101 upgrade
+responses do not pass through the router's 60 s timeout, CORS, security
+headers or access log — the same behaviour the `/socket.io` deployment had.
+Non-upgrade 400 responses synthesized by the context layer explicitly attach
+the Spring Security 5.3 default security and no-cache headers (and no `Date`
+or `Vary`).
 
-- **Tests**: unit tests in `routes/socketio.rs` cover path resolution and the
+- **Tests**: unit tests in `routes/socketio.rs` cover path resolution, the
 
-dispatch matrix; `tests/rust/tests/http_layer_test.rs` drives the full
-assembly oneshot (the engine.io handshake on `/ws/` and the upgrade request
-on `/ws/<sid>/`, pass-through of the 101 upgrade, the bare 400 probe, the raw
-endpoint left untouched, the handshake with auth on and off, the
-`WS_SOCKETIO_PATH` override); `tests/python/test_ws_socketio.py` now targets
-`/ws` and adds the endpoint probe, coexistence and polling transport
-assertions — it needs a live backend to run.
+dispatch matrix and WebSocket upgrade detection; `tests/rust/tests/http_layer_test.rs`
+drives the full assembly oneshot (101 upgrade pass-through on `/ws/` and
+`/ws/<sid>/`, gateway 400 + Spring headers for bare `/ws/` and polling
+requests, the raw endpoint left untouched, the `WS_SOCKETIO_PATH` override);
+`tests/python/test_ws_socketio.py` targets `/ws` and verifies the gateway 400
+on bare/polling probes, coexistence, handshake auth, message envelopes and
+`rttcheck` — it needs a live backend to run.
