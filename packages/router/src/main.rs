@@ -1,16 +1,25 @@
 use anyhow::Result;
+use std::convert::Infallible;
+use std::future::Future;
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::pin;
 
-use axum::serve;
-use tokio::net::TcpListener;
+use axum::{body::Body, extract::ConnectInfo, http::Request, response::Response};
+use hyper::body::Incoming;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
+use tokio::{net::TcpListener, sync::watch};
+use tower::{Service, ServiceExt};
 
 // The route table and middlewares live in the crate's lib target so the
 // integration tests can drive the assembled Router directly (oneshot); this
 // binary only does process-level wiring around it.
 use _database::init_db_conn;
-use _router::routes::{router, socketio_layer};
+use _router::routes::{router, service, socketio_layer};
 
 /// 已知占位符 JWT_SECRET（比较时去空白、转小写）：示例/文档值被原样复制
 /// 进生产配置是最常见的密钥泄漏来源（看过文档的人都能伪造 token），
@@ -180,17 +189,94 @@ async fn main() -> Result<()> {
 
     // Socket.IO 兼容通道：挂在 Java 的上下文路径（默认 /ws），与裸 WS
     // /ws/{userId} 按请求分流；事件经共享注册表转发给两种客户端。
-    let router = socketio_layer(router(db.clone()).await?, db)?
-        .into_make_service_with_connect_info::<SocketAddr>();
+    // 再包一层 routes::service：在整棵路由（含 /ws 上下文层）之外做两件 Java
+    // 网关行为——未配置 CORS 白名单时在一切组件之前拒绝真预检（放在最外层才
+    // 能覆盖 /ws，否则预检会先撞上 Socket.IO 的非升级 400），以及按 Java 口径
+    // 规整 Allow 响应头（非 405 一律剥离、405 规整为大写字母序；axum 在
+    // Router::layer 之外才附着 Allow，只能由服务级响应映射处理）。
+    let app = service(socketio_layer(router(db.clone()).await?, db)?);
 
     let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
         .await
         .expect("Failed to bind");
     // 优雅停机：tini 转发的 SIGTERM / Ctrl+C 触发 shutdown_signal——先广播
     // 关闭 WS 会话，再等 HTTP 在途请求排空后退出（细节见 shutdown_signal）。
-    serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // 使用自定义 hyper-util accept 循环关闭 HTTP/1 `auto_date_header`，
+    // 使网关侧响应（鉴权 401/403、未路由 404、/ws 400、101 升级）不带 `Date` 头。
+    serve_without_auto_date(listener, app, shutdown_signal()).await;
 
     Ok(())
+}
+
+/// 复刻 `axum::serve(...).with_graceful_shutdown(...)` 的 accept 循环，唯一差异是
+/// 在 hyper-util 的 HTTP/1 builder 上关闭 `auto_date_header(false)`（axum 0.8 未暴露
+/// 该开关）。每个连接注入 `ConnectInfo<SocketAddr>`、保留 `serve_connection_with_upgrades`
+/// （WebSocket 101 升级必需），并在停机信号到达后停止接收新连接、通知每条活跃连接
+/// `graceful_shutdown()` 并等待全部连接任务退出。
+async fn serve_without_auto_date<S, F>(listener: TcpListener, app: S, signal: F)
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible, Future: Send + 'static>
+        + Clone
+        + Send
+        + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (signal_tx, signal_rx) = watch::channel(());
+    tokio::spawn(async move {
+        signal.await;
+        drop(signal_rx);
+    });
+
+    let (close_tx, close_rx) = watch::channel(());
+
+    loop {
+        let (io, remote_addr) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(err) => {
+                    log::warn!("failed to accept TCP connection: {err}");
+                    continue;
+                },
+            },
+            _ = signal_tx.closed() => break,
+        };
+
+        let io = TokioIo::new(io);
+        let tower_service = app.clone().map_request(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(remote_addr));
+            req.map(Body::new)
+        });
+        let hyper_service = TowerToHyperService::new(tower_service);
+        let signal_tx = signal_tx.clone();
+        let close_rx = close_rx.clone();
+
+        tokio::spawn(async move {
+            let mut builder = Builder::new(TokioExecutor::new());
+            builder.http1().auto_date_header(false);
+
+            let mut conn = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
+            let mut shutting_down = false;
+
+            loop {
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(err) = result {
+                            tracing::trace!("failed to serve connection: {err:#}");
+                        }
+                        break;
+                    },
+                    _ = signal_tx.closed(), if !shutting_down => {
+                        shutting_down = true;
+                        conn.as_mut().graceful_shutdown();
+                    },
+                }
+            }
+
+            drop(close_rx);
+        });
+    }
+
+    drop(close_rx);
+    drop(listener);
+    close_tx.closed().await;
 }

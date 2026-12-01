@@ -245,9 +245,20 @@ Java `dev-single` reference (Jackson 2.12 request semantics):
 
 Deliberately not replicated (Java defects or crashes): Java NPE/500 on a
 missing `isTraverse`, a missing marker `id`, a missing marker `itemList`, a
-nonexistent area on update/delete; the icon-deletion guard (an icon that is
-still referenced cannot be deleted); too-long area names answer 200 +
+nonexistent area on update/delete; too-long area names answer 200 +
 `请求失败` instead of a 500.
+
+Not implemented yet, decision pending (verified 2026-12-01): deleting an icon
+that is still referenced currently behaves **exactly like Java** —
+`DELETE /api/icon/delete/{iconId}` performs no reference check and
+soft-deletes the icon, leaving a dangling `iconId` on items / tags (the icon
+document only contains live icons, so the affected entries lose their icon
+definition on the client). An earlier revision of this document listed an
+"icon-deletion guard" as a deliberate deviation; no such guard ever existed.
+Whether to add one is still open. Once added it becomes a deliberate deviation
+and needs frontend-side waivers for the parity scenario
+`invariant.icon.dangling-ref` and the corresponding `cross-entity.test.ts`
+case.
 
 Follow-ups still open after this wave: area update ignores the client
 `version` (Java answers `data:false` on a stale version).

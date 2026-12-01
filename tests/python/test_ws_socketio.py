@@ -1,8 +1,9 @@
 # 覆盖面：Socket.IO 兼容通道——挂在 Java 的上下文路径 `/ws`（`WS_SOCKETIO_PATH`
-# 的默认值；socketioxide）：上下文端点探测、与裸 WS 端点的共存、握手鉴权矩阵、
-# `message` 事件信封（MarkerAdded / MarkerBinaryPurged）、`rttcheck` 回环。
-# 依赖 `python-socketio` + `aiohttp`（AsyncClient 的 websocket / 轮询传输都走
-# aiohttp）；未安装时自跳过。
+# 的默认值；socketioxide）：上下文端点探测（非升级请求与轮询握手均返回 Java
+# 网关 400）、与裸 WS 端点的共存、握手鉴权矩阵、`message` 事件信封
+# （MarkerAdded / MarkerBinaryPurged）、`rttcheck` 回环。
+# 依赖 `python-socketio` + `aiohttp`（AsyncClient 的 websocket 传输走 aiohttp）；
+# 未安装时自跳过。
 """Socket.IO compatibility regression (context endpoint, handshake auth, message envelope, rttcheck)."""
 import pathlib
 import sys
@@ -143,39 +144,75 @@ async def ws_reject_cases():
     return results
 
 
+def _probe_raw(path):
+    """发送无升级头的 GET 请求，返回 (status, lower_headers, parsed_json_or_text)。"""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{BASE}{path}", headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = resp.status
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        headers = {k.lower(): v for k, v in exc.headers.items()}
+        raw = exc.read().decode("utf-8", errors="replace")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        body = raw
+    return status, headers, body
+
+
+def _check_gateway_400(label, path, expected_path):
+    st, hdrs, body = _probe_raw(path)
+    body_ok = (
+        isinstance(body, dict)
+        and body.get("status") == 400
+        and body.get("error") == "Bad Request"
+        and body.get("path") == expected_path
+        and body.get("message") == ""
+        and isinstance(body.get("requestId"), str)
+    )
+    hdrs_ok = (
+        hdrs.get("x-content-type-options") == "nosniff"
+        and hdrs.get("x-frame-options") == "DENY"
+        and hdrs.get("x-xss-protection") == "1 ; mode=block"
+        and hdrs.get("referrer-policy") == "no-referrer"
+        and hdrs.get("pragma") == "no-cache"
+        and hdrs.get("expires") == "0"
+    )
+    check(
+        f"{label} returns Java gateway 400 with Spring headers",
+        st == 400 and body_ok and hdrs_ok,
+        f"st={st} body={str(body)[:120]} xss={hdrs.get('x-xss-protection')!r}",
+    )
+
+
 def context_endpoint():
-    """裸探测 `GET /ws/`（无 engine.io 参数，对齐 Java `ws.endpoint.probe`）：
-    上下文根即 engine.io 端点 → 400 + JSON 错误体（Java 同为 400 + JSON）。"""
-    st, pr = call("GET", "/ws/")
-    check("GET /ws/ probe is 400 with a JSON error body",
-          st == 400 and isinstance(pr, dict) and "message" in pr, f"st={st} {str(pr)[:120]}")
+    """非升级请求（裸探测 `GET /ws/` 与轮询握手 `GET /ws/?EIO=4&transport=polling`）
+    均不进入 socketioxide，返回 Java 网关（Spring Cloud Gateway `lb:ws://`）的
+    400 + WebFlux JSON 错误体与 Spring 安全响应头。"""
+    _check_gateway_400("GET /ws/ bare probe", "/ws/", "/ws/")
+    _check_gateway_400(
+        "GET /ws/?EIO=4&transport=polling",
+        "/ws/?EIO=4&transport=polling",
+        "/ws/",
+    )
 
     # 共存：`GET /ws/{userId}`（无 engine.io 参数）仍落在路由的裸 WS 端点，
-    # 不被 Socket.IO 吞成 engine.io 的 JSON 400（"Transport unknown"，带 `code`）。
-    # 非升级请求由 WS 提取器以 400 拒绝，框架层把这类纯文本 4xx 改写成 Spring
-    # 形状的 JSON 错误体（带请求路径 `path`）。握手鉴权矩阵（401 / 403）见
-    # test_ws_res.py。
+    # 不被 Socket.IO 吞成网关 400（不带 `requestId`）。非升级请求由 WS 提取器
+    # 以 400 拒绝，框架层把这类纯文本 4xx 改写成 Spring 形状的 JSON 错误体
+    # （带请求路径 `path`）。握手鉴权矩阵（401 / 403）见 test_ws_res.py。
     raw_path = f"/ws/{PUNC_ID}"
     st, pr = call("GET", raw_path)
     from_router = not isinstance(pr, dict) or (
-        "code" not in pr and pr.get("path") == raw_path
+        "requestId" not in pr and pr.get("path") == raw_path
     )
     check("raw endpoint /ws/{userId} is not swallowed by Socket.IO",
           st == 400 and from_router, f"st={st} {str(pr)[:120]}")
-
-
-async def polling_flow():
-    """轮询传输同样经 `/ws` 上下文（握手 / POST / GET 都落在 `/ws/?...&sid=`）。"""
-    sio, _ = await ws_connect(punctuate, PUNC_ID, transports=("polling",))
-    if not sio.connected:
-        check("socket.io connect (valid token, polling transport)", False, "not connected")
-        return
-    check("socket.io connect (valid token, polling transport)", True)
-
-    got = await rttcheck_roundtrip(sio)
-    check("rttcheck echo over polling",
-          "sendTimestamp" in got and "receiveTimestamp" in got, str(got)[:120])
-    await sio.disconnect()
 
 
 async def main_flow():
@@ -237,8 +274,5 @@ for label, rejected, detail in asyncio.run(ws_reject_cases()):
 
 section("Socket.IO message flow")
 asyncio.run(main_flow())
-
-section("Socket.IO polling transport")
-asyncio.run(polling_flow())
 
 sys.exit(summary())

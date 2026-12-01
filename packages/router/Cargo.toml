@@ -39,6 +39,17 @@ bcrypt = { workspace = true }
 bzip2 = { workspace = true }
 chrono = { workspace = true }
 env_logger = { workspace = true }
+# hyper / hyper-util：main.rs 自定义 accept 循环以关闭 HTTP/1 的
+# `auto_date_header`（axum::serve 未暴露该开关），使 Java 网关侧响应
+# （鉴权 401/403、/ws 400、101 升级）不带 `Date` 头，其余响应由路由内
+# `framework::date_header` 统一补齐。版本已在 Cargo.lock 中经 axum 锁定。
+hyper = { version = "^1", default-features = false }
+hyper-util = { version = "^0.1", default-features = false, features = [
+  "server-auto",
+  "http1",
+  "tokio",
+  "service",
+] }
 jsonwebtoken = { workspace = true }
 log = { workspace = true }
 md5 = { workspace = true }
@@ -58,11 +69,10 @@ serde_json = { workspace = true }
 socketioxide = { workspace = true }
 strum = { workspace = true }
 tokio = { workspace = true }
-# tower：直接依赖只为取 `Layer` / `Service` trait（默认特性全关；axum 0.8
-# 并不导出它们）。`/ws` 上下文仲裁层（routes::socketio）是自定义 tower 层：
-# socketioxide 只按路径前缀分流，无法与同上下文的裸 WS 端点共存，需在它
-# 外侧按请求判定去向。
-tower = { version = "^0.5", default-features = false }
+# tower：直接依赖只为取 `Layer` / `Service` / `ServiceExt` trait（axum 0.8
+# 并不导出它们）。`/ws` 上下文仲裁层（routes::socketio）是自定义 tower 层，
+# `main.rs` 的自定义 accept 循环用 `ServiceExt::map_request` 注入 `ConnectInfo`。
+tower = { version = "^0.5", default-features = false, features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 urlencoding = "2"

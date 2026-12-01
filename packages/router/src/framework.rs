@@ -1,24 +1,42 @@
 //! HTTP 框架层行为对齐（Java 基线 = Spring Boot 2.3.12 + Spring Security 5.3.9）。
 //!
-//! Java 侧与业务无关的「框架级」线上行为全部来自 Spring 默认配置。本模块在
-//! axum 上复刻其中前端可观测、又无法直接用现成层表达的部分，均由
-//! [`crate::routes::router`] 挂载：
+//! Java 侧与业务无关的「框架级」线上行为全部来自 Spring / Spring Cloud Gateway
+//! 默认配置。本模块在 axum 上复刻其中前端与线上契约可观测、又无法直接用现成层
+//! 表达的部分，均由 [`crate::routes::router`] 或 [`crate::routes::service`] 挂载：
 //!
 //! - [`cache_headers`]：Spring Security 禁缓存三件套（`Cache-Control` /
 //!   `Pragma` / `Expires`）的整组判定（固定安全头由 `SetResponseHeaderLayer`
 //!   负责，见 router）；
 //! - [`rewrite_framework_rejection`]：axum 提取器 / 方法路由的纯文本拒绝改写为
 //!   Spring Boot `BasicErrorController` 错误体（400 / 405 / 415，422 归并为 400）；
-//! - [`spring_error_response`]：上述错误体的构造器，未知路由的 404 兜底同用；
-//! - [`cors_vary`]：`Vary` 头仅在请求携带 `Origin` 时出现。
+//! - [`spring_error_response`] / [`spring_not_found_response`] /
+//!   [`gateway_error_response`] / [`gateway_not_found_response`]：api-core（Spring
+//!   MVC）与网关（Spring Cloud Gateway / WebFlux）两套错误体构造器；
+//! - [`date_header`]：按组件归属补齐 IMF-fixdate `Date`（跳过带
+//!   [`GatewayGenerated`] 标记的网关自产响应）；
+//! - [`chunked_json`]：将非网关产出的非空 JSON 响应体转为无定长流，使 hyper 在
+//!   HTTP/1 上以 `Transfer-Encoding: chunked` 分帧（对齐 Java api-core）；
+//! - [`cors_vary`]：仅对 CORS 预检（三条独立 `Vary`）或实际带
+//!   `Access-Control-Allow-Origin` 的跨域响应写 `Vary`；
+//! - [`is_cors_preflight`] / [`gateway_preflight_rejection`]：未配置 CORS 白名单
+//!   时，真预检（`OPTIONS` + `Origin` + `Access-Control-Request-Method`）在一切
+//!   路由与组件之前按网关安全口径拒绝（`/api` 401 + 裸 `Bearer`，其余 403 +
+//!   三条独立 `Vary`）；
+//! - [`spring_auto_options_response`]：bare `OPTIONS` 撞上已映射路由的方法
+//!   不匹配 405（带 `Allow`）时，在服务边界改写为 Spring MVC 的自动 `OPTIONS`
+//!   应答（200 空体 + `Allow` 追加 `,OPTIONS`，带 [`SpringAutoOptions`] 标记）；
+//!   必须在服务边界执行——axum 在所有 `Router::layer` 之外才附着 `Allow`；
+//! - [`normalize_allow_header`]：服务边界规整 `Allow`——非 405 一律剥离（带
+//!   [`SpringAutoOptions`] 标记的自动 `OPTIONS` 应答除外），405 按 Java 口径
+//!   大写排序去重并以 `", "` 拼接。
 //!
 //! 业务层契约不在本模块范围：`RouteError` 的 R 包装（HTTP 200 + `errorStatus`）
 //! 见 [`crate::routes::internal_error`]，鉴权的 401/403 保持各自形状。
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     extract::Request,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -36,6 +54,124 @@ pub struct SpringError<'a> {
     pub message: &'static str,
     pub path: &'a str,
 }
+
+/// Spring Cloud Gateway（WebFlux `DefaultErrorAttributes`）的错误体；字段顺序
+/// 即 JSON 键序（`timestamp`, `path`, `status`, `error`, `message`, `requestId`）。
+///
+/// 适用两类网关自产响应：
+/// - `/ws/**` 非 WebSocket 升级请求：`status = 400`，`message = Some("")`（JSON `""`）；
+/// - 网关未配置路由前缀的未知路径：`status = 404`，`message = None`（JSON `null`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayError<'a> {
+    pub timestamp: String,
+    pub path: &'a str,
+    pub status: u16,
+    pub error: &'static str,
+    pub message: Option<&'static str>,
+    pub request_id: String,
+}
+
+/// 生成类似 reactor-netty 日志前缀的 `requestId`（8 位小写十六进制 + `-` +
+/// 2 位小写十六进制，如 `5381f3bb-13`）。
+fn next_gateway_request_id() -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]
+    )
+}
+
+/// 构造指定状态码与 `message`（`Some("")` 序列化为空串，`None` 序列化为 `null`）
+/// 的 Spring Cloud Gateway（WebFlux）错误体。
+pub fn gateway_error_with_message<'a>(
+    status: StatusCode,
+    path: &'a str,
+    message: Option<&'static str>,
+) -> GatewayError<'a> {
+    GatewayError {
+        timestamp: chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3f+00:00")
+            .to_string(),
+        path,
+        status: status.as_u16(),
+        error: status.canonical_reason().unwrap_or(""),
+        message,
+        request_id: next_gateway_request_id(),
+    }
+}
+
+/// 构造指定状态码的 Spring Cloud Gateway（WebFlux）错误体（`message` 为空串，
+/// 用于 `/ws` 非升级 400）。
+pub fn gateway_error(status: StatusCode, path: &str) -> GatewayError<'_> {
+    gateway_error_with_message(status, path, Some(""))
+}
+
+/// [`gateway_error_with_message`] 的 JSON 文本。
+pub fn gateway_error_body_with_message(
+    status: StatusCode,
+    path: &str,
+    message: Option<&'static str>,
+) -> String {
+    serde_json::to_string(&gateway_error_with_message(status, path, message))
+        .expect("gateway error body serializes")
+}
+
+/// [`gateway_error`] 的 JSON 文本（`message: ""`）。
+pub fn gateway_error_body(status: StatusCode, path: &str) -> String {
+    gateway_error_body_with_message(status, path, Some(""))
+}
+
+/// 以 Spring Cloud Gateway 错误体响应：状态码原样，`content-type: application/json`，
+/// 显式附带 Spring Security 5.3 安全响应头与禁缓存三件套，并标记
+/// [`GatewayGenerated`]（不补 `Date`、保留 `Content-Length` 而非 chunked、不带 `Vary`）。
+pub fn gateway_error_response_with_message(
+    status: StatusCode,
+    path: &str,
+    message: Option<&'static str>,
+) -> Response {
+    let mut response = (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        gateway_error_body_with_message(status, path, message),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(name, value);
+    }
+    apply_cache_headers(status, headers);
+    response.extensions_mut().insert(GatewayGenerated);
+    response
+}
+
+/// `/ws` 非 WebSocket 升级请求的网关错误响应（`message: ""`）。
+pub fn gateway_error_response(status: StatusCode, path: &str) -> Response {
+    gateway_error_response_with_message(status, path, Some(""))
+}
+
+/// 未配置网关路由前缀的路径兜底 404（Spring Cloud Gateway WebFlux 404，
+/// `message: null`，无 `Date` / 无 `Vary` / 保留 `Content-Length`）。
+pub fn gateway_not_found_response(path: &str) -> Response {
+    gateway_error_response_with_message(StatusCode::NOT_FOUND, path, None)
+}
+
+/// Spring Security 5.3 `HeadersConfigurer` 默认安全响应头（`X-XSS-Protection`
+/// 保留 Spring Security 5.3 的字面量空格 `1 ; mode=block`）。
+pub(crate) const X_CONTENT_TYPE_OPTIONS_VALUE: HeaderValue = HeaderValue::from_static("nosniff");
+pub(crate) const X_FRAME_OPTIONS_VALUE: HeaderValue = HeaderValue::from_static("DENY");
+pub(crate) const X_XSS_PROTECTION_VALUE: HeaderValue = HeaderValue::from_static("1 ; mode=block");
+pub(crate) const REFERRER_POLICY_VALUE: HeaderValue = HeaderValue::from_static("no-referrer");
+
+const SECURITY_HEADERS: [(header::HeaderName, HeaderValue); 4] = [
+    (header::X_CONTENT_TYPE_OPTIONS, X_CONTENT_TYPE_OPTIONS_VALUE),
+    (header::X_FRAME_OPTIONS, X_FRAME_OPTIONS_VALUE),
+    (header::X_XSS_PROTECTION, X_XSS_PROTECTION_VALUE),
+    (header::REFERRER_POLICY, REFERRER_POLICY_VALUE),
+];
 
 /// 构造指定状态码的 Spring 错误体。
 ///
@@ -72,6 +208,34 @@ pub fn spring_error_response(status: StatusCode, path: &str) -> Response {
         spring_error_body(status, path),
     )
         .into_response()
+}
+
+/// Java api-core（Spring MVC / Spring CORS）对未映射路由 404 与 CORS 预检
+/// 写出的三条独立 `Vary` 头值（保留 Spring 大小写拼写，逐行追加）。
+pub(crate) const SPRING_CORS_VARY_VALUES: [HeaderValue; 3] = [
+    HeaderValue::from_static("Origin"),
+    HeaderValue::from_static("Access-Control-Request-Method"),
+    HeaderValue::from_static("Access-Control-Request-Headers"),
+];
+
+/// 为响应逐行追加 Java Spring 的三条 `Vary` 头，已覆盖的条目不重复追加。
+pub(crate) fn append_spring_cors_vary(headers: &mut HeaderMap) {
+    for value in SPRING_CORS_VARY_VALUES {
+        let name = value.to_str().expect("static ASCII vary token");
+        if !vary_contains(headers, name) {
+            headers.append(header::VARY, value);
+        }
+    }
+}
+
+/// api-core 侧的 404 响应（已路由的公开前缀、以及通过鉴权的 `/api` / `/system`
+/// 未知路径）：Spring MVC `BasicErrorController` 错误体 + 三条独立 `Vary`
+/// （无论请求是否携带 `Origin`），不标 [`GatewayGenerated`]（因此照常获 `Date`
+/// 并走 chunked 分帧）。
+pub fn spring_not_found_response(path: &str) -> Response {
+    let mut response = spring_error_response(StatusCode::NOT_FOUND, path);
+    append_spring_cors_vary(response.headers_mut());
+    response
 }
 
 /// 响应若属于「框架级拒绝」，返回它应改写成的 Spring 状态码。
@@ -125,11 +289,22 @@ pub async fn rewrite_framework_rejection(request: Request, next: Next) -> Respon
 }
 
 /// [`rewrite_framework_rejection`] 的核心；`method` 与 `path` 只进日志。
+///
+/// bare `OPTIONS` 请求整体跳过改写：方法路由兜底对 `OPTIONS` 只会产生 405
+/// （兜底不跑提取器，400/415/422 不可达），而 axum 由 `MethodRouter` 的最外层
+/// future 在所有 `Router::layer` **之外**附着 `Allow`——本层看到的 405 还没有
+/// `Allow` 可追加，Spring 自动 `OPTIONS` 应答的转换只能放在服务边界
+/// （`routes::service`）执行，见 [`spring_auto_options_response`]。在这里先
+/// 改写成 405 错误体只会换来一条随即被覆盖的 WARN 与一次无谓的响应体读取。
 async fn rewrite_rejection(
     mut response: Response,
     method: &axum::http::Method,
     path: &str,
 ) -> Response {
+    if *method == Method::OPTIONS {
+        return response;
+    }
+
     let Some(status) = spring_status(&response) else {
         return response;
     };
@@ -157,11 +332,186 @@ async fn rewrite_rejection(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    // 响应体已整体替换，旧的分帧头作废（content-length 由 axum 按新体重算）。
+    // 响应体已整体替换，旧的分帧头作废（随后由 `chunked_json` 转为流式无定长体）。
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::TRANSFER_ENCODING);
     *response.body_mut() = Body::from(spring_error_body(status, path));
     response
+}
+
+/// 标记 Spring MVC 的自动 `OPTIONS` 应答（[`spring_auto_options_response`] 产出）：
+/// 服务级 [`normalize_allow_header`] 对非 405 响应一律剥离 `Allow`，见到本标记
+/// 则整头保留（应答里的 `Allow` 已按 Java 线上格式写好：无空格、声明序 + 追加
+/// `OPTIONS`）。仅存在于响应 `Extensions` 内存态，不会出现在任何响应头上。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpringAutoOptions;
+
+/// 把 bare `OPTIONS` 撞出的 405（带 `Allow`）改写为 Spring MVC 的自动
+/// `OPTIONS` 应答（对齐 Java 实测）：状态码 200，空体（`Content-Length: 0`，
+/// 无 `Content-Type`——Spring 的应答不带类型），`Allow` = 原值原样追加
+/// `,OPTIONS`（axum 已按声明序、无空格输出 `POST` / `GET,HEAD`，追加后即
+/// `POST,OPTIONS` / `GET,HEAD,OPTIONS`，与 Java 同形）。
+///
+/// 执行位置是服务边界（`routes::service` 的响应出口）：axum 由 `MethodRouter`
+/// 的最外层 future 在所有 `Router::layer` **之外**附着 `Allow`，只有服务边界
+/// 能看到带 `Allow` 的 405。此时 Spring Security 集、禁缓存三件套与 `Date`
+/// 已由内层响应头层补齐（`Date` 来自 `date_header`——这是 api-core 侧的应答，
+/// 不标 [`GatewayGenerated`]），全部原样保留。已知的可观测性偏差：access_log
+/// 与 HTTP 指标位于服务边界之内，记下的是改写前的 405（bare `OPTIONS` 打在
+/// 已映射路由上仅来自探测流量，影响可忽略）。
+pub(crate) fn spring_auto_options_response(mut response: Response) -> Response {
+    // axum 的 `Allow` 是单行、无空格、声明序（"POST" / "GET,HEAD"）；防御性地
+    // 合并多行后原样追加 OPTIONS——不排序、不加 `", "` 重排空格，保持 Spring
+    // 的声明序输出。
+    let mut methods: Vec<String> = response
+        .headers()
+        .get_all(header::ALLOW)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // Spring 不重复列出：`Allow` 已含 OPTIONS（防御性场景）时不再追加。
+    if !methods
+        .iter()
+        .any(|method| method.eq_ignore_ascii_case("OPTIONS"))
+    {
+        methods.push("OPTIONS".to_owned());
+    }
+
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    // 405 改写前的类型 / 分帧头全部作废：自动 OPTIONS 是无类型的空体应答。
+    headers.remove(header::CONTENT_TYPE);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    if let Ok(value) = HeaderValue::from_str(&methods.join(",")) {
+        headers.insert(header::ALLOW, value);
+    }
+    *response.body_mut() = Body::empty();
+    response.extensions_mut().insert(SpringAutoOptions);
+    response
+}
+
+/// 请求是否为 CORS 真预检：`OPTIONS` 且同时携带 `Origin` 与
+/// `Access-Control-Request-Method`。Java 的网关安全层按「两头齐备」识别预检
+/// ——只带其一的 `OPTIONS` 按普通请求走鉴权与路由（实测同 bare `OPTIONS`）。
+pub(crate) fn is_cors_preflight(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::OPTIONS
+        && headers.contains_key(header::ORIGIN)
+        && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// 未配置 CORS 白名单（`CORS_ALLOW_ORIGIN`）时的真预检拒绝，在一切路由与
+/// 组件之前按网关安全口径直接应答（对齐 Java 实测——Java 从不放行跨域预检）：
+///
+/// - `/api` / `/api/**`：资源服务器入口点 **401** 空体 + 裸 `Bearer` challenge，
+///   无 `Vary`；
+/// - 其余任何路径（含未路由路径、公开路径与 `/ws` 上下文）：网关
+///   `TokenConvertFilter` **403** 空体 + 三条独立 `Vary`（`Origin` /
+///   `Access-Control-Request-Method` / `Access-Control-Request-Headers`）。
+///
+/// 两者都是网关自产响应：空体（线上 `Content-Length: 0`）、Spring Security
+/// 安全头 + 禁缓存三件套、无 `Date`（[`GatewayGenerated`] 标记）。拒绝构造复用
+/// [`crate::middlewares::missing_authorization_response`]，与普通鉴权拒绝的
+/// 401/403 分流完全同源。
+pub(crate) fn gateway_preflight_rejection(path: &str) -> Response {
+    let mut response = crate::middlewares::missing_authorization_response(path);
+    let status = response.status();
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(name, value);
+    }
+    apply_cache_headers(status, headers);
+    if status == StatusCode::FORBIDDEN {
+        // 实测分流：401（资源服务器，WebFlux 入口点）不带 `Vary`；
+        // 403（网关过滤器）带三条独立 `Vary`。
+        append_spring_cors_vary(headers);
+    }
+    response
+}
+
+/// 标记由网关侧直接生成的响应（鉴权 401/403、未路由网关 404、`/ws` 非升级 400、
+/// 未配置白名单时的预检拒绝）：这类响应在 Java（Spring Cloud Gateway / Netty）
+/// 上不带 `Date` 头、且以 `Content-Length` 而非 `Transfer-Encoding: chunked`
+/// 分帧。[`date_header`] 与 [`chunked_json`] 见到本标记后跳过处理。仅存在于
+/// 响应 `Extensions` 内存态，不会出现在任何响应头上。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatewayGenerated;
+
+/// 按组件归属补齐 HTTP/1 `Date` 头（IMF-fixdate，如 `Tue, 01 Dec 2026 10:55:00 GMT`）。
+///
+/// `main.rs` 关闭了 hyper 的 `auto_date_header`，使网关侧响应（鉴权层 401/403、
+/// 未路由网关 404、`/ws` 非升级 400、101 升级）与 Java 网关一样不带 `Date`；其余
+/// 经由路由产生的响应（业务 handler、框架拒绝、api-core 404、`/oauth/token`、
+/// `/health`、`/metrics`、`/cdn`）由本中间件统一补齐标准 `Date` 头（若已存在则
+/// 不重复写入）。
+pub async fn date_header(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    apply_date_header(&mut response);
+    response
+}
+
+fn apply_date_header(response: &mut Response) {
+    if response.extensions().get::<GatewayGenerated>().is_some()
+        || response.headers().contains_key(header::DATE)
+    {
+        return;
+    }
+    let formatted = chrono::Utc::now()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    if let Ok(value) = HeaderValue::from_str(&formatted) {
+        response.headers_mut().insert(header::DATE, value);
+    }
+}
+
+/// 判断状态码在 HTTP 语义下是否允许携带响应体（排除 1xx / 204 / 304）。
+fn status_allows_body(status: StatusCode) -> bool {
+    !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED
+}
+
+/// 路由产出的 JSON 响应改用无定长流分帧（HTTP/1 上由 hyper 写出
+/// `Transfer-Encoding: chunked` 且不写 `Content-Length`），对齐 Java api-core
+/// （Tomcat）对业务信封、Spring MVC 错误体与 `/oauth/token` JSON 的输出。
+///
+/// 仅在同时满足以下条件时生效，其余响应（`GatewayGenerated` 网关自产响应、
+/// `*_doc` 二进制、`/cdn` 代理、`/metrics` 纯文本、1xx/204/304 与空体）原样放行：
+/// - 未标记 [`GatewayGenerated`]；
+/// - 状态码允许携带响应体（非 1xx / 204 / 304）；
+/// - `Content-Type` 的 media type 为 `application/json`（含带 `;charset=UTF-8`
+///   等参数的情况）；
+/// - 响应体非空（`size_hint().exact() != Some(0)`）。
+pub async fn chunked_json(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    apply_chunked_json(&mut response);
+    response
+}
+
+fn apply_chunked_json(response: &mut Response) {
+    if response.extensions().get::<GatewayGenerated>().is_some() {
+        return;
+    }
+    if !status_allows_body(response.status()) {
+        return;
+    }
+    let is_json = content_type(response.headers())
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return;
+    }
+    if response.body().size_hint().exact() == Some(0) {
+        return;
+    }
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    if response.body().size_hint().exact().is_some() {
+        let body = std::mem::replace(response.body_mut(), Body::empty());
+        *response.body_mut() = Body::from_stream(body.into_data_stream());
+    }
 }
 
 /// 禁缓存三件套（Spring `CacheControlHeadersWriter` 的取值）。
@@ -202,34 +552,48 @@ fn apply_cache_headers(status: StatusCode, headers: &mut HeaderMap) {
     }
 }
 
-/// CORS 的 `Vary` 头：仅当请求携带 `Origin` 时回 `Vary: origin`。
+/// CORS 的 `Vary` 头策略（对齐 Java 实测行为）：
 ///
-/// tower-http 0.7 的 `CorsLayer` 无条件追加 `Vary: origin`（不区分请求是否
-/// 带 Origin）；Java 侧的普通响应不带 `Vary`，同源页面与 API 客户端的请求
-/// 因此多出一个响应头。这里把 CORS 层自身的 `Vary` 钉死为空（见
-/// [`crate::routes::cors_layer_from`]），由本中间件按请求决定：
+/// tower-http 0.7 的 `CorsLayer` 默认对每个响应无条件追加 `Vary: origin`；这里把
+/// CORS 层自身的 `Vary` 钉死为空（见 [`crate::routes::cors_layer_from`]），仅在
+/// 必要场景由本中间件补写：
 ///
-/// - 无 `Origin`：不是 CORS 请求，没有任何响应头随 Origin 变化，不写 `Vary`；
-/// - 有 `Origin`：按 CORS 请求对待，写 `Vary: origin`（响应已声明覆盖
-///   `origin` 的 `Vary` 时不重复）。配置了白名单时
-///   `Access-Control-Allow-Origin` 随 Origin 变化，缓存必须按 Origin 分键；
-///   未配置时多写一个 `Vary` 只是少命中缓存，不会放宽任何访问。
+/// - CORS 预检响应（请求带 `Origin` 且 CORS 层写出了
+///   `Access-Control-Allow-Methods`）：逐行追加 Java Spring 的三条独立 `Vary`
+///   （`Origin` / `Access-Control-Request-Method` /
+///   `Access-Control-Request-Headers`），已存在条目不重复；
+/// - 非预检的跨域响应（请求带 `Origin` 且响应实际携带
+///   `Access-Control-Allow-Origin`，如开启 `CORS_ALLOW_ORIGIN` 白名单或 `/cdn`）：
+///   补 `Vary: origin`（缓存必须按 Origin 分键），若已有 `Vary` 覆盖 `origin`
+///   （例如 api-core 404 自带的三条 `Vary`）则不重复；
+/// - 其余情况（仅请求携带 `Origin` 但响应不放行跨域的业务端点、鉴权 401/403、
+///   未路由网关 404，以及无 `Origin` 的普通请求）：不额外添加 `Vary`，并原样
+///   保留下游 handler 自行设置的 `Vary`（如 api-core 404 的三条 `Vary`）。
 ///
 /// 必须挂在 CORS 层**外层**：预检（OPTIONS）响应由 CORS 层直接短路返回，
 /// 不再经过内层中间件。
 pub async fn cors_vary(request: Request, next: Next) -> Response {
-    let cors_request = request.headers().contains_key(header::ORIGIN);
+    let has_origin = request.headers().contains_key(header::ORIGIN);
     let mut response = next.run(request).await;
-    if cors_request && !vary_covers_origin(response.headers()) {
-        response
-            .headers_mut()
-            .append(header::VARY, HeaderValue::from_static("origin"));
-    }
+    apply_cors_vary(has_origin, response.headers_mut());
     response
 }
 
-/// 现有 `Vary` 是否已覆盖 `Origin`（多个头值、逗号分隔、`*` 通配均算）。
-fn vary_covers_origin(headers: &HeaderMap) -> bool {
+fn apply_cors_vary(has_origin: bool, headers: &mut HeaderMap) {
+    if !has_origin {
+        return;
+    }
+    if headers.contains_key(header::ACCESS_CONTROL_ALLOW_METHODS) {
+        append_spring_cors_vary(headers);
+    } else if headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        && !vary_contains(headers, "origin")
+    {
+        headers.append(header::VARY, HeaderValue::from_static("origin"));
+    }
+}
+
+/// 现有 `Vary` 是否已覆盖指定头名（大小写不敏感、支持多个头行、逗号分隔与 `*` 通配）。
+fn vary_contains(headers: &HeaderMap, target: &str) -> bool {
     headers
         .get_all(header::VARY)
         .iter()
@@ -237,8 +601,57 @@ fn vary_covers_origin(headers: &HeaderMap) -> bool {
         .flat_map(|value| value.split(','))
         .any(|name| {
             let name = name.trim();
-            name == "*" || name.eq_ignore_ascii_case("origin")
+            name == "*" || name.eq_ignore_ascii_case(target)
         })
+}
+
+/// 在服务边界规整 `Allow` 响应头，对齐 Java（Spring MVC）：
+///
+/// - 非 405 响应一律移除 `Allow`（axum `MethodRouter` 在方法不匹配的 fallback
+///   上运行鉴权层后，即使鉴权层已返回 401/403 仍会把 `Allow` 塞回响应头；
+///   Java 仅在 405 响应上发送 `Allow`）。唯一例外是带 [`SpringAutoOptions`]
+///   标记的 Spring 自动 `OPTIONS` 应答（200 + `Allow: …,OPTIONS`）——`Allow`
+///   已按 Java 线上格式写好，整头保留；
+/// - 405 响应将所有 `Allow` 头行按逗号拆分，去空白、转大写、丢弃空项、按字典序
+///   排序并去重，以 `", "` 拼成单行写回（保留 Rust 实际声明的方法集合，不增删
+///   `HEAD`/`OPTIONS`）；若没有有效方法 token 则移除该头。
+///
+/// axum 在所有 `Router::layer` 之外才由 `MethodRouter` 附着 `Allow`，因此本函数
+/// 必须经 [`crate::routes::service`] 包在整棵 `Router` 外侧作为服务响应映射执行。
+pub(crate) fn normalize_allow_header(mut response: Response) -> Response {
+    // Spring 自动 OPTIONS 应答的 `Allow`（`POST,OPTIONS` 等）是线上契约本身，
+    // 不得按 405 的字母序 `", "` 口径重排，更不能按「非 405 剥离」移除。
+    if response.extensions().get::<SpringAutoOptions>().is_some() {
+        return response;
+    }
+    normalize_allow_headers(response.status(), response.headers_mut());
+    response
+}
+
+fn normalize_allow_headers(status: StatusCode, headers: &mut HeaderMap) {
+    if status != StatusCode::METHOD_NOT_ALLOWED {
+        headers.remove(header::ALLOW);
+        return;
+    }
+    if !headers.contains_key(header::ALLOW) {
+        return;
+    }
+    let mut methods: Vec<String> = headers
+        .get_all(header::ALLOW)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_uppercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    methods.sort();
+    methods.dedup();
+    headers.remove(header::ALLOW);
+    if !methods.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&methods.join(", "))
+    {
+        headers.insert(header::ALLOW, value);
+    }
 }
 
 #[cfg(test)]
@@ -516,26 +929,645 @@ mod tests {
 
     /// `Vary` 覆盖判定：大小写、逗号列表、多值与 `*` 通配。
     #[test]
-    fn vary_covers_origin_handles_lists_case_and_wildcard() {
+    fn vary_contains_handles_lists_case_and_wildcard() {
         let mut headers = HeaderMap::new();
-        assert!(!vary_covers_origin(&headers));
+        assert!(!vary_contains(&headers, "origin"));
 
         for vary in ["Origin", "origin", "accept-encoding, ORIGIN", "*"] {
             let mut headers = HeaderMap::new();
             headers.insert(header::VARY, HeaderValue::from_str(vary).unwrap());
-            assert!(vary_covers_origin(&headers), "{vary} must cover origin");
+            assert!(
+                vary_contains(&headers, "origin"),
+                "{vary} must cover origin"
+            );
         }
 
         headers = HeaderMap::new();
         headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         headers.append(header::VARY, HeaderValue::from_static("origin"));
-        assert!(vary_covers_origin(&headers));
+        assert!(vary_contains(&headers, "origin"));
 
         headers = HeaderMap::new();
         headers.insert(
             header::VARY,
             HeaderValue::from_static("accept-encoding, accept-language"),
         );
-        assert!(!vary_covers_origin(&headers));
+        assert!(!vary_contains(&headers, "origin"));
+    }
+
+    /// 网关错误体键序与取值对齐 Spring Cloud Gateway（WebFlux）：
+    /// `timestamp`, `path`, `status`, `error`, `message`, `requestId`。
+    #[test]
+    fn gateway_error_body_matches_webflux_shape() {
+        let body = gateway_error_body(StatusCode::BAD_REQUEST, "/ws/");
+        let prefix = "{\"timestamp\":\"";
+        let rest = body
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("body must start with timestamp: {body}"));
+        let (timestamp, tail) = rest.split_once('"').expect("timestamp is quoted");
+        assert_eq!(timestamp.len(), 29, "unexpected timestamp: {timestamp}");
+        assert!(timestamp.ends_with("+00:00"));
+
+        let mid = ",\"path\":\"/ws/\",\"status\":400,\"error\":\"Bad Request\",\"message\":\"\",\"requestId\":\"";
+        let rest = tail
+            .strip_prefix(mid)
+            .unwrap_or_else(|| panic!("unexpected middle keys/values: {tail}"));
+        let req_id = rest
+            .strip_suffix("\"}")
+            .unwrap_or_else(|| panic!("unexpected suffix: {rest}"));
+        assert_eq!(req_id.len(), 11, "requestId must be 8-2 hex: {req_id}");
+        assert_eq!(&req_id[8..9], "-");
+        assert!(
+            req_id[..8]
+                .bytes()
+                .chain(req_id[9..].bytes())
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "requestId must be lowercase hex: {req_id}"
+        );
+    }
+
+    /// 未路由路径的网关 404：`message` 序列化为 JSON `null`（而非空串），带
+    /// `GatewayGenerated` 标记，保留定长 body，带 Spring 安全头，无 `Date` / `Vary`。
+    #[tokio::test]
+    async fn gateway_not_found_response_has_null_message_and_gateway_marker() {
+        let res = gateway_not_found_response("/does%20not%20exist");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.extensions().get::<GatewayGenerated>().is_some());
+        assert!(res.body().size_hint().exact().is_some());
+        assert!(!res.headers().contains_key(header::DATE));
+        assert!(!res.headers().contains_key(header::VARY));
+        assert_eq!(
+            only_header(res.headers(), "content-type"),
+            Some("application/json")
+        );
+
+        let body = text_of(res).await;
+        let rest = body
+            .strip_prefix("{\"timestamp\":\"")
+            .unwrap_or_else(|| panic!("body must start with timestamp: {body}"));
+        let (_timestamp, tail) = rest.split_once('"').expect("timestamp is quoted");
+        let mid = ",\"path\":\"/does%20not%20exist\",\"status\":404,\"error\":\"Not Found\",\"message\":null,\"requestId\":\"";
+        let rest = tail
+            .strip_prefix(mid)
+            .unwrap_or_else(|| panic!("unexpected middle keys/values: {tail}"));
+        let req_id = rest
+            .strip_suffix("\"}")
+            .unwrap_or_else(|| panic!("unexpected suffix: {rest}"));
+        assert_eq!(req_id.len(), 11, "requestId must be 8-2 hex: {req_id}");
+        assert_eq!(&req_id[8..9], "-");
+    }
+
+    /// `spring_not_found_response`：api-core 侧 404 带三条独立 `Vary` 头且不标
+    /// `GatewayGenerated`（由外层补 `Date` 与 chunked 分帧）。
+    #[test]
+    fn spring_not_found_response_sets_three_vary_lines_without_gateway_marker() {
+        let res = spring_not_found_response("/v3/does-not-exist");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.extensions().get::<GatewayGenerated>().is_none());
+        let vary: Vec<&str> = res
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            vary,
+            [
+                "Origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+        );
+    }
+
+    /// `gateway_error_response` 显式携带 Spring Security 5.3 安全头与禁缓存三件套，
+    /// 不带 `Vary`，并标 `GatewayGenerated`。
+    #[test]
+    fn gateway_error_response_sets_spring_headers_without_vary() {
+        let res = gateway_error_response(StatusCode::BAD_REQUEST, "/ws/");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(res.extensions().get::<GatewayGenerated>().is_some());
+        let headers = res.headers();
+        assert_eq!(
+            only_header(headers, "content-type"),
+            Some("application/json")
+        );
+        assert_eq!(
+            only_header(headers, "cache-control"),
+            Some("no-cache, no-store, max-age=0, must-revalidate")
+        );
+        assert_eq!(only_header(headers, "pragma"), Some("no-cache"));
+        assert_eq!(only_header(headers, "expires"), Some("0"));
+        assert_eq!(
+            only_header(headers, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(only_header(headers, "x-frame-options"), Some("DENY"));
+        assert_eq!(
+            only_header(headers, "x-xss-protection"),
+            Some("1 ; mode=block")
+        );
+        assert_eq!(only_header(headers, "referrer-policy"), Some("no-referrer"));
+        assert!(!headers.contains_key(header::VARY));
+        assert!(!headers.contains_key(header::DATE));
+    }
+
+    /// `apply_date_header`：普通响应补 IMF-fixdate；带 `GatewayGenerated` 标记的
+    /// 响应跳过；已有 `Date` 的响应不重复写。
+    #[test]
+    fn date_header_respects_gateway_marker_and_existing_header() {
+        let mut resp = plain(StatusCode::OK, Some("application/json"));
+        apply_date_header(&mut resp);
+        let date = only_header(resp.headers(), "date").expect("date header added");
+        assert!(date.ends_with(" GMT"), "IMF-fixdate expected: {date}");
+        assert!(
+            chrono::DateTime::parse_from_rfc2822(date).is_ok(),
+            "date is valid RFC 2822 / IMF-fixdate: {date}"
+        );
+
+        let mut gateway = plain(StatusCode::UNAUTHORIZED, None);
+        gateway.extensions_mut().insert(GatewayGenerated);
+        apply_date_header(&mut gateway);
+        assert!(!gateway.headers().contains_key(header::DATE));
+
+        let mut preset = plain(StatusCode::OK, None);
+        preset.headers_mut().insert(
+            header::DATE,
+            HeaderValue::from_static("Tue, 01 Dec 2026 10:55:00 GMT"),
+        );
+        apply_date_header(&mut preset);
+        assert_eq!(
+            only_header(preset.headers(), "date"),
+            Some("Tue, 01 Dec 2026 10:55:00 GMT")
+        );
+    }
+
+    /// `normalize_allow_headers`：非 405 一律剥离 `Allow`；405 将全部头行拆分、
+    /// 去空白、大写、去空、排序、去重并以 `", "` 拼回单行（对已规整头幂等）。
+    #[test]
+    fn normalize_allow_headers_strips_non_405_and_normalizes_405() {
+        for status in [
+            StatusCode::OK,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ALLOW, HeaderValue::from_static("GET,HEAD"));
+            normalize_allow_headers(status, &mut headers);
+            assert!(
+                !headers.contains_key(header::ALLOW),
+                "{status}: Allow must be stripped"
+            );
+        }
+
+        // axum 默认格式 -> 排序且 ", " 分隔。
+        for (raw, expected) in [
+            ("GET,HEAD", "GET, HEAD"),
+            ("POST,GET,HEAD", "GET, HEAD, POST"),
+            ("POST", "POST"),
+            ("GET, HEAD, POST", "GET, HEAD, POST"),
+            (" post , , delete , POST ", "DELETE, POST"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ALLOW, HeaderValue::from_str(raw).unwrap());
+            normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut headers);
+            assert_eq!(
+                only_header(&headers, "allow"),
+                Some(expected),
+                "raw Allow = {raw:?}"
+            );
+        }
+
+        // 多行 Allow 合并去重为单行。
+        let mut multi = HeaderMap::new();
+        multi.append(header::ALLOW, HeaderValue::from_static("post, get"));
+        multi.append(header::ALLOW, HeaderValue::from_static("HEAD, GET, "));
+        normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut multi);
+        assert_eq!(only_header(&multi, "allow"), Some("GET, HEAD, POST"));
+
+        // 全空 token -> 移除头；原本无 Allow -> 保持无头。
+        let mut empty_tokens = HeaderMap::new();
+        empty_tokens.insert(header::ALLOW, HeaderValue::from_static(" , , "));
+        normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut empty_tokens);
+        assert!(!empty_tokens.contains_key(header::ALLOW));
+
+        let mut missing = HeaderMap::new();
+        normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut missing);
+        assert!(!missing.contains_key(header::ALLOW));
+    }
+
+    /// `apply_chunked_json`：非网关产出的非空 JSON（含 `;charset=UTF-8`）剥离
+    /// `Content-Length` 并转为无定长流且字节不变；网关自产 JSON、非 JSON、空体
+    /// 与 1xx/204/304 均原样保留。
+    #[tokio::test]
+    async fn apply_chunked_json_streams_router_json_and_skips_others() {
+        for mime in ["application/json", "application/json;charset=UTF-8"] {
+            let payload = "{\"ok\":true}";
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CONTENT_LENGTH, payload.len())
+                .body(Body::from(payload))
+                .unwrap();
+
+            apply_chunked_json(&mut resp);
+
+            assert!(
+                !resp.headers().contains_key(header::CONTENT_LENGTH),
+                "{mime}: Content-Length must be removed"
+            );
+            assert!(
+                resp.body().size_hint().exact().is_none(),
+                "{mime}: body must be unsized stream for chunked framing"
+            );
+            assert_eq!(text_of(resp).await, payload);
+        }
+
+        // 网关自产 JSON（GatewayGenerated）：保留 Content-Length 与定长 body。
+        let payload = "{\"status\":404}";
+        let mut gateway_json = Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, payload.len())
+            .body(Body::from(payload))
+            .unwrap();
+        gateway_json.extensions_mut().insert(GatewayGenerated);
+        apply_chunked_json(&mut gateway_json);
+        assert_eq!(
+            only_header(gateway_json.headers(), "content-length"),
+            Some("14")
+        );
+        assert_eq!(gateway_json.body().size_hint().exact(), Some(14));
+
+        // 非 JSON（二进制 / 图片 / Prometheus 文本）：不动。
+        for mime in [
+            "application/octet-stream",
+            "image/png",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ] {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("data"))
+                .unwrap();
+            apply_chunked_json(&mut resp);
+            assert_eq!(
+                only_header(resp.headers(), "content-length"),
+                Some("4"),
+                "{mime}"
+            );
+            assert_eq!(resp.body().size_hint().exact(), Some(4), "{mime}");
+        }
+
+        // 无响应体状态码（204 / 304 / 101）与空体 JSON：不动。
+        for status in [
+            StatusCode::SWITCHING_PROTOCOLS,
+            StatusCode::NO_CONTENT,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let mut resp = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, "2")
+                .body(Body::from("{}"))
+                .unwrap();
+            apply_chunked_json(&mut resp);
+            assert_eq!(
+                only_header(resp.headers(), "content-length"),
+                Some("2"),
+                "{status}"
+            );
+            assert_eq!(resp.body().size_hint().exact(), Some(2), "{status}");
+        }
+
+        let mut empty_json = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .unwrap();
+        apply_chunked_json(&mut empty_json);
+        assert_eq!(
+            only_header(empty_json.headers(), "content-length"),
+            Some("0")
+        );
+        assert_eq!(empty_json.body().size_hint().exact(), Some(0));
+    }
+
+    /// `apply_cors_vary`：仅带 `Origin` 不再写 `Vary`；预检（含
+    /// `Access-Control-Allow-Methods`）写三条独立 `Vary`（不重复）；非预检仅当
+    /// 响应实际带 `Access-Control-Allow-Origin` 且请求带 `Origin` 时写
+    /// `Vary: origin`；handler 预置的 `Vary` 原样保留不重复。
+    #[test]
+    fn apply_cors_vary_matches_java_vary_rules() {
+        let vary_lines = |headers: &HeaderMap| -> Vec<String> {
+            headers
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // 仅请求带 Origin、响应无 CORS 头 -> 不加 Vary。
+        let mut plain_with_origin = HeaderMap::new();
+        apply_cors_vary(true, &mut plain_with_origin);
+        assert!(vary_lines(&plain_with_origin).is_empty());
+
+        // 预检（Origin + Access-Control-Allow-Methods）-> 三条独立 Vary。
+        let mut preflight = HeaderMap::new();
+        preflight.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET,POST"),
+        );
+        apply_cors_vary(true, &mut preflight);
+        assert_eq!(
+            vary_lines(&preflight),
+            [
+                "Origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+        );
+
+        // 预检响应已有部分 Vary -> 仅补缺失项，不重复。
+        let mut preflight_preset = HeaderMap::new();
+        preflight_preset.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST"),
+        );
+        preflight_preset.append(header::VARY, HeaderValue::from_static("Origin"));
+        apply_cors_vary(true, &mut preflight_preset);
+        assert_eq!(
+            vary_lines(&preflight_preset),
+            [
+                "Origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+        );
+
+        // 预检响应已带全部三条 Vary 或通配 `*` -> 不重复追加。
+        let mut preflight_full = HeaderMap::new();
+        preflight_full.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST"),
+        );
+        append_spring_cors_vary(&mut preflight_full);
+        apply_cors_vary(true, &mut preflight_full);
+        assert_eq!(
+            vary_lines(&preflight_full),
+            [
+                "Origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+        );
+
+        let mut preflight_star = HeaderMap::new();
+        preflight_star.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST"),
+        );
+        preflight_star.insert(header::VARY, HeaderValue::from_static("*"));
+        apply_cors_vary(true, &mut preflight_star);
+        assert_eq!(vary_lines(&preflight_star), ["*"]);
+
+        // 非预检 + Origin + Access-Control-Allow-Origin -> Vary: origin。
+        let mut allowed = HeaderMap::new();
+        allowed.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("https://app.example"),
+        );
+        apply_cors_vary(true, &mut allowed);
+        assert_eq!(vary_lines(&allowed), ["origin"]);
+
+        // 无 Origin 请求即使响应带 ACAO（如 /cdn 静态 *）-> 不加 Vary。
+        let mut no_origin_acao = HeaderMap::new();
+        no_origin_acao.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        apply_cors_vary(false, &mut no_origin_acao);
+        assert!(vary_lines(&no_origin_acao).is_empty());
+
+        // handler 已设三条 Vary（如 api-core 404）+ Origin + ACAO -> 不重复追加。
+        let mut handler_vary = HeaderMap::new();
+        append_spring_cors_vary(&mut handler_vary);
+        handler_vary.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("https://app.example"),
+        );
+        apply_cors_vary(true, &mut handler_vary);
+        assert_eq!(
+            vary_lines(&handler_vary),
+            [
+                "Origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ]
+        );
+    }
+
+    /// 真预检判定：`OPTIONS` 且 `Origin` 与 `Access-Control-Request-Method`
+    /// 两头齐备；缺任一头、方法不是 OPTIONS、或两头齐备但方法非 OPTIONS 均否。
+    #[test]
+    fn preflight_detection_requires_options_and_both_cors_headers() {
+        let headers = |origin: bool, acrm: bool| {
+            let mut h = HeaderMap::new();
+            if origin {
+                h.insert(
+                    header::ORIGIN,
+                    HeaderValue::from_static("https://app.example"),
+                );
+            }
+            if acrm {
+                h.insert(
+                    header::ACCESS_CONTROL_REQUEST_METHOD,
+                    HeaderValue::from_static("POST"),
+                );
+            }
+            h
+        };
+
+        assert!(is_cors_preflight(&Method::OPTIONS, &headers(true, true)));
+        // 只带其一：按 bare OPTIONS 处理（Java 同口径）。
+        assert!(!is_cors_preflight(&Method::OPTIONS, &headers(true, false)));
+        assert!(!is_cors_preflight(&Method::OPTIONS, &headers(false, true)));
+        assert!(!is_cors_preflight(&Method::OPTIONS, &HeaderMap::new()));
+        // 非 OPTIONS 方法即使两头齐备也不是预检。
+        assert!(!is_cors_preflight(&Method::POST, &headers(true, true)));
+        // `Access-Control-Request-Method: OPTIONS` 同样按预检处理（按头存在性判定）。
+        let mut acrm_options = HeaderMap::new();
+        acrm_options.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example"),
+        );
+        acrm_options.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("OPTIONS"),
+        );
+        assert!(is_cors_preflight(&Method::OPTIONS, &acrm_options));
+    }
+
+    /// bare OPTIONS 撞出的 405（带 Allow）在服务边界改写为 Spring 自动 OPTIONS
+    /// 应答：200 + `Allow: POST,OPTIONS`、空体、`Content-Length: 0`、无
+    /// `Content-Type`，带 `SpringAutoOptions` 标记；`normalize_allow_header`
+    /// 见标记保留 `Allow`（`POST,OPTIONS` 是声明序线上契约，不得重排/剥离）。
+    /// 已有的 `Date`（内层 `date_header` 在 405 上补的）原样保留。
+    #[test]
+    fn bare_options_405_is_converted_to_spring_auto_options() {
+        let mut response = Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap();
+        apply_date_header(&mut response);
+
+        let response = spring_auto_options_response(response);
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.extensions().get::<SpringAutoOptions>().is_some());
+        assert!(
+            response.extensions().get::<GatewayGenerated>().is_none(),
+            "automatic OPTIONS is api-core-origin: no GatewayGenerated marker"
+        );
+        let headers = response.headers();
+        assert_eq!(only_header(headers, "allow"), Some("POST,OPTIONS"));
+        assert_eq!(only_header(headers, "content-length"), Some("0"));
+        assert!(!headers.contains_key(header::CONTENT_TYPE));
+        assert!(headers.contains_key(header::DATE));
+        assert_eq!(response.body().size_hint().exact(), Some(0));
+
+        // 服务级规整不碰带标记的应答；对照组：无标记的 200 带 Allow 会被剥离。
+        let normalized = normalize_allow_header(response);
+        assert_eq!(
+            only_header(normalized.headers(), "allow"),
+            Some("POST,OPTIONS")
+        );
+        let unmarked = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ALLOW, "POST,OPTIONS")
+            .body(Body::empty())
+            .unwrap();
+        let unmarked = normalize_allow_header(unmarked);
+        assert!(!unmarked.headers().contains_key(header::ALLOW));
+    }
+
+    /// GET-only 路由的 axum `Allow` 是 `GET,HEAD`：追加后 `GET,HEAD,OPTIONS`，
+    /// 与 Java 自动 OPTIONS 同形（声明序、无空格，不按 405 的字母序重排）。
+    #[test]
+    fn auto_options_appends_options_in_declaration_order() {
+        let get_only = Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "GET,HEAD")
+            .body(Body::empty())
+            .unwrap();
+        let converted = spring_auto_options_response(get_only);
+        assert_eq!(converted.status(), StatusCode::OK);
+        assert_eq!(
+            only_header(converted.headers(), "allow"),
+            Some("GET,HEAD,OPTIONS")
+        );
+
+        // 已带 OPTIONS（如 `any(...)` 全方法路由不会再 405，防御性去重不追加）。
+        let with_options = Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "GET,OPTIONS")
+            .body(Body::empty())
+            .unwrap();
+        let converted = spring_auto_options_response(with_options);
+        assert_eq!(
+            only_header(converted.headers(), "allow"),
+            Some("GET,OPTIONS")
+        );
+    }
+
+    /// 未配置白名单时的预检拒绝：`/api` 401 + 裸 `Bearer`（无 `Vary`），其余
+    /// 403 + 三条独立 `Vary`；两者都是网关自产形状（安全头 + 禁缓存三件套、
+    /// 空体、`GatewayGenerated` 标记、无 `Date`）。
+    #[test]
+    fn preflight_rejection_splits_401_api_and_403_with_vary() {
+        for path in ["/api", "/api/does-not-exist", "/api/area/get/list"] {
+            let res = gateway_preflight_rejection(path);
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                only_header(res.headers(), "www-authenticate"),
+                Some("Bearer"),
+                "{path}"
+            );
+            assert!(
+                !res.headers().contains_key(header::VARY),
+                "{path}: 401 preflight carries no Vary"
+            );
+            assert_gateway_shape(&res, path);
+        }
+
+        for path in [
+            "/system/role/list",
+            "/does-not-exist",
+            "/",
+            "/ws/",
+            "/health",
+        ] {
+            let res = gateway_preflight_rejection(path);
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+            assert!(
+                res.headers().get(header::WWW_AUTHENTICATE).is_none(),
+                "{path}"
+            );
+            let vary: Vec<&str> = res
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            assert_eq!(
+                vary,
+                [
+                    "Origin",
+                    "Access-Control-Request-Method",
+                    "Access-Control-Request-Headers",
+                ],
+                "{path}"
+            );
+            assert_gateway_shape(&res, path);
+        }
+    }
+
+    /// 预检拒绝的公共形状：空体、Spring Security 安全头 + 禁缓存三件套、
+    /// `GatewayGenerated` 标记、无 `Date` / 无 `Content-Type`。
+    fn assert_gateway_shape(res: &Response, path: &str) {
+        assert!(
+            res.extensions().get::<GatewayGenerated>().is_some(),
+            "{path}"
+        );
+        assert!(
+            res.headers().get(header::DATE).is_none(),
+            "{path}: gateway-generated preflight rejection carries no Date"
+        );
+        assert!(res.headers().get(header::CONTENT_TYPE).is_none(), "{path}");
+        assert_eq!(res.body().size_hint().exact(), Some(0), "{path}");
+        for (name, value) in [
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("x-xss-protection", "1 ; mode=block"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "cache-control",
+                "no-cache, no-store, max-age=0, must-revalidate",
+            ),
+            ("pragma", "no-cache"),
+            ("expires", "0"),
+        ] {
+            assert_eq!(
+                only_header(res.headers(), name),
+                Some(value),
+                "{path}: header {name}"
+            );
+        }
     }
 }
