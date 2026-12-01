@@ -231,6 +231,18 @@ fn pair_key(a: i64, b: i64) -> (i64, i64) {
     (a.min(b), a.max(b))
 }
 
+/// 落库的 `link_action`：Java 写入时做
+/// `StrUtil.blankToDefault(linkageVo.getLinkAction(), "")`——缺省、null 与纯
+/// 空白一律存空串（列默认值也是 `''`），非空白原样保留。读侧仍按可空处理，
+/// 兼容早期由本仓库写入 NULL 的行；不能存 NULL：本仓库早期 `init_db` 建出的
+/// 该列是 NOT NULL。
+fn stored_link_action(action: Option<String>) -> Option<String> {
+    Some(match action {
+        Some(action) if !action.trim().is_empty() => action,
+        _ => String::new(),
+    })
+}
+
 /// do_link 的待落库行：既有关联行（含软删）或新建行，附提交值与删除标记。
 struct PendingLink {
     existing: Option<linkage_model::Model>,
@@ -357,7 +369,7 @@ pub async fn do_link(
             pending[i].from_id = from_id;
             pending[i].to_id = to_id;
             pending[i].link_reverse = link_reverse;
-            pending[i].link_action = p.link_action.clone();
+            pending[i].link_action = stored_link_action(p.link_action.clone());
             pending[i].path = path_json;
         } else {
             index.insert(key, pending.len());
@@ -366,7 +378,7 @@ pub async fn do_link(
                 from_id,
                 to_id,
                 link_reverse,
-                link_action: p.link_action.clone(),
+                link_action: stored_link_action(p.link_action.clone()),
                 path: path_json,
                 del: false,
             });
@@ -420,7 +432,7 @@ pub async fn do_link(
                 link_action: Set(pl.link_action),
                 link_reverse: Set(pl.link_reverse),
                 path: Set(pl.path),
-                // 业务默认值：extra = {}
+                // extra：Java 不设值，落列默认 `'{}'`；这里显式写同一个值。
                 extra: Set(Some(serde_json::json!({}))),
             };
             active.insert(&txn).await?;
@@ -927,6 +939,19 @@ mod tests {
             path: None,
             extra: None,
         }
+    }
+
+    /// Java `StrUtil.blankToDefault(linkAction, "")`：缺省 / null / 空白一律存
+    /// 空串（绝不落 NULL），非空白原样保留、不做 trim。
+    #[test]
+    fn stored_link_action_never_stores_null_or_blank() {
+        assert_eq!(stored_link_action(None).as_deref(), Some(""));
+        assert_eq!(stored_link_action(Some(String::new())).as_deref(), Some(""));
+        assert_eq!(stored_link_action(Some("  \t".into())).as_deref(), Some(""));
+        assert_eq!(
+            stored_link_action(Some(" TRIGGER ".into())).as_deref(),
+            Some(" TRIGGER ")
+        );
     }
 
     #[test]

@@ -251,10 +251,12 @@ async def main_flow():
         "position": "1.0,1.0", "refreshTime": 0, "videoPath": None})
     mid = pr["data"]["id"] if isinstance(pr.get("data"), dict) else pr["data"]
 
-    # 缓存失效：确定性非节流通道（DELETE /api/cache/marker → MarkerBinaryPurged）
+    # 缓存失效：DELETE /api/cache/marker → MarkerBinaryPurged。与 Java 一致经
+    # 30s 尾沿去抖（DebounceExecutor.debounce，application-base.yml
+    # server.cache.debounce-delay=30），事件在调用后约 30s 才送达。
     call("DELETE", "/api/cache/marker", token=admin)
 
-    deadline = time.time() + 10
+    deadline = time.time() + 40
     while time.time() < deadline:
         await asyncio.sleep(0.1)
         names = [e.get("event") for e in events]

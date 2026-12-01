@@ -53,7 +53,7 @@ pub async fn do_add(
     let res = tag_model::Entity::insert(am).exec(pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -99,7 +99,7 @@ pub async fn do_update(
     }
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -185,7 +185,7 @@ pub async fn do_delete(
     tag_model::Entity::delete_safety(am)?.exec(pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -260,7 +260,7 @@ pub async fn do_update_type(
 
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -304,7 +304,7 @@ pub async fn do_create_by_name(
     .await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -341,7 +341,7 @@ pub async fn do_delete_by_name(
     tag_model::Entity::delete_safety(am)?.exec(pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -370,7 +370,7 @@ pub async fn do_update_by_name(
     tag_model::Entity::update_safety_strict(am, pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );

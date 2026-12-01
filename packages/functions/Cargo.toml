@@ -36,6 +36,9 @@ reqwest = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# sha2 / md5：复刻 Java 邀请码签名格式（sha256 + md5，均为无密钥的格式兼容，
+# 非安全控制）。两个 crate 都已在 Cargo.lock 中（经 rsa / 上游依赖带入）。
+sha2 = "^0.10"
 strum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -47,8 +47,7 @@ use _utils::{
         notice::{NoticeListRequest, NoticeSort},
     },
     types::{
-        HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemActionLogAction,
-        SystemUserRole, UserSort,
+        HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole, UserSort,
     },
 };
 
@@ -1579,7 +1578,9 @@ fn action_log_row(
         user_id: Some(7),
         ipv4: Some("203.0.113.10".into()),
         device_id: "Mozilla/5.0".into(),
-        action: SystemActionLogAction::Login,
+        // 列是自由字符串（Java `String action`）：这里特意用共享库里其它系统
+        // 写入的动作名，断言列表不再按枚举解码、整页失败。
+        action: "DSP_ISSUE".into(),
         is_error: false,
         extra_data: None,
     }
@@ -1742,6 +1743,22 @@ async fn marker_page_matches_java_vo_and_item_link_vo() {
         !sql.iter().any(|s| s.contains(r#""tag""#)),
         "marker_item_map no longer scans tag table: {sql:?}"
     );
+    // 分页与计数都带 Java selectPageFilterByHiddenFlag 的 valid_id_list 联表
+    //（点位至少关联一条指向未删物品及其未删地区的链接），与 list_byid 同口径。
+    let page_sql: Vec<&String> = sql
+        .iter()
+        .filter(|s| s.contains(r#"FROM "marker" WHERE"#))
+        .collect();
+    assert_eq!(page_sql.len(), 2, "count + page: {sql:?}");
+    for s in page_sql {
+        assert!(
+            s.contains(r#""marker_item_link""#)
+                && s.contains(r#"JOIN "item""#)
+                && s.contains(r#"JOIN "area""#)
+                && s.contains(r#""hidden_flag" IN"#),
+            "page SQL must carry the valid_id_list join: {s}"
+        );
+    }
 }
 
 /// Java `MarkerLinkageVo`：11 键（无 `creatorId`，含可空 `extra` —— 为空时显式输出
@@ -1778,7 +1795,8 @@ async fn marker_link_list_matches_java_vo_with_nullable_extra() {
 }
 
 /// Java `SysActionLogController.searchActionLog`：记录为 `SysActionLogVo` 全 12 键
-/// （含 `version`/`creatorId`/`updaterId`），`action` 序列化为 `"LOGIN"`，且追加
+/// （含 `version`/`creatorId`/`updaterId`），`action` 按自由字符串原样输出（夹具
+/// 用的是共享库里其它系统写入的 `"DSP_ISSUE"`——按枚举解码会整页失败），且追加
 /// `users` 字典（创建者 ∪ 编辑者，含软删用户）。
 #[tokio::test]
 async fn action_log_list_carries_audit_fields_and_users() {
@@ -1814,7 +1832,7 @@ async fn action_log_list_carries_audit_fields_and_users() {
     assert_eq!(rec["version"], 3);
     assert_eq!(rec["creatorId"], 1);
     assert_eq!(rec["updaterId"], 201);
-    assert_eq!(rec["action"], "LOGIN");
+    assert_eq!(rec["action"], "DSP_ISSUE");
     assert_eq!(keys_sorted(&wire["users"]), ["1", "201"]);
     assert_small_user(&wire, 1, Some("创始人"));
     assert_small_user(&wire, 201, None);

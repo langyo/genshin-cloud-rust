@@ -12,7 +12,15 @@ use anyhow::Result;
 use _database::DatabaseConnectionMap;
 use _utils::{jwt::AuthInfo, models::wrapper::CommonResponse};
 
+use super::super::ws;
 use super::binary_doc;
+
+/// 缓存清除的 WS 广播：与写接口同口径，经 30s 尾沿去抖——Java
+/// `CacheController` 调用的 `CacheService.clean*` 同样走
+/// `runAfterTransactionDebounceByKey`，事件名只有四个（无 `IconTagBinaryPurged`）。
+fn purge_broadcast(event: &str) {
+    ws::ws_broadcast_debounced(event, serde_json::Value::Null, ws::PURGE_DEBOUNCE_WINDOW);
+}
 
 /// 清除地区缓存。当前无对应缓存层，为 no-op。
 pub async fn do_delete_area_cache(auth: AuthInfo) -> Result<CommonResponse<bool>> {
@@ -27,7 +35,7 @@ pub async fn do_delete_item_cache(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     binary_doc::invalidate_all(db).await;
-    super::super::ws::ws_broadcast("ItemBinaryPurged", serde_json::Value::Null);
+    purge_broadcast("ItemBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -45,7 +53,7 @@ pub async fn do_delete_icon_tag_cache(
     _tags: Vec<String>,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    super::super::ws::ws_broadcast("IconBinaryPurged", serde_json::Value::Null);
+    purge_broadcast("IconBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -63,7 +71,7 @@ pub async fn do_delete_icon_cache(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     binary_doc::invalidate_all(db).await;
-    super::super::ws::ws_broadcast("IconBinaryPurged", serde_json::Value::Null);
+    purge_broadcast("IconBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -74,7 +82,7 @@ pub async fn do_delete_marker_cache(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     binary_doc::invalidate_all(db).await;
-    super::super::ws::ws_broadcast("MarkerBinaryPurged", serde_json::Value::Null);
+    purge_broadcast("MarkerBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -85,7 +93,7 @@ pub async fn do_delete_marker_link_cache(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     binary_doc::invalidate_all(db).await;
-    super::super::ws::ws_broadcast("MarkerLinkageBinaryPurged", serde_json::Value::Null);
+    purge_broadcast("MarkerLinkageBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }
 

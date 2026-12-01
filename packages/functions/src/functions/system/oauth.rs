@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 
 use redis::{AsyncTypedCommands, SetOptions};
 use sea_orm::{
+    ActiveEnum,
     ActiveValue::{NotSet, Set},
     QueryOrder,
     prelude::*,
@@ -585,7 +586,8 @@ async fn record_login_log(
         user_id: Set(user_id),
         ipv4: Set(Some(ip.ip().to_string())),
         device_id: Set(user_agent.to_string()),
-        action: Set(SystemActionLogAction::Login),
+        // 列是自由字符串（Java `String action`）；本仓库只写 "LOGIN"。
+        action: Set(SystemActionLogAction::Login.to_value()),
         is_error: Set(is_error),
         extra_data: Set(Some(Default::default())),
     }

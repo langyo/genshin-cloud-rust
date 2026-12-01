@@ -56,7 +56,7 @@ pub(crate) fn search_xdb_bytes(xdb: &[u8], ipv4: &str) -> Option<String> {
     let il1 = ((ip >> 16) & 0xFF) as usize;
     let vec_idx =
         XDB_HEADER_LEN + (il0 * XDB_VECTOR_INDEX_COLS + il1) * XDB_VECTOR_INDEX_ENTRY_SIZE;
-    let entry = xdb.get(vec_idx..vec_idx + XDB_VECTOR_INDEX_ENTRY_SIZE)?;
+    let entry = xdb.get(vec_idx..vec_idx.checked_add(XDB_VECTOR_INDEX_ENTRY_SIZE)?)?;
     let s_ptr = u32::from_le_bytes(entry[0..4].try_into().ok()?) as usize;
     let e_ptr = u32::from_le_bytes(entry[4..8].try_into().ok()?) as usize;
     if s_ptr == 0 || e_ptr == 0 || e_ptr < s_ptr {
@@ -68,7 +68,7 @@ pub(crate) fn search_xdb_bytes(xdb: &[u8], ipv4: &str) -> Option<String> {
     while l <= h {
         let m = l + (h - l) / 2;
         let p = s_ptr.checked_add(m.checked_mul(XDB_SEGMENT_INDEX_SIZE)?)?;
-        let seg = xdb.get(p..p + XDB_SEGMENT_INDEX_SIZE)?;
+        let seg = xdb.get(p..p.checked_add(XDB_SEGMENT_INDEX_SIZE)?)?;
         let sip = u32::from_le_bytes(seg[0..4].try_into().ok()?);
         if ip < sip {
             if m == 0 {
@@ -314,6 +314,17 @@ mod tests {
             search_xdb_bytes(&buf, "203.0.113.25").as_deref(),
             Some("0|0|0|Internal|Internal")
         );
+        // 段区间两端闭区间：恰好等于 end_ip 的地址仍命中本段。
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.10").as_deref(),
+            Some("China|0|Jiangsu|Nanjing|Telecom")
+        );
+        assert_eq!(
+            search_xdb_bytes(&buf, "203.0.113.30").as_deref(),
+            Some("0|0|0|Internal|Internal")
+        );
+        // 低于首段起点：二分走到 m == 0 仍未命中 → None（不下溢、不 panic）。
+        assert_eq!(search_xdb_bytes(&buf, "203.0.0.1"), None);
         // 缝隙与范围外 → None → 上层回退 IpRegionVo::unknown()
         assert_eq!(search_xdb_bytes(&buf, "203.0.113.15"), None);
         assert_eq!(search_xdb_bytes(&buf, "198.51.100.1"), None);

@@ -1,7 +1,7 @@
 //! Action log business logic — mirrors Java `SysActionLogService`.
 
 use anyhow::Result;
-use sea_orm::{ActiveEnum, QueryFilter, QueryOrder, QuerySelect, prelude::*};
+use sea_orm::{QueryFilter, QueryOrder, QuerySelect, prelude::*};
 
 use _database::{DatabaseConnectionMap, models::system::sys_action_log as log_model};
 use _utils::{
@@ -9,13 +9,7 @@ use _utils::{
     jwt::AuthInfo,
     models::{SysActionLogVo, audit_user_ids, wrapper::CommonResponse},
     text::escape_like,
-    types::SystemActionLogAction,
 };
-
-/// 把动作枚举转为数据库 / 线协议字符串（如 `"LOGIN"`）。
-fn action_to_str(action: SystemActionLogAction) -> String {
-    action.to_value()
-}
 
 /// List action logs with optional filtering by user_id / action / device_id / ipv4 / is_error.
 ///
@@ -107,7 +101,9 @@ pub async fn do_list(
             user_id: l.user_id,
             ipv4: l.ipv4,
             device_id: l.device_id,
-            action: action_to_str(l.action),
+            // 自由字符串原样输出（Java `String action`）：共享库里其它系统写入的
+            // 动作名（如 `DSP_ISSUE`）同样可读，不再按枚举解码。
+            action: l.action,
             is_error: l.is_error,
             extra_data: l
                 .extra_data

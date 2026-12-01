@@ -478,14 +478,16 @@ fn cors_allowed_origins() -> Option<Vec<String>> {
     (!origins.is_empty()).then_some(origins)
 }
 
-/// 把白名单逐项规整为可写入响应头的 `HeaderValue`（非法项丢弃）。「已配置」
-/// 以规整后的结果为准：[`cors_layer_from`] 与 [`service`] 都据此判定，避免
-/// 只写了逗号或全是非法值时两处口径不一。
+/// 把白名单逐项规整为可写入响应头的 `HeaderValue`（首尾空白裁掉；裁完为空或
+/// 仍非法的项丢弃——`AllowOrigin` 按字节精确比对，带空白的项永远匹配不上）。
+/// 「已配置」以规整后的结果为准：[`cors_layer_from`] 与 [`service`] 都据此判定，
+/// 避免只写了逗号或全是非法值时两处口径不一。
 fn parse_allowed_origins(allowed: &Option<Vec<String>>) -> Vec<HeaderValue> {
     allowed
         .iter()
         .flatten()
-        .filter_map(|origin| origin.parse().ok())
+        .filter_map(|origin| origin.trim().parse().ok())
+        .filter(|origin: &HeaderValue| !origin.is_empty())
         .collect()
 }
 
@@ -636,6 +638,30 @@ mod tests {
     fn unwrap(resp: RouteError) -> (StatusCode, CommonResponse<()>) {
         let (status, Json(body)) = resp;
         (status, body)
+    }
+
+    /// 未配置、空列表与非法项一律丢弃：`cors_layer_from` 与 `service` 据此得出
+    /// 同一份「是否配置了 CORS 白名单」，只写了逗号或全是非法值时两处口径一致。
+    #[test]
+    fn parse_allowed_origins_drops_unset_empty_and_invalid_entries() {
+        assert!(parse_allowed_origins(&None).is_empty());
+        assert!(parse_allowed_origins(&Some(vec![])).is_empty());
+        assert!(parse_allowed_origins(&Some(vec![String::new()])).is_empty());
+        // 含控制字符的值进不了响应头
+        assert!(parse_allowed_origins(&Some(vec!["https://example.test/\u{0}".into()])).is_empty());
+
+        let parsed = parse_allowed_origins(&Some(vec![
+            "https://example.test".into(),
+            "https://example.test/\u{0}".into(),
+            "http://192.0.2.10:5173".into(),
+        ]));
+        assert_eq!(
+            parsed,
+            vec![
+                HeaderValue::from_static("https://example.test"),
+                HeaderValue::from_static("http://192.0.2.10:5173"),
+            ]
+        );
     }
 
     /// 第 1 层（Business）：HTTP 200 + errorStatus 500 + 原文案 —— Java

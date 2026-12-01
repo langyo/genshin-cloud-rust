@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use chrono::Utc;
+use once_cell::sync::Lazy;
 use std::net::SocketAddr;
 
 use sea_orm::{
@@ -67,6 +68,16 @@ pub trait QqPortraitFetcher: Send + Sync {
     >;
 }
 
+/// QQ 号核验共用的 HTTP 客户端（5 秒超时，进程内只建一次）：工作区的 reqwest
+/// 启用了 `rustls-native-certs`，每次请求新建客户端都要重新加载系统根证书，
+/// 也拿不到连接池。
+static QQ_PORTRAIT_CLIENT: Lazy<Result<reqwest::Client, String>> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())
+});
+
 /// 生产默认实现：调用腾讯 `cgi_get_portrait.fcg`（5 秒超时）。
 pub struct ReqwestQqPortraitFetcher;
 
@@ -82,10 +93,7 @@ impl QqPortraitFetcher for ReqwestQqPortraitFetcher {
         >,
     > {
         Box::pin(async move {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = QQ_PORTRAIT_CLIENT.as_ref().map_err(|e| e.clone())?;
             let url = format!("https://r.qzone.qq.com/fcg-bin/cgi_get_portrait.fcg?uins={qq}");
             let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();

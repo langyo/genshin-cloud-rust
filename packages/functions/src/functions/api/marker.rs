@@ -1104,37 +1104,10 @@ pub async fn do_get_list_by_id(
         return Ok(CommonResponse::new(Ok(vec![])));
     }
     // 越权 ID 与关联有效性过滤（Java `MarkerMapper.xml`
-    // `selectListWithLargeInFilterByHiddenFlag`）：仅返回至少存在一条
-    // `marker_item_link` 指向未删且可见的 `item` 与未删且可见的 `area` 的点位
-    // （与 Java 原 SQL 一致，刻意不加 `mil.del_flag` 谓词）。
-    use sea_orm::ExprTrait;
+    // `selectListWithLargeInFilterByHiddenFlag`）。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
-    let valid_ids_subquery = sea_orm::sea_query::Query::select()
-        .distinct()
-        .column((mil_model::Entity, mil_model::Column::MarkerId))
-        .from(mil_model::Entity)
-        .inner_join(
-            item_model::Entity,
-            Expr::col((item_model::Entity, item_model::Column::Id))
-                .equals((mil_model::Entity, mil_model::Column::ItemId))
-                .and(Expr::col((item_model::Entity, item_model::Column::DelFlag)).eq(false)),
-        )
-        .inner_join(
-            area_model::Entity,
-            Expr::col((area_model::Entity, area_model::Column::Id))
-                .equals((item_model::Entity, item_model::Column::AreaId))
-                .and(Expr::col((area_model::Entity, area_model::Column::DelFlag)).eq(false)),
-        )
-        .and_where(Expr::col((mil_model::Entity, mil_model::Column::MarkerId)).is_in(payload))
-        .and_where(
-            Expr::col((item_model::Entity, item_model::Column::HiddenFlag))
-                .is_in(allowed_vals.clone()),
-        )
-        .and_where(
-            Expr::col((area_model::Entity, area_model::Column::HiddenFlag)).is_in(allowed_vals),
-        )
-        .to_owned();
+    let valid_ids_subquery = valid_marker_ids_query(&allowed_vals, Some(&payload));
 
     let items = marker_model::Entity::find_safety()
         .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
@@ -1154,6 +1127,47 @@ pub async fn do_get_list_by_id(
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
+/// Java `MarkerMapper.xml` 的 `valid_id_list`：至少存在一条 `marker_item_link`
+/// 指向未删且对该角色可见的 `item`、且该物品所属 `area` 未删且可见的点位 ID
+/// （与 Java 原 SQL 一致，刻意不加 `mil.del_flag` 谓词）。`ids` 为 `Some` 时再按
+/// 点位 ID 收窄（`selectListWithLargeInFilterByHiddenFlag`），`None` 即全量
+/// （`selectPageFilterByHiddenFlag`）。
+fn valid_marker_ids_query(
+    allowed: &[sea_orm::Value],
+    ids: Option<&[i64]>,
+) -> sea_orm::sea_query::SelectStatement {
+    use sea_orm::ExprTrait;
+    let mut query = sea_orm::sea_query::Query::select()
+        .distinct()
+        .column((mil_model::Entity, mil_model::Column::MarkerId))
+        .from(mil_model::Entity)
+        .inner_join(
+            item_model::Entity,
+            Expr::col((item_model::Entity, item_model::Column::Id))
+                .equals((mil_model::Entity, mil_model::Column::ItemId))
+                .and(Expr::col((item_model::Entity, item_model::Column::DelFlag)).eq(false)),
+        )
+        .inner_join(
+            area_model::Entity,
+            Expr::col((area_model::Entity, area_model::Column::Id))
+                .equals((item_model::Entity, item_model::Column::AreaId))
+                .and(Expr::col((area_model::Entity, area_model::Column::DelFlag)).eq(false)),
+        )
+        .and_where(
+            Expr::col((item_model::Entity, item_model::Column::HiddenFlag)).is_in(allowed.to_vec()),
+        )
+        .and_where(
+            Expr::col((area_model::Entity, area_model::Column::HiddenFlag)).is_in(allowed.to_vec()),
+        )
+        .to_owned();
+    if let Some(ids) = ids {
+        query.and_where(
+            Expr::col((mil_model::Entity, mil_model::Column::MarkerId)).is_in(ids.to_vec()),
+        );
+    }
+    query
+}
+
 pub async fn do_get_page(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -1166,9 +1180,16 @@ pub async fn do_get_page(
     let current = payload.current.unwrap_or(1);
     let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
 
-    // 可见性（Java selectPageFilterByHiddenFlag）：分页与计数同口径过滤
-    let query =
-        marker_model::Entity::find_safety().filter(marker_model::Column::HiddenFlag.is_in(allowed));
+    // 可见性（Java selectPageFilterByHiddenFlag：valid_id_list 联表 + 点位自身的
+    // hidden_flag / del_flag 谓词）：分页与计数同口径过滤，与 list_byid 一致。
+    // 注：Java 的该接口实测返回 500（MarkerMapper.xml 里 `selectPageFilterByHiddenFlag`
+    // 的 `${ew.customSqlSegment}` 之后直接接 `marker.hidden_flag`，缺 `and`），本仓库
+    // 按该 SQL 的语义实现、不复刻 Java 的 500 崩溃。
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids_subquery = valid_marker_ids_query(&allowed_vals, None);
+    let query = marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
+        .filter(marker_model::Column::HiddenFlag.is_in(allowed));
     let total = query.clone().count(db).await?;
     let items = query.limit(size).offset(offset).all(db).await?;
 

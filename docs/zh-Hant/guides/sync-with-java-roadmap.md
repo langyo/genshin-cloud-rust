@@ -248,7 +248,18 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 - **邀請碼標量強轉與消費校驗順序**：`Invitation*Request` 字串欄位經
   `jackson::optional_string` 相容 JSON 數字與布林強轉（對齊 Jackson 2.12）；
   `POST /system/invitation/consume` 改為先校驗 `username` 空白、再校驗 `code`
-  空白、再按 `(code, username)` 命中邀請記錄，文案與順序與 Java 一致。
+  空白、再做 `validateInviteCode` 格式校驗、最後按 `(code, username)` 命中邀請
+  記錄，文案與順序與 Java 一致。
+- **邀請碼格式**：產生與校驗對齊 Java `SysUserInvitationDaoImpl`——
+  `sign1-sign2-uuid`，`sign1` 為 `"site." + uuid` 的 sha256、`sign2` 為
+  `uuid + ".yuanshen"` 的 md5，各自截短；兩個後端共用一張邀請表，任一側簽發的
+  碼都能通過另一側的校驗。`POST /system/invitation/update` 在 `code` 留空時按
+  該格式簽發（原先簽發的 12 位 hex 碼會被 Java 拒絕）；`POST /system/invitation/info`
+  對非簽名格式的碼返回 `错误的邀请码，请重试`（原先只要庫裡有就接受），格式正確
+  但 `(code, username)` 未命中時返回 `data:null`（原先另行查庫判斷碼是否存在）。
+  `consume` 建出的使用者改為沿用邀請上的 `remark` 與 `accessPolicy`（未設定存
+  `[]`）、空白 `nickname` 存空字串、邀請無角色時回落 VISITOR（對齊 Java
+  `consumeInvitation`）。
 - **用戶註冊（`/system/user/register/qq` 與 `/system/user/register`）**：缺省或
   `null` 的 `username` / `password` 進入業務層按 Java 文案返回 HTTP 200 錯誤；
   `register/qq` 補齊 Java 校驗鏈（空白校驗 → 純 ASCII `[1-9]\d{4,10}` 格式 →
@@ -260,12 +271,23 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 - **`POST /api/marker/get/list_byid`**：補齊 Java `MarkerMapper.xml` 的
   `valid_id_list` 聯表過濾，僅返回至少關聯一條未刪且可見 `item` 與未刪且可見
   `area` 的點位。
+- **`POST /api/marker/get/page`**：補上同一份 `valid_id_list` 過濾（Java
+  `selectPageFilterByHiddenFlag`），物品全部不可見的點位不再出現在分頁裡。
+  Java 該介面本身返回 HTTP 500（2026-11-13 報告實測；其 Mapper 把
+  `${ew.customSqlSegment}` 與 `marker.hidden_flag` 直接拼接、缺 `and`），
+  沒有可用的 Java 基線可比——過濾條件按該 SQL 的語義實現，分頁介面保持可用。
 - **`marker_linkage.link_action`**：協議與儲存改為可空自由字串（`Option<String>`），
-  未知值（如 `"LINE"`）與缺省 `NULL` 均無損讀寫，構圖邏輯按 Java 跳過未知/空白/空值。
+  未知值（如 `"LINE"`）無損讀寫且不再 400；寫入對齊 Java
+  `StrUtil.blankToDefault(linkAction, "")`——缺省、null 與純空白一律存空字串
+  （不寫 NULL：本倉庫早期 `init_db` 建出的該欄是 NOT NULL），讀側仍容忍 NULL；
+  構圖邏輯按 Java 跳過未知/空白/空值。
 - **`*BinaryPurged` 尾沿防抖與快取事件**：`ws_broadcast_debounced` 改為 30s
   尾沿防抖（對齊 Java `DebounceExecutor`）；新增點位不再廣播
-  `MarkerLinkageBinaryPurged`；`DELETE /api/cache/iconTag` 改為廣播
-  `IconBinaryPurged`（移除不存在的 `IconTagBinaryPurged`）。
+  `MarkerLinkageBinaryPurged`；不再廣播 Java 與前端都沒有的
+  `IconTagBinaryPurged`——`DELETE /api/cache/iconTag`（`icon` 快取的別名）
+  與本倉庫遺留的 tag / tag_type 寫介面統一改廣播 `IconBinaryPurged`；
+  `/api/cache/*` 的清除廣播同樣經去抖（Java `CacheController` 也是經
+  `CacheService` 的去抖通道發出）。
 - **OAuth token `message`**：`password` 與 `refresh_token` 授權在裝置/IP 策略
   未命中時返回 `"账户登录设备或IP存在波动，请注意账号安全"`，否則返回 `""`
   （對齊 Java `AuthorizationServerConfiguration`）。
@@ -277,9 +299,10 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   以及點位歷史快照中的 `itemList` 同步消除多餘欄位並與 Java 對齊。
 - **`POST /system/action_log/list`**：`SysActionLogVo` 補齊 `version` / `creatorId`
   / `updaterId` 並按 Java `SysActionLogController` 填充 `users` 字典；`action`
-  請求參數改為自由字串（對齊 Java `SysActionLogSearchVo`，支援標量強轉，空白值
-  不過濾，未知動作按等值查詢返回標準 `PageListVo` 而非自造 `{note: ...}`，同時
-  修復 `SystemActionLogAction::Login` 序列化輸出 `"LOGIN"`）。
+  改為自由字串（對齊 Java `SysActionLogSearchVo` / `SysActionLogVo`：請求
+  參數支援標量強轉、空白值不過濾，回應原樣回傳庫內動作名，共享庫裡其它系統
+  寫入的 `DSP_ISSUE` 等行不再解碼失敗），未知動作按等值查詢返回標準
+  `PageListVo` 而非自造 `{note: ...}`；本倉庫的登入日誌寫入值固定為 `"LOGIN"`。
 - **`POST /system/device/list`**：`SysUserDeviceVo` 補齊 `version` / `creatorId`
   / `updaterId` 與 6 鍵 `ipRegion`（對齊 Java `ClientUtils.Region`；設定可選
   環境變數 `IP2REGION_XDB_PATH` 時以純 Rust 查詢 ip2region v2 xdb，未設定或未命中

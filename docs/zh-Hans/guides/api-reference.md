@@ -109,17 +109,24 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
 - `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 与
   `DELETE /api/marker_link/delete`：ID 列表接受数字字符串，列表内的 null
   元素跳过。
+- `POST /api/marker/get/page`：与 `list_byid` 同口径，分页只包含至少关联一条
+  指向未删且可见 `item` 及其未删且可见 `area` 的链接的点位（Java
+  `selectPageFilterByHiddenFlag` 的 `valid_id_list` 过滤）。Java 该接口本身
+  返回 HTTP 500（其 Mapper 把 wrapper 片段与 `marker.hidden_flag` 直接拼接、
+  缺 `and`），没有可用的 Java 基线可比；本仓库保持接口可用并带上该过滤。
 - `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 为模糊匹配
   （`LIKE`）。每条记录带 `ipRegion`（Java `ClientUtils.Region` 的 6 个键）：
   设置 `IP2REGION_XDB_PATH` 指向 ip2region v2 xdb 文件时据此解析，未设置、
   读取失败或未命中时为 Java 的未知地区对象（`isUnknown: true`、
   `country: "未知"`）。`POST /system/device/update`：`id` 缺省或不存在返回
   `data:false`；`status` 可选。
-- `POST /system/invitation/info`：`code` 与 `username` 均必填；邀请码不存在
-  返回 `错误的邀请码，请重试`，邀请码属于其他用户名返回 `data:null`。
-  `POST /system/invitation/update`：`roleId` 缺省落 VISITOR、`remark` 缺省
-  落空串、`accessPolicy` 缺省落空列表；`DELETE /system/invitation/{id}`
-  幂等（恒 `data:true`）。
+- `POST /system/invitation/info`：`code` 与 `username` 均必填；不符合 Java 签名
+  格式 `sign1-sign2-uuid` 的邀请码返回 `错误的邀请码，请重试`（Java
+  `validateInviteCode`，先于查库），格式正确但 `(code, username)` 未命中（属于
+  其他用户名、已消费或从未签发）返回 `data:null`。`POST /system/invitation/consume`
+  同样先做格式校验。`POST /system/invitation/update`：`code` 留空时按 Java 格式
+  签名生成，`roleId` 缺省落 VISITOR、`remark` 缺省落空串、`accessPolicy` 缺省
+  落空列表；`DELETE /system/invitation/{id}` 幂等（恒 `data:true`）。
 - `POST /api/score/data` 与 `POST /api/score/generate`：查询范围对齐到 +08:00
   日历日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
 

@@ -251,8 +251,8 @@ where
 
         tokio::spawn(async move {
             let mut builder = Builder::new(TokioExecutor::new());
-            // HTTP/1 与 HTTP/2（明文 h2c，特性经 reqwest 统一开启）都关闭 hyper 的
-            // 自动 `Date`，由 framework::date_header 按组件归属补齐。
+            // HTTP/1 与 HTTP/2（明文 h2c）都关闭 hyper 的自动 `Date`，由
+            // framework::date_header 按组件归属补齐。
             builder.http1().auto_date_header(false);
             builder.http2().auto_date_header(false);
 

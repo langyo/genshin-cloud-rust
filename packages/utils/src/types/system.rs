@@ -5,6 +5,9 @@ use sea_orm::{FromJsonQueryResult, prelude::*};
 
 use super::HiddenFlag;
 
+/// 本仓库写入 `sys_action_log.action` 的动作名。列本身是自由字符串（Java 实体
+/// `String action`，共享库里还有其它系统写入的 `DSP_ISSUE` 等），模型不再用这个
+/// 枚举解码；它只作为「登录日志写什么值」的单一事实源。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::None)")]
 pub enum SystemActionLogAction {

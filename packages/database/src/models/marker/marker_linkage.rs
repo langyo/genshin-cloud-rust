@@ -7,8 +7,10 @@ use _utils::impl_safe_operation;
 #[sea_orm(table_name = "marker_linkage")]
 /// 可空性说明：旧库中 `group_id` / `from_id` / `to_id` / `link_reverse` 虽可空
 /// 但均有 DEFAULT 兜底且历史样本无 NULL；`link_action` 对齐 Java 实体为可空自由
-/// 字符串（`Option<String>`），既允许缺省落 `NULL`，也能无损读取 Java 写入的
-/// 任意自定义值（如 `"LINE"`）。
+/// 字符串（`Option<String>`）：能无损读取 Java 写入的任意自定义值（如 `"LINE"`）
+/// 与早期由本仓库写入的 NULL。写入侧对齐 Java
+/// `StrUtil.blankToDefault(linkAction, "")`——缺省/空白一律存空串，不写 NULL
+/// （见 `functions::api::marker_link::stored_link_action`）。
 pub struct Model {
     /// 乐观锁
     pub version: i64,

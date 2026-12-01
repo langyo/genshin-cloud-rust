@@ -40,7 +40,9 @@ use _database::models::{
 use _functions::functions::api::{
     area as area_fns, marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
 };
-use _functions::functions::system::{device as device_fns, invitation as invitation_fns};
+use _functions::functions::system::{
+    device as device_fns, invitation as invitation_fns, user as user_fns,
+};
 use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
@@ -368,6 +370,149 @@ async fn invitation_info_validates_code_and_username() {
         .await
         .unwrap_err();
     assert_eq!(business_message(err), "邀请码不能为空");
+}
+
+/// Java validateInviteCode：签名格式不对的邀请码在**触库之前**以「错误的邀请码，
+/// 请重试」被拒（checkInvitation 与 consumeInvitation 同口径；consume 的顺序是
+/// 用户名空白 → 邀请码空白 → 签名格式）。mock 库不预置任何查询结果，守卫一旦
+/// 放行到查询就会在这里失败。
+#[tokio::test]
+async fn non_signed_invite_code_is_rejected_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let ip = |last: u8| format!("203.0.113.{last}:40000").parse().unwrap();
+
+    for code in ["C-1", "RGXINV12345", "0123456789ab"] {
+        let err = invitation_fns::do_info_public(&map, ip(1), Some(code.into()), Some("u".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "错误的邀请码，请重试", "{code}");
+        let err = invitation_fns::do_info(&map, auth.clone(), Some(code.into()), Some("u".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "错误的邀请码，请重试", "{code}");
+    }
+
+    let err = invitation_fns::do_consume(&map, ip(2), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(business_message(err), "用户名不能为空");
+    let err =
+        invitation_fns::do_consume(&map, ip(3), Some(" ".into()), Some("u".into()), None, None)
+            .await
+            .unwrap_err();
+    assert_eq!(business_message(err), "邀请码不能为空");
+    // 签名格式先于查库
+    let err = invitation_fns::do_consume(
+        &map,
+        ip(4),
+        Some("RGXINV12345".into()),
+        Some("u".into()),
+        Some("pw12345678".into()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(business_message(err), "错误的邀请码，请重试");
+}
+
+/// QQ 注册的校验链顺序（Java `SysUserController.registerUserByQQ`，外加本仓库保留
+/// 的口令策略）：空参数 → QQ 号格式 → 口令策略，全部在查重与腾讯核验**之前**
+/// 被拒——被拒的输入既不发网络请求（注入的拉取器一被调用就 panic），也不碰
+/// 数据库（mock 库不预置任何查询结果）。限流在无 Redis 时按 IP 落进程内计数，
+/// 每个用例用不同的文档地址互不干扰。
+#[tokio::test]
+async fn register_qq_rejects_in_java_order_before_any_lookup() {
+    struct PanicFetcher;
+    impl user_fns::QqPortraitFetcher for PanicFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _qq: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<user_fns::QqPortraitResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { panic!("the QQ portrait lookup must not run for rejected input") })
+        }
+    }
+    let map = &mock_map();
+    let ip = |last: u8| format!("198.51.100.{last}:40000").parse().unwrap();
+    let message_of = |username: Option<String>, password: Option<String>, last: u8| async move {
+        user_fns::do_register_qq_with_fetcher(
+            map,
+            ip(last),
+            None,
+            None,
+            None,
+            username,
+            password,
+            None,
+            &PanicFetcher,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("rejected input must not register"))
+        .to_string()
+    };
+    let some = |value: &'static str| Some(value.to_string());
+
+    let blank = "请检查注册参数，不允许空qq号或者空密码";
+    assert_eq!(message_of(None, None, 1).await, blank);
+    assert_eq!(
+        message_of(some("12345"), Some("   ".into()), 2).await,
+        blank
+    );
+    assert_eq!(
+        message_of(Some(String::new()), some("pw12345678"), 3).await,
+        blank
+    );
+
+    let format = "qq号为空或格式不匹配";
+    for (i, name) in [
+        "__parity_nobody__",
+        "012345",
+        "1234",
+        "123456789012",
+        "１２３４５",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = message_of(some(name), some("pw12345678"), 10 + i as u8).await;
+        assert_eq!(message, format, "{name}");
+    }
+    // 格式先于口令策略：格式与口令同时不合格时报的是格式错误。
+    assert_eq!(message_of(some("1234"), some("short"), 20).await, format);
+    // 口令策略在查重与腾讯核验之前：合法 QQ 号 + 弱口令不会走到 PanicFetcher。
+    assert_eq!(
+        message_of(some("12345"), some("short"), 21).await,
+        "password must be at least 8 characters"
+    );
+}
+
+/// 管理员注册的空参数守卫与 Java 文案（`SysUserController.registerUser`），
+/// 同样先于查重（mock 库不预置任何查询结果）。
+#[tokio::test]
+async fn register_rejects_blank_parameters_with_java_message() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    let some = |value: &'static str| Some(value.to_string());
+    for (username, password) in [
+        (None, None),
+        (some("  "), some("pw12345678")),
+        (some("newcomer"), Some(String::new())),
+    ] {
+        let err = user_fns::do_register(&map, auth.clone(), None, None, None, username, password)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            business_message(err),
+            "请检查注册参数，不允许空用户名或者空密码"
+        );
+    }
 }
 
 /// Java validateData：时间范围先于颗粒度校验，在任何查询之前执行。

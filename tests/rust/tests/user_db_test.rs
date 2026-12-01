@@ -402,10 +402,7 @@ async fn user_db_round_trip() {
     // 真库验证 LIKE 子串匹配、%/_ 通配符转义、roleIds=[] 不过滤以及排序共存。
     use _database::models::system::sys_action_log as action_log_model;
     use _functions::functions::system::action_log as action_log_fns;
-    use _utils::{
-        models::Pagination,
-        types::{SystemActionLogAction, UserSort},
-    };
+    use _utils::{models::Pagination, types::UserSort};
     use sea_orm::ActiveValue::Set;
 
     recreate_table(db)
@@ -539,7 +536,7 @@ async fn user_db_round_trip() {
         user_id: Set(Some(u_wild)),
         ipv4: Set(Some("203.0.113.9".into())),
         device_id: Set("ua-test".into()),
-        action: Set(SystemActionLogAction::Login),
+        action: Set("LOGIN".to_string()),
         is_error: Set(false),
         extra_data: Set(None),
     })

@@ -361,6 +361,14 @@ Behaviour notes per endpoint:
 - `POST /api/marker/get/id`, `/get/list_byinfo`, `/get/list_byid` and
   `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
   null elements.
+- `POST /api/marker/get/page`: like `list_byid`, the page only contains
+  markers that own at least one link to a live, visible `item` in a live,
+  visible `area` (the `valid_id_list` filter of Java
+  `selectPageFilterByHiddenFlag`). Java itself answers HTTP 500 on this
+  endpoint (its mapper concatenates the wrapper segment and
+  `marker.hidden_flag` without an `and`), so there is no working Java baseline
+  to diff against; this repository keeps the endpoint working with that
+  filter.
 - `POST /system/device/list`: `userId` is required; `deviceId` / `ipv4` are
   fuzzy (`LIKE`) filters. Every record carries `ipRegion` (the six keys of
   Java's `ClientUtils.Region`): it is resolved from the ip2region v2 xdb file
@@ -368,11 +376,16 @@ Behaviour notes per endpoint:
   Java's unknown-region object (`isUnknown: true`, `country: "未知"`).
   `POST /system/device/update`: a missing or unknown `id` answers
   `data:false`; `status` is optional.
-- `POST /system/invitation/info`: `code` and `username` are both required; an
-  unknown code answers `错误的邀请码，请重试`, a code that belongs to another
-  username answers `data:null`. `POST /system/invitation/update` defaults
-  `roleId` to VISITOR, `remark` to `""` and `accessPolicy` to `[]`;
-  `DELETE /system/invitation/{id}` is idempotent (`data:true`).
+- `POST /system/invitation/info`: `code` and `username` are both required; a
+  code outside the Java signed format `sign1-sign2-uuid` answers
+  `错误的邀请码，请重试` (Java `validateInviteCode`, before any lookup), and a
+  well-formed code that does not match the `(code, username)` pair — another
+  username, consumed, never issued — answers `data:null`.
+  `POST /system/invitation/consume` applies the same format check.
+  `POST /system/invitation/update` issues a signed code when `code` is blank
+  (the format Java issues), defaults `roleId` to VISITOR, `remark` to `""` and
+  `accessPolicy` to `[]`; `DELETE /system/invitation/{id}` is idempotent
+  (`data:true`).
 - `POST /api/score/data` and `POST /api/score/generate`: the requested range
   is aligned to +08:00 calendar days (start of the first day through
   23:59:59 of the last one, Java `calculateSpan`).

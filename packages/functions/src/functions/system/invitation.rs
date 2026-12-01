@@ -111,6 +111,46 @@ const ERR_CODE_REQUIRED: &str = "邀请码不能为空";
 const ERR_USERNAME_REQUIRED: &str = "用户名不能为空";
 const ERR_CODE_INVALID: &str = "错误的邀请码，请重试";
 
+/// 字节串的小写 hex（hutool `SecureUtil.sha256` / `md5` 的输出形式）。
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Java `SysUserInvitationDaoImpl` 的邀请码签名：`sign1` = sha256("site." + uuid)
+/// 前 6 位，`sign2` = md5(uuid + ".yuanshen") 前 8 位。
+///
+/// 这里的 MD5 只为复刻 Java 的码格式（兼容性要求，不是安全控制）：两个哈希都
+/// 无密钥，任何人都能自行算出；邀请码的有效性取决于 `(code, username)` 必须
+/// 命中库中一条未消费的邀请，而非这串签名。
+fn invite_code_signs(uuid: &str) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let sign1 = hex_lower(&Sha256::digest(format!("site.{uuid}").as_bytes()))[..6].to_string();
+    let sign2 = hex_lower(&md5::compute(format!("{uuid}.yuanshen").as_bytes()).0)[..8].to_string();
+    (sign1, sign2)
+}
+
+/// Java `createInviteCode`：生成 `sign1-sign2-uuid`，uuid 为带连字符的小写随机
+/// UUID（`IdUtil.randomUUID()`）。与 Java 同格式，两个后端共用一张邀请表时，
+/// 本仓库签发的码在 Java 侧同样能通过校验。
+fn generate_invite_code() -> String {
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let (sign1, sign2) = invite_code_signs(&uuid);
+    format!("{sign1}-{sign2}-{uuid}")
+}
+
+/// Java `validateInviteCode`：按 `-` 至多切 3 段，不足 3 段即无效；以第 3 段为
+/// uuid 重算签名，两段签名逐字相等才有效。管理员自定义的非签名格式 code 在
+/// Java 侧同样过不了这一关（存得进、查不出、用不了）。
+fn validate_invite_code(code: &str) -> bool {
+    let mut chunks = code.splitn(3, '-');
+    let (Some(sign1), Some(sign2), Some(uuid)) = (chunks.next(), chunks.next(), chunks.next())
+    else {
+        return false;
+    };
+    let (expected1, expected2) = invite_code_signs(uuid);
+    sign1 == expected1 && sign2 == expected2
+}
+
 /// Update or create an invitation by code (upsert semantics).
 /// 对齐 Java `updateInvitation`：
 /// - username 不能为空；目标用户已存在则不可邀请；
@@ -207,9 +247,10 @@ pub async fn do_update(
         .into());
     }
 
-    // 邀请码：给定了就用给定的；缺省时 uuid 前 12 位 hex
-    // （48 bit 熵，显著高于原 8 位，降低撞码/爆破风险）
-    let code = code.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    // 邀请码：给定了就用给定的；缺省时按 Java 格式签名生成
+    // （`sign1-sign2-uuid`——非签名格式的码过不了 checkInvitation /
+    // consumeInvitation 的 `validateInviteCode`）。
+    let code = code.unwrap_or_else(generate_invite_code);
     let now = Utc::now().naive_utc();
     let am = inv_model::ActiveModel {
         version: Set(1),
@@ -261,40 +302,36 @@ fn small_vo_response(inv: &inv_model::Model) -> Result<CommonResponse<serde_json
     )?)))
 }
 
-/// Java `checkInvitation` 的查询部分：`code + username` 同时命中 → 返回精简 VO；
-/// 邀请码本身不存在 →「错误的邀请码，请重试」；邀请码存在但用户名不匹配 →
-/// `data: null`（Java `getInvitation(code, username)` 为空时的返回）。
+/// Java `checkInvitation` 的签名校验 + 查询部分：`validateInviteCode` 不过 →
+/// 「错误的邀请码，请重试」（先于查库）；`code + username` 同时命中 → 返回精简
+/// VO，未命中 → `data: null`（Java `getInvitation(code, username)` 为空时的返回，
+/// 不另行判断邀请码是否存在）。
 async fn find_invitation_for(
     db: &sea_orm::DatabaseConnection,
     code: &str,
     username: &str,
 ) -> Result<CommonResponse<serde_json::Value>> {
+    if !validate_invite_code(code) {
+        return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
+    }
     let matched = inv_model::Entity::find_safety()
         .filter(inv_model::Column::Code.eq(code))
         .filter(inv_model::Column::Username.eq(username))
         .one(db)
         .await?;
-    if let Some(inv) = matched {
-        return small_vo_response(&inv);
+    match matched {
+        Some(inv) => small_vo_response(&inv),
+        None => Ok(CommonResponse::new(Ok(serde_json::Value::Null))),
     }
-    let code_exists = inv_model::Entity::find_safety()
-        .filter(inv_model::Column::Code.eq(code))
-        .count(db)
-        .await?
-        > 0;
-    if !code_exists {
-        return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
-    }
-    Ok(CommonResponse::new(Ok(serde_json::Value::Null)))
 }
 
 /// Check invitation info by code.
-/// 公开查询（Java 免登 pass-filter）：校验邀请码是否存在并返回邀请信息。
+/// 公开查询（Java 免登 pass-filter）：校验邀请码并返回邀请信息。
 /// 不做登录态校验——该端点在注册流程中于登录前调用。
 ///
 /// 对齐 Java `checkInvitation`：code 空白 →「邀请码不能为空」，username 空白 →
-/// 「用户名不能为空」，邀请码不存在 →「错误的邀请码，请重试」，code 与
-/// username 未同时命中 → `data: null`。
+/// 「用户名不能为空」，签名格式不对 →「错误的邀请码，请重试」，格式正确但
+/// `code + username` 未命中 → `data: null`。
 pub async fn do_info_public(
     db: &DatabaseConnectionMap,
     ip: SocketAddr,
@@ -335,13 +372,17 @@ pub async fn do_consume(
     // 请求含事务 + bcrypt cost-12，先于任何 DB 工作拒绝滥用）
     super::rate_limit::enforce_ip_rate_limit(db, "invite_consume", ip, 30, 60).await?;
     // Java consumeInvitation 校验顺序：先用户名空白 →「用户名不能为空」，
-    // 再邀请码空白 →「邀请码不能为空」，再按 (code, username) 命中邀请记录。
+    // 再邀请码空白 →「邀请码不能为空」，再签名格式 →「错误的邀请码，请重试」
+    // （`validateInviteCode`，先于查库），最后按 (code, username) 命中邀请记录。
     let Some(username) = non_blank(username) else {
         return Err(DomainError::Business(ERR_USERNAME_REQUIRED.into()).into());
     };
     let Some(code) = non_blank(code) else {
         return Err(DomainError::Business(ERR_CODE_REQUIRED.into()).into());
     };
+    if !validate_invite_code(&code) {
+        return Err(DomainError::Business(ERR_CODE_INVALID.into()).into());
+    }
     let db = &db.pg_conn;
 
     let now = Utc::now().naive_utc();
@@ -399,6 +440,17 @@ pub async fn do_consume(
         }))));
     }
 
+    // 策略沿用邀请上的配置：Java `defaultIfNull(foundInvitation.getAccessPolicy(),
+    // List.of())`——未配置存 `[]`（与 Java 写入一致，不落 NULL）。
+    let access_policy = match inv.access_policy.as_ref() {
+        None => AccessPolicyList::default(),
+        Some(value) => serde_json::from_value::<AccessPolicyList>(value.clone()).map_err(|e| {
+            anyhow::anyhow!(
+                "invitation {} carries an unreadable access_policy: {e}",
+                inv.id
+            )
+        })?,
+    };
     let user_am = sys_user_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -412,20 +464,21 @@ pub async fn do_consume(
 
         username: Set(username),
         password: Set(bcrypt::generate_storage_password(&password)?),
-        nickname: Set(nickname),
+        // Java `StrUtil.blankToDefault(invitationDto.getNickname(), "")`
+        nickname: Set(Some(non_blank(nickname).unwrap_or_default())),
         qq: Set(None),
         phone: Set(None),
         logo: Set(None),
-        // 防御：历史遗留的 Admin 邀请码（新逻辑已禁止创建）消费时降级为 MapUser
-        role_id: Set(inv
-            .role_id
-            .filter(|r| *r != SystemUserRole::Admin)
-            .unwrap_or(SystemUserRole::MapUser)),
-        access_policy: Set(inv
-            .access_policy
-            .as_ref()
-            .and_then(|v| serde_json::from_value::<AccessPolicyList>(v.clone()).ok())),
-        remark: Set(Some(String::new())),
+        role_id: Set(match inv.role_id {
+            // 防御：历史遗留的 Admin 邀请码（新逻辑已禁止创建）消费时降级为 MapUser
+            Some(SystemUserRole::Admin) => SystemUserRole::MapUser,
+            // Java `defaultIfNull(foundInvitation.getRoleId(), VISITOR.ordinal())`
+            Some(role) => role,
+            None => SystemUserRole::Visitor,
+        }),
+        access_policy: Set(Some(access_policy)),
+        // Java `StrUtil.blankToDefault(foundInvitation.getRemark(), "")`
+        remark: Set(Some(non_blank(inv.remark.clone()).unwrap_or_default())),
     };
     let res = sys_user_model::Entity::insert(user_am).exec(&txn).await?;
 
@@ -502,5 +555,74 @@ mod tests {
             check_invitation_args(Some("C-1".into()), Some("u".into())).unwrap(),
             ("C-1".to_string(), "u".to_string())
         );
+    }
+
+    /// 签名算法与 Java `createInviteCode` 一致：期望值由独立实现（Python
+    /// hashlib：sha256("site." + uuid) 前 6 位、md5(uuid + ".yuanshen") 前 8 位）
+    /// 预先算出，不是用本函数自己生成的。
+    #[test]
+    fn invite_code_signs_match_independently_computed_vectors() {
+        assert_eq!(
+            invite_code_signs("00000000-0000-4000-8000-000000000000"),
+            ("53c696".to_string(), "eee458d7".to_string())
+        );
+        assert_eq!(
+            invite_code_signs("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+            ("44d370".to_string(), "7b520bdc".to_string())
+        );
+    }
+
+    /// 生成的码即 Java 格式（`sign1-sign2-uuid`，uuid 为规范带连字符小写），
+    /// 且能通过 `validate_invite_code`。
+    #[test]
+    fn generated_invite_code_has_java_shape_and_validates() {
+        let first = generate_invite_code();
+        let second = generate_invite_code();
+        assert_ne!(first, second);
+        for code in [&first, &second] {
+            let mut chunks = code.splitn(3, '-');
+            let (sign1, sign2, uuid) = (chunks.next(), chunks.next(), chunks.next());
+            let (Some(sign1), Some(sign2), Some(uuid)) = (sign1, sign2, uuid) else {
+                panic!("{code} must have three dash-separated chunks")
+            };
+            assert_eq!(sign1.len(), 6, "{code}");
+            assert_eq!(sign2.len(), 8, "{code}");
+            assert_eq!(
+                uuid::Uuid::parse_str(uuid).unwrap().to_string(),
+                uuid,
+                "{code}: uuid chunk must be the canonical dashed lowercase form"
+            );
+            assert!(
+                sign1
+                    .bytes()
+                    .chain(sign2.bytes())
+                    .all(|b| b.is_ascii_hexdigit())
+            );
+            assert!(validate_invite_code(code), "{code} must validate");
+        }
+    }
+
+    /// Java `validateInviteCode`：不足 3 段、签名不符、被改动的 uuid 与大小写
+    /// 差异一律无效；本仓库旧版的 12 位 hex 码同样过不了。
+    #[test]
+    fn validate_invite_code_rejects_non_signed_and_tampered_codes() {
+        assert!(validate_invite_code(
+            "53c696-eee458d7-00000000-0000-4000-8000-000000000000"
+        ));
+        for code in [
+            "",
+            "WELCOME2026",
+            "0123456789ab",
+            "53c696-eee458d7",
+            "-eee458d7-00000000-0000-4000-8000-000000000000",
+            "53c696--00000000-0000-4000-8000-000000000000",
+            "53c697-eee458d7-00000000-0000-4000-8000-000000000000",
+            "53c696-eee458d8-00000000-0000-4000-8000-000000000000",
+            "53c696-eee458d7-00000000-0000-4000-8000-000000000001",
+            "53C696-EEE458D7-00000000-0000-4000-8000-000000000000",
+            " 53c696-eee458d7-00000000-0000-4000-8000-000000000000",
+        ] {
+            assert!(!validate_invite_code(code), "{code:?} must be rejected");
+        }
     }
 }

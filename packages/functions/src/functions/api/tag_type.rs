@@ -56,7 +56,7 @@ pub async fn do_add(
     set_parent_is_final(pg, payload.parent_id, false).await;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -102,7 +102,7 @@ pub async fn do_update(
     tag_type_model::Entity::update_safety_strict(am, pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -243,7 +243,7 @@ pub async fn do_delete(
     recalc_parent_is_final(pg, parent_id, false).await;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
