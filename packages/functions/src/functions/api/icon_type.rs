@@ -32,7 +32,7 @@ fn check_id_parent(id: i64, parent_id: i64) -> Result<()> {
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateIconTypeIsFinal）。
 /// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
 /// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, is_final: bool) {
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
     let _ = super::set_derived_is_final(
         db,
         icon_type_model::Entity,
@@ -48,8 +48,8 @@ async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, i
 
 /// 父级 isFinal 重算（Java recalculateIconTypeIsFinal）：
 /// 剩余子级数 == (before_modify ? 1 : 0) 时置 true，否则 false。
-async fn recalc_parent_is_final(
-    db: &sea_orm::DatabaseConnection,
+async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
     parent_id: i64,
     before_modify: bool,
 ) {
@@ -87,10 +87,13 @@ pub async fn do_update(
         return Ok(CommonResponse::new(Ok(false)));
     };
 
+    // Java `updateIconType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
+    // 提交或回滚。
+    let txn = pg.begin().await?;
     // 父级变化时联动新旧父级的末端标志
     if item.parent_id != payload.base.parent_id {
-        set_parent_is_final(pg, payload.base.parent_id, false).await;
-        recalc_parent_is_final(pg, item.parent_id, true).await;
+        set_parent_is_final(&txn, payload.base.parent_id, false).await;
+        recalc_parent_is_final(&txn, item.parent_id, true).await;
     }
 
     let mut am: icon_type_model::ActiveModel = item.into();
@@ -100,10 +103,11 @@ pub async fn do_update(
     // 无子级才是末端
     let children = icon_type_model::Entity::find_safety()
         .filter(icon_type_model::Column::ParentId.eq(payload.id))
-        .count(pg)
+        .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
-    icon_type_model::Entity::update_safety_strict(am, pg).await?;
+    icon_type_model::Entity::update_safety_strict(am, &txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -265,9 +269,12 @@ pub async fn do_add(
         is_final: Set(true),
     };
 
-    let res = active.insert(pg).await?;
+    // Java `addIconType` 是 `@Transactional`：类型行与父级末端标志一起提交。
+    let txn = pg.begin().await?;
+    let res = active.insert(&txn).await?;
     // 父级不再是末端
-    set_parent_is_final(pg, payload.parent_id, false).await;
+    set_parent_is_final(&txn, payload.parent_id, false).await;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(res.id)
 }

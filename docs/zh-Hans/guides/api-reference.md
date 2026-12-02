@@ -77,8 +77,12 @@ Java（Jackson 2.12）语义解析，Java 后端接受的请求体这里同样�
 
 - 字段缺省与显式 `null` 等价；未知字段忽略；
 - 数字字符串按数值强制转换（`"5"` → 5，空串 / `"null"` → null，浮点截断取整）；
-- 只有 Jackson 同样拒绝的形态（非数字字符串、布尔、对象 / 数组、越界整数、
-  `DAY` 之外的时间颗粒度）才在反序列化阶段失败，请求被拒绝（同 Spring 的 400）。
+- 布尔字段同样接受 `"true"` / `"false"` 字符串（去空白、大小写不敏感），对齐
+  Jackson 的 `BooleanDeserializer`——例如 `{"parentId":"-1","isTraverse":"true"}`
+  会被接受；
+- 只有 Jackson 同样拒绝的形态（非数字字符串、布尔、对象 / 数组、布尔字段上的
+  其它字符串、越界整数、`DAY` 之外的时间颗粒度）才在反序列化阶段失败，请求被
+  拒绝（同 Spring 的 400）。
 
 Java 的业务校验在业务函数层执行，以 HTTP 200 +
 `{error:true, errorStatus:500, message}` 返回 Java 原文案：
@@ -114,6 +118,8 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
   `selectPageFilterByHiddenFlag` 的 `valid_id_list` 过滤）。Java 该接口本身
   返回 HTTP 500（其 Mapper 把 wrapper 片段与 `marker.hidden_flag` 直接拼接、
   缺 `and`），没有可用的 Java 基线可比；本仓库保持接口可用并带上该过滤。
+- `POST /api/icon/get/single/{iconId}`：图标不存在时返回成功信封 + `data:null`
+  （Java `IconService.getIcon` 返回 null），不是业务错误。
 - `DELETE /api/icon/delete/{iconId}`：图标仍被未删除的物品 / 物品分类 / 地区
   引用时拒绝删除（HTTP 200 + `该图标已被引用，无法删除（物品 3、物品分类 1、
   地区 2）`，按此顺序只列非零的类别），不做任何写入；引用全部软删后才软删图标
@@ -298,7 +304,7 @@ axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framew
 | `POST /api/icon_type/get/list` | 当前页图标分类 |
 | `POST /api/item/get/list`、`POST /api/item/get/list_byid` | 当前页 / 命中的物品 |
 | `POST /api/item_type/get/list/{self}`、`POST /api/item_type/get/list_all` | 当前页 / 全部物品类型 |
-| `POST /api/notice/get/list` | 当前页公告 |
+| `POST /api/notice/get/list` | 当前页公告——只含其**更新人**（Java 的 `NoticeVo.creatorId` 恒为 null：公告 DTO 没有该字段） |
 | `POST /system/action_log/list` | 当前页操作日志 |
 | `POST /system/invitation/list` | 当前页邀请 |
 | `POST /api/marker/get/list_byinfo`、`/list_byid`、`/page` | 返回的点位 |
@@ -350,13 +356,18 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 `oauth_client_details` 表（Java `clients.withClientDetails(...)`），鉴权通过
 后再检查 HTTP 方法——未携带凭据的非允许方法（如 `DELETE /oauth/token`）因此
 返回与 `POST` 相同的 401 Basic challenge，认证通过后的非允许方法才返回 405
-（`Method Not Allowed`）并附带 `Allow: GET, HEAD, POST`。凭据可经两种通道携
+（`Method Not Allowed`）并附带 `Allow: GET, POST`。凭据可经两种通道携
 带，优先级同 Java：
 
 1. 请求参数 `client_id` / `client_secret`（query、`application/x-www-form-urlencoded`
-   或 multipart 表单；Java `allowFormAuthenticationForClients()`）；
+   或 multipart 表单；Java `allowFormAuthenticationForClients()`）——带了
+   `client_id` 就只走这条通道，参数鉴权失败不再回退到 Basic；
 1. `Authorization: Basic base64(client_id:client_secret)`（管理前端的登录与刷新
    都用它）。
+
+`Authorization` 是 `Bearer` 时先过资源服务器：令牌无效返回网关式 401（空体，
+`WWW-Authenticate: Bearer error="invalid_token", …`）；令牌有效也不当作客户端
+凭据，客户端鉴权照常执行。
 
 密钥按 Spring 委托式 `PasswordEncoder` 校验：支持 `{noop}` 与 `{bcrypt}`
 （`$2a$` / `$2b$` / `$2y$`）；无前缀或其它前缀一律判为无效客户端。
@@ -366,16 +377,26 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 | 情形 | 状态码 | 响应体 |
 | --- | --- | --- |
 | 未携带客户端凭据 | 401 | Spring Boot 默认错误体 `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}`，另带 `WWW-Authenticate: Basic realm="oauth2/client"` |
-| Basic 通道：客户端不存在 / 密钥错误 | 401 | 同上（不暴露 client_id 是否存在） |
-| 请求参数通道：客户端不存在 / 密钥错误 | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| Basic 头解不出 | 401 | 同上（Spring 丢弃该头，由入口点应答） |
+| Basic 通道：客户端不存在 / 密钥错误 | 302 | 空体、`Location: http://<Host>/login`，保留 `WWW-Authenticate: Basic realm="oauth2/client"`（Spring 表单登录失败处理器） |
+| 请求参数通道：`client_id` 不存在 | 401 | `{"error":"unauthorized","error_description":"客户端不存在"}`，另带 `WWW-Authenticate: Form realm="oauth2/client", error="unauthorized", error_description="客户端不存在"` |
+| 请求参数通道：密钥错误 | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}`，另带 `WWW-Authenticate: Form realm="oauth2/client", error="invalid_client", error_description="Bad client credentials"` |
 | 缺少 `grant_type`（含把表单字段放进 JSON 体的情况） | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
-| 不支持的 grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| 不支持的 grant | 400 | `{"error":"unsupported_grant_type","error_description":"Unsupported grant type: <grant>"}` |
+| 请求的 `scope` 超出客户端登记范围 | 400 | `{"error":"invalid_scope","error_description":"Invalid scope: <未登记项>","scope":"<客户端登记值>"}` |
 | 客户端未获授权使用该 grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+| `password` grant 缺 `username`（或为空） | 401 | `{"error":"unauthorized","error_description":"Source bean must be not null."}`，另带同一份摘要的 `Bearer error=…` challenge |
+| `password` grant：用户不存在 / 口令错误 | 400 | `{"error":"invalid_grant","error_description":"Bad credentials"}` |
+| `refresh_token` grant：缺 token / 无法解析 | 401 | `{"error":"invalid_token","error_description":"Cannot convert access token to JSON"}`，另带同一份摘要的 challenge |
 
-令牌端点的成功响应带 `Cache-Control: no-store`、`Pragma: no-cache` 与
-`Content-Type: application/json;charset=UTF-8`，不带 `Expires`；错误响应是
-OAuth2 错误体（同样 no-store）。JSON 体**不**被当作参数源（与 Java 的
-`request.getParameter` 一致）：前端的 refresh 把参数放在 query 里，不受影响。
+参数取值同 Servlet 容器：query 优先、其次表单体（urlencoded 或 multipart），
+同名参数取第一个。`/oauth/token` 的 **POST** 应答（令牌 JSON 与 OAuth2 错误体）
+以 `Content-Length` 定长分帧，GET 应答与 Spring Boot 默认错误体仍是 chunked——
+与 Java 实测的拆分一致。令牌端点的成功响应带 `Cache-Control: no-store`、
+`Pragma: no-cache` 与 `Content-Type: application/json;charset=UTF-8`，不带
+`Expires`；每个 OAuth2 错误体同样带 no-store 两件。JSON 体**不**被当作参数源
+（与 Java 的 `request.getParameter` 一致）：前端的 refresh 把参数放在 query 里，
+不受影响。
 
 客户端行的部署方式见 `deploy/README.md`；本地 / CI 用
 `scripts/seed_oauth_client.py` 播种假凭据。登录与刷新响应里的 `userRoles` 是

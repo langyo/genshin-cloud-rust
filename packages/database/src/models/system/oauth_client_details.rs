@@ -81,20 +81,22 @@ impl_safe_operation! {
     del_flag_column: Column::DelFlag
 }
 
-/// 客户端鉴权所需的列投影——只取这三列是有意的：
+/// 客户端鉴权所需的列投影——只取这四列是有意的：
 ///
 /// 线上表由 Java 建出并与 Java 共用，本仓库不迁移它。SELECT 若带上全部 17 列，
 /// 任何一列的可空性 / 类型与实体不符都会让整次查询反序列化失败，表现为「全体客户端
-/// 401」的登录中断；而鉴权判定只依赖 `client_id` / `client_secret` /
-/// `authorized_grant_types`（Java `OauthClientDetailsDto` 用到的字段），
-/// `del_flag` 只出现在 WHERE 里。收窄投影把故障面限制在这三列上。
+/// 401」的登录中断；而鉴权与令牌签发判定只依赖 `client_id` / `client_secret` /
+/// `authorized_grant_types` / `scope`（Java `OauthClientDetailsDto` 与 scope 校验
+/// 用到的字段），`del_flag` 只出现在 WHERE 里。收窄投影把故障面限制在这四列上。
 ///
 /// `DerivePartialModel` 同时生成 `FromQueryResult`，与 `Select::into_partial_model`
-/// 配套使用（自动把 SELECT 列表收窄到这三个字段）。
+/// 配套使用（自动把 SELECT 列表收窄到这四个字段）。
 #[derive(Debug, DerivePartialModel)]
 #[sea_orm(entity = "Entity")]
 pub struct ClientAuthRow {
     pub client_id: String,
     pub client_secret: String,
     pub authorized_grant_types: Option<String>,
+    /// 客户端登记的 scope 原始逗号串（Java `BaseClientDetails.scope`）。
+    pub scope: Option<String>,
 }

@@ -4,7 +4,7 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    PaginatorTrait, QueryFilter, QuerySelect,
+    PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -66,20 +66,28 @@ pub async fn do_add(
         url_variants: Set(payload.url_variants),
     };
 
-    let res = active.insert(&db.pg_conn).await?;
+    // Java `createIcon` 是 `@Transactional`：图标行与其分类关联要么一起落库，要么
+    // 一起回滚——`typeIdList` 里有不存在的类型时（「类型ID错误」）不能留下一个
+    // 没有关联的孤儿图标。整个写入链路走同一事务。
+    let txn = db.pg_conn.begin().await?;
+    let res = active.insert(&txn).await?;
     // 类型关联（Java createIcon）：typeIdList 非空时校验类型存在并写入
     // icon_type_link；类型 ID 不存在报「类型ID错误」。
     if let Some(type_ids) = payload.type_id_list.filter(|l| !l.is_empty()) {
-        write_icon_type_links(&db.pg_conn, auth.info.id, res.id, &type_ids).await?;
+        write_icon_type_links(&txn, auth.info.id, res.id, &type_ids).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
 /// 校验类型 ID 全部存在（对齐 Java「类型ID错误」文案）并重建该图标的
 /// icon_type_link（Java updateIcon 的 diff-then-replace 语义：变更时全删重建）。
-async fn write_icon_type_links(
-    db: &sea_orm::DatabaseConnection,
+///
+/// 接受 `ConnectionTrait`（而不是具体连接），调用方能把它放进创建 / 更新图标
+/// 的同一事务里：类型 ID 不存在时整个写入回滚，不留孤儿图标或半重建的关联。
+async fn write_icon_type_links<C: sea_orm::ConnectionTrait>(
+    db: &C,
     operator_id: i64,
     icon_id: i64,
     type_ids: &[i64],
@@ -189,16 +197,21 @@ pub async fn do_list(
     Ok(CommonResponse::new(Ok(resp)).with_users(users))
 }
 
-// 获取单个图标（前端契约 RIconVo：data 直接是 IconVO）
+// 获取单个图标（前端契约 RIconVo：data 直接是 IconVO；图标不存在时 data:null）
 pub async fn do_get_single(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     id: i64,
-) -> Result<CommonResponse<IconVO>> {
+) -> Result<CommonResponse<Option<IconVO>>> {
     let item = icon_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
-    let item = item.ok_or_else(|| DomainError::Business("Icon not found".into()))?;
+    // Java `IconService.getIcon`：查不到就返回 null，控制器回 `data:null` 的成功信封
+    // （实测 `POST /api/icon/get/single/999999999` → 200 + `error:false` +
+    // `data:null`）。不是业务错误。
+    let Some(item) = item else {
+        return Ok(CommonResponse::new(Ok(None)));
+    };
     let type_map = icon_type_map(&db.pg_conn).await?;
     // Java IconController.getIcon 同样追加 users（该图标的创建者与最后编辑者）。
     let user_ids = audit_user_ids(
@@ -207,7 +220,7 @@ pub async fn do_get_single(
         |it| it.updater_id,
     );
     let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
-    Ok(CommonResponse::new(Ok(icon_to_vo(&item, &type_map))).with_users(users))
+    Ok(CommonResponse::new(Ok(Some(icon_to_vo(&item, &type_map)))).with_users(users))
 }
 
 /// 仍引用某个图标的业务行数（只数未删除的行）：物品 / 物品分类 / 地区的
@@ -296,9 +309,9 @@ pub async fn do_delete(
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    icon_model::Entity::delete_safety(am)?
-        .exec(&db.pg_conn)
-        .await?;
+    // Java `deleteIcon` 是 `@Transactional`：图标行与 icon_type_link 关联一起软删。
+    let txn = db.pg_conn.begin().await?;
+    icon_model::Entity::delete_safety(am)?.exec(&txn).await?;
     // Java deleteIcon：同步删除 icon_type_link，避免悬空关联
     _database::models::icon::icon_type_link::Entity::update_many()
         .col_expr(
@@ -306,8 +319,9 @@ pub async fn do_delete(
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(_database::models::icon::icon_type_link::Column::IconId.eq(id))
-        .exec(&db.pg_conn)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -336,12 +350,16 @@ pub async fn do_update(
         old_url_variants.as_ref(),
         payload.base.url_variants.as_ref(),
     ));
-    icon_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
+    // Java `updateIcon` 也是 `@Transactional`：图标行与分类关联的替换一起回滚
+    // （类型 ID 不存在时不能留下「图标已改、关联清空一半」的中间态）。
+    let txn = db.pg_conn.begin().await?;
+    icon_model::Entity::update_safety_strict(am, &txn).await?;
     // 类型关联（Java updateIcon）：typeIdList 缺省不改动（避免误清空），
     // 提供时按 replace 语义重建。
     if let Some(type_ids) = payload.base.type_id_list.clone() {
-        write_icon_type_links(&db.pg_conn, auth.info.id, payload.id, &type_ids).await?;
+        write_icon_type_links(&txn, auth.info.id, payload.id, &type_ids).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -380,8 +398,8 @@ fn icon_to_vo(
 }
 
 /// tag 名 -> icon_id 映射（前端 iconTag → 图标 ID，取第一条匹配）。
-pub(crate) async fn icon_id_by_tag(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn icon_id_by_tag<C: sea_orm::ConnectionTrait>(
+    db: &C,
     tag: &str,
 ) -> Result<Option<i64>> {
     use _database::models::tag::tag as tag_model;

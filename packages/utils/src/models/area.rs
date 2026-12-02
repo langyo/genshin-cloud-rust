@@ -45,7 +45,7 @@ pub struct AreaRequest {
     /// Java 契约：**非客户端可填字段**——`createArea` 强制新地区为末端、
     /// `updateArea` 按子级数量重算、父级随增删子级自动维护，客户端传入值
     /// 一律被忽略。仅为兼容仍携带该字段的旧客户端而保留解析（可选）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
     pub is_final: Option<bool>,
     /// 权限屏蔽标记（缺省 / null：新增落 0，修改保持原值）
     #[serde(default, deserialize_with = "jackson::optional_hidden_flag")]
@@ -73,6 +73,7 @@ pub type AreaUpdateRequest = AreaRequest;
 pub struct AreaListRequest {
     /// 是否遍历子地区（Java 对 null 直接 NPE；本实现把缺省当作旧版
     /// 「不按父级过滤」行为，见 `area::do_list`）
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
     pub is_traverse: Option<bool>,
     /// 父级 ID（Java：缺省按 -1（根）处理）
     #[serde(default, deserialize_with = "jackson::optional_i64")]

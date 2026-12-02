@@ -101,8 +101,8 @@ pub(crate) async fn sys_user_map(
 // 列参数（id/is_final/update_time/del_flag）由各域显式传入，换取 helper
 // 对任意实体泛化；参数数超 clippy 默认上限，与 action_log 等处同样放行。
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn set_derived_is_final<E>(
-    db: &sea_orm::DatabaseConnection,
+pub(super) async fn set_derived_is_final<E, C>(
+    db: &C,
     // sea-orm 2.0 的 update_many() 是关联函数，实体实例不参与调用；
     // 但 E 无法从 E::Column 参数反推（投影不可逆向推断），必须显式传入
     // 以锚定泛型，故保留下划线参数。
@@ -116,6 +116,7 @@ pub(super) async fn set_derived_is_final<E>(
 ) -> Result<()>
 where
     E: EntityTrait,
+    C: sea_orm::ConnectionTrait,
 {
     if parent_id <= 0 {
         return Ok(());

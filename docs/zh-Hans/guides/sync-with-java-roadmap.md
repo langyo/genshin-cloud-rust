@@ -35,6 +35,18 @@ area 增删查、`item_doc` BinaryMD5、marker tweak、OAuth 策略/设备/QQ �
 ## 已知差距（与 Java 的剩余差异）
 
 - HS256 模式下 JWKS 为空 key set（签名密钥不对外公布）；JWK 轮换仅 RS256 模式提供（见批次 7，覆盖于 `tests/rust/tests/jwks_rotation_test.rs`）。
+- **有意不移植**（对齐套件会把它们列为差异，因为 Java 侧有应答）：
+  `/api/route` 端点（实体保留以维持 schema 对齐）、`/api/punctuate` 与
+  `/api/punctuate_audit`（审批流已弃用，暂存表保留）、`/v3/api-docs`。
+- **Java 在套件覆盖的部分端点上直接返回 HTTP 500**（2026-12-02 在运行中的
+  Java 栈实测，响应体是 Spring Boot 默认错误体
+  `{error,message,path,status,timestamp}`）：空体或全 null 字段的
+  `POST /api/area/get/list`、`POST /api/marker/get/page`（Mapper SQL 缺一个
+  `and`）、`POST /api/item/get/list_byid` 传 `[]`、`POST /system/invitation/list`、
+  `POST /system/action_log/list`、`GET /api/res/get`、`/api/jwk/...` 以及负数
+  id 的 `/api/marker/get/list_byid`。这些是 Java 自身的缺陷，本仓库按文档化的
+  成功 / 业务错误形态应答；因此这些用例仍列在差异里，但基线是失败的 Java 侧，
+  不是 Rust 回归。
 - 数据库 schema 与真实库的偏差待数据验证（`marker_linkage` 空值列、
 
 `sys_user_archive` 结构绑定等）。

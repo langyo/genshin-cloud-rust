@@ -83,7 +83,9 @@ check_eq(
 check_eq("no client credentials -> error is Unauthorized", (payload or {}).get("error"), "Unauthorized")
 check("no client credentials -> no access_token issued", not (isinstance(payload, dict) and payload.get("access_token")))
 
-# 2) Basic 通道：未知客户端 / 错误密钥 → 与「未携带凭据」同一响应（不暴露 client_id 是否存在）。
+# 2) Basic 通道：未知客户端 / 错误密钥 → 302 跳 /login（Spring Security 表单登录
+#    失败处理器；实测 Java 的 Basic 通道就是这样应答的），空体、保留 Basic
+#    challenge、不签发 token。
 for label, client_header in [
     ("unknown client", basic_auth("no_such_regress_client", "x")),
     ("wrong client secret", basic_auth(None, "wrong-client-secret")),
@@ -91,8 +93,13 @@ for label, client_header in [
     st, hdrs, raw = token_call(data=body, content_type=ct, headers=client_header)
     h = lower_headers(hdrs)
     payload = json_of(raw)
-    check(f"{label} -> 401", st == 401, f"st={st} body={raw[:200]!r}")
+    check(f"{label} -> 302 to /login", st == 302, f"st={st} body={raw[:200]!r}")
     check_eq(f"{label} -> Basic challenge", h.get("www-authenticate"), BASIC_CLIENT_CHALLENGE)
+    check(
+        f"{label} -> Location ends with /login",
+        str(h.get("location", "")).endswith("/login"),
+        f"location={h.get('location')!r}",
+    )
     check(f"{label} -> no access_token issued", not (isinstance(payload, dict) and payload.get("access_token")))
 
 # 3) 请求参数通道密钥错误 → OAuth2 错误体 + no-store（Basic 头缺省时以 client_id /
