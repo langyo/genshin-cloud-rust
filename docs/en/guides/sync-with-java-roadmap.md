@@ -248,17 +248,23 @@ missing `isTraverse`, a missing marker `id`, a missing marker `itemList`, a
 nonexistent area on update/delete; too-long area names answer 200 +
 `请求失败` instead of a 500.
 
-Not implemented yet, decision pending (verified 2026-12-01): deleting an icon
-that is still referenced currently behaves **exactly like Java** —
-`DELETE /api/icon/delete/{iconId}` performs no reference check and
-soft-deletes the icon, leaving a dangling `iconId` on items / tags (the icon
-document only contains live icons, so the affected entries lose their icon
-definition on the client). An earlier revision of this document listed an
-"icon-deletion guard" as a deliberate deviation; no such guard ever existed.
-Whether to add one is still open. Once added it becomes a deliberate deviation
-and needs frontend-side waivers for the parity scenario
+Deliberate deviation since 2026-12-02: `DELETE /api/icon/delete/{iconId}`
+refuses to delete an icon that is still referenced. When the `icon_id` of
+any live item / item type / area points at it, the call answers HTTP 200 +
+`该图标已被引用，无法删除（物品 3、物品分类 1、地区 2）` (non-zero kinds only,
+in that fixed order) and writes nothing; the icon can be deleted once every
+reference is soft-deleted. `icon_type_link` rows are the icon's own category
+links and are soft-deleted with it; the legacy `tag` table is the icon's old
+directory entry and does not count. Java's `deleteIcon` performs no
+reference check (its cascade also deletes `icon_type_link` by the wrong
+column), so items / item types / areas keep a dangling `iconId` and — the
+icon document only containing live icons — the affected entries lose their
+icon definition on the client. An earlier revision of this document listed
+the guard as a deliberate deviation although it had never existed (verified
+and corrected 2026-12-01, implemented after confirmation on 2026-12-02). It
+is a deliberate difference on the parity scenario
 `invariant.icon.dangling-ref` and the corresponding `cross-entity.test.ts`
-case.
+case and needs a waiver on the frontend side.
 
 Follow-ups still open after this wave: area update ignores the client
 `version` (Java answers `data:false` on a stale version).

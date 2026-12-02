@@ -369,6 +369,13 @@ Behaviour notes per endpoint:
   `marker.hidden_flag` without an `and`), so there is no working Java baseline
   to diff against; this repository keeps the endpoint working with that
   filter.
+- `DELETE /api/icon/delete/{iconId}`: refuses to delete an icon that a live
+  item / item type / area still references (HTTP 200 +
+  `该图标已被引用，无法删除（物品 3、物品分类 1、地区 2）`, non-zero kinds in
+  that order) and writes nothing; once every reference is soft-deleted, the
+  icon and its category links are soft-deleted; a missing icon answers
+  `data:false`. Deliberate deviation from Java, which performs no reference
+  check and leaves a dangling `iconId` behind.
 - `POST /system/device/list`: `userId` is required; `deviceId` / `ipv4` are
   fuzzy (`LIKE`) filters. Every record carries `ipRegion` (the six keys of
   Java's `ClientUtils.Region`): it is resolved from the ip2region v2 xdb file

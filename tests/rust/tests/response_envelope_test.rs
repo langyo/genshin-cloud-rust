@@ -797,6 +797,97 @@ async fn icon_single_attaches_users() {
     assert_eq!(keys_sorted(&wire["users"]), ["1", "16"]);
 }
 
+/// 引用守卫（本仓库有意偏离 Java）：图标仍被未删除的物品 / 物品分类 / 地区引用时，
+/// `DELETE /api/icon/delete/{id}` 以业务错误拒绝，文案按固定顺序列出各类引用数，
+/// 且不做任何写入。
+#[tokio::test]
+async fn icon_delete_refuses_while_referenced() {
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<_utils::errors::DomainError>() {
+            Some(_utils::errors::DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    // 物品 2 处引用：图标行 → 三个计数（物品 / 物品分类 / 地区）后即返回
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[icon_row(9, Some(1), None)]])
+        .append_query_results([[count_row(2)]])
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[count_row(0)]]);
+    let db = db_map(mock);
+    let err = icon::do_delete(&db, auth(7, SystemUserRole::MapManager), 9)
+        .await
+        .expect_err("a referenced icon must not be deleted");
+    assert_eq!(business_message(err), "该图标已被引用，无法删除（物品 2）");
+    let sql = sql_log(db);
+    assert_eq!(sql.len(), 4, "icon row + three counts only: {sql:?}");
+    assert!(
+        sql.iter().all(|s| s.starts_with("SELECT")),
+        "a refused delete must not write: {sql:?}"
+    );
+    for (needle, table) in [
+        ("COUNT(*)", "\"item\""),
+        ("COUNT(*)", "\"item_type\""),
+        ("COUNT(*)", "\"area\""),
+    ] {
+        assert!(
+            sql.iter()
+                .any(|s| s.contains(needle) && s.contains(table) && s.contains("del_flag")),
+            "reference counts must only look at live {table} rows: {sql:?}"
+        );
+    }
+
+    // 物品分类 + 地区引用
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[icon_row(9, Some(1), None)]])
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[count_row(1)]])
+        .append_query_results([[count_row(2)]]);
+    let db = db_map(mock);
+    let err = icon::do_delete(&db, auth(7, SystemUserRole::MapManager), 9)
+        .await
+        .expect_err("a referenced icon must not be deleted");
+    assert_eq!(
+        business_message(err),
+        "该图标已被引用，无法删除（物品分类 1、地区 2）"
+    );
+
+    // 无引用：图标行 → 三个计数 → 软删图标（UPDATE … RETURNING）→ 软删分类关联
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[icon_row(9, Some(1), None)]])
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[icon_row(9, Some(1), Some(7))]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
+    let db = db_map(mock);
+    let resp = icon::do_delete(&db, auth(7, SystemUserRole::MapManager), 9)
+        .await
+        .expect("an unreferenced icon is deleted");
+    assert_eq!(resp.data, Some(true));
+    let sql = sql_log(db);
+    let updates: Vec<&String> = sql.iter().filter(|s| s.starts_with("UPDATE")).collect();
+    assert_eq!(updates.len(), 2, "icon + icon_type_link: {sql:?}");
+    assert!(
+        updates.iter().any(|s| s.contains("\"icon_type_link\"")),
+        "the icon's category links follow it: {sql:?}"
+    );
+
+    // 图标不存在：data:false，且不做引用统计
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([Vec::<icon_model::Model>::new()]);
+    let db = db_map(mock);
+    let resp = icon::do_delete(&db, auth(7, SystemUserRole::MapManager), 9)
+        .await
+        .expect("missing icon");
+    assert_eq!(resp.data, Some(false));
+    assert_eq!(sql_log(db).len(), 1);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // icon_type
 // ─────────────────────────────────────────────────────────────────────────────

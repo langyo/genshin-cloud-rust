@@ -4,13 +4,16 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QuerySelect,
+    PaginatorTrait, QueryFilter, QuerySelect,
     prelude::*,
 };
 
 use _database::DatabaseConnectionMap;
+use _database::models::area::area as area_model;
 use _database::models::icon::icon as icon_model;
 use _database::models::icon::icon_type_link as icon_type_link_model;
+use _database::models::item::item as item_model;
+use _database::models::item::item_type as item_type_model;
 use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
@@ -207,6 +210,66 @@ pub async fn do_get_single(
     Ok(CommonResponse::new(Ok(icon_to_vo(&item, &type_map))).with_users(users))
 }
 
+/// 仍引用某个图标的业务行数（只数未删除的行）：物品 / 物品分类 / 地区的
+/// `icon_id`。
+///
+/// 不参与判定的两类：`icon_type_link` 是图标自己的分类归属，随图标一起软删；
+/// 遗留 `tag` 表是图标的旧目录项（一行基本对应一个图标），不是依赖它的业务数据。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IconReferences {
+    pub items: u64,
+    pub item_types: u64,
+    pub areas: u64,
+}
+
+impl IconReferences {
+    pub fn is_empty(&self) -> bool {
+        self.items == 0 && self.item_types == 0 && self.areas == 0
+    }
+}
+
+/// 统计未删除的物品 / 物品分类 / 地区里 `icon_id = id` 的行数（顺序固定：
+/// 物品 → 物品分类 → 地区）。
+pub async fn icon_reference_counts(
+    pg: &sea_orm::DatabaseConnection,
+    id: i64,
+) -> Result<IconReferences> {
+    Ok(IconReferences {
+        items: item_model::Entity::find_safety()
+            .filter(item_model::Column::IconId.eq(id))
+            .count(pg)
+            .await?,
+        item_types: item_type_model::Entity::find_safety()
+            .filter(item_type_model::Column::IconId.eq(id))
+            .count(pg)
+            .await?,
+        areas: area_model::Entity::find_safety()
+            .filter(area_model::Column::IconId.eq(id))
+            .count(pg)
+            .await?,
+    })
+}
+
+/// 拒绝删除时的业务文案，按固定顺序列出仍引用该图标的各类行数。
+fn referenced_message(refs: &IconReferences) -> String {
+    let mut parts = Vec::new();
+    if refs.items > 0 {
+        parts.push(format!("物品 {}", refs.items));
+    }
+    if refs.item_types > 0 {
+        parts.push(format!("物品分类 {}", refs.item_types));
+    }
+    if refs.areas > 0 {
+        parts.push(format!("地区 {}", refs.areas));
+    }
+    // 调用方只在 !is_empty() 时走到这里；全零的引用数不该产出空括号文案。
+    debug_assert!(
+        !parts.is_empty(),
+        "referenced_message needs a non-empty reference count"
+    );
+    format!("该图标已被引用，无法删除（{}）", parts.join("、"))
+}
+
 // 删除（软删除）
 pub async fn do_delete(
     db: &DatabaseConnectionMap,
@@ -220,6 +283,15 @@ pub async fn do_delete(
     else {
         return Ok(CommonResponse::new(Ok(false)));
     };
+    // 引用守卫（本仓库有意偏离 Java）：Java 的 deleteIcon 不校验引用，删掉后
+    // 物品 / 分类 / 地区留下悬空 iconId，而图标文档只含未删除的图标，受影响的
+    // 条目在客户端拿不到图标定义。被引用时拒绝整次删除，文案列出引用它的各类
+    // 行数；已软删的引用行不算。判定与软删之间不是同一事务：并发写入在这期间
+    // 新建指向该图标的行不会被拦下。
+    let refs = icon_reference_counts(&db.pg_conn, id).await?;
+    if !refs.is_empty() {
+        return Err(DomainError::Business(referenced_message(&refs)).into());
+    }
     let mut am: icon_model::ActiveModel = item.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
@@ -340,5 +412,40 @@ fn merge_url_variants(
             Some(serde_json::Value::Object(merged))
         },
         Some(other) => Some(other.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 拒绝文案按「物品 → 物品分类 → 地区」的固定顺序列出非零项。
+    #[test]
+    fn referenced_message_lists_non_zero_kinds_in_fixed_order() {
+        assert_eq!(
+            referenced_message(&IconReferences {
+                items: 3,
+                item_types: 1,
+                areas: 2,
+            }),
+            "该图标已被引用，无法删除（物品 3、物品分类 1、地区 2）"
+        );
+        assert_eq!(
+            referenced_message(&IconReferences {
+                items: 0,
+                item_types: 0,
+                areas: 1,
+            }),
+            "该图标已被引用，无法删除（地区 1）"
+        );
+        assert!(IconReferences::default().is_empty());
+        assert!(
+            !IconReferences {
+                items: 0,
+                item_types: 1,
+                areas: 0,
+            }
+            .is_empty()
+        );
     }
 }
