@@ -266,13 +266,6 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
         // 无前缀的存储值：Spring 在此抛 IllegalArgumentException（500），
         // 本仓库判为无效客户端（fail-closed）。
         ("parityb_legacy", TEST_SECRET, "unprefixed stored secret"),
-        // 大小写敏感的精确匹配。
-        ("PARITYB_NOOP", TEST_SECRET, "client id is case-sensitive"),
-        (
-            " parityb_noop ",
-            TEST_SECRET,
-            "client id is matched exactly",
-        ),
     ] {
         let err = authenticate_oauth_client(map, &basic(client_id, secret))
             .await
@@ -292,6 +285,21 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
         matches!(err, OauthClientAuthError::UnknownClient),
         "unknown client: {err:?}"
     );
+
+    // client_id 按字节精确匹配：大小写不同或带空白的都不是那一行（Java
+    // `selectOne(eq(client_id))` 同样是精确比较，查不到即「客户端不存在」）。
+    for (client_id, why) in [
+        ("PARITYB_NOOP", "client id is case-sensitive"),
+        (" parityb_noop ", "client id is matched exactly"),
+    ] {
+        let err = authenticate_oauth_client(map, &basic(client_id, TEST_SECRET))
+            .await
+            .expect_err(why);
+        assert!(
+            matches!(err, OauthClientAuthError::UnknownClient),
+            "{why}: {err:?}"
+        );
+    }
 
     // 软删除的行 = 客户端不存在（Java `BaseEntity.delFlag` 的 `@TableLogic`，
     // 查出来是零行——与未知 client_id 同一变体）。
