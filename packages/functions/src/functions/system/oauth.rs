@@ -673,7 +673,11 @@ pub struct ClientCredentials {
 /// 凭据问题是普通的客户端错误，查询失败是需要告警的基础设施故障。
 #[derive(Debug)]
 pub enum OauthClientAuthError {
-    /// 客户端不存在、已逻辑删除、密钥错误，或存储的密钥不是本实现支持的编码。
+    /// `oauth_client_details` 里没有这个 `client_id`（或该行已逻辑删除）。
+    /// Java 的参数通道把它与「密钥错误」分成两条文案（`客户端不存在` /
+    /// `Bad client credentials`），路由层据此给出不同的响应体与 challenge。
+    UnknownClient,
+    /// 客户端存在，但密钥错误，或存储的密钥不是本实现支持的编码。
     InvalidCredentials,
     /// `oauth_client_details` 查询失败（表不存在、连接错误、行无法反序列化……）。
     /// 绝不能退化成「放行」：表缺失 / 空表意味着没人能登录，而不是人人都能登录。
@@ -687,6 +691,8 @@ pub struct AuthenticatedClient {
     /// Java `OauthClientDetailsDto.getAuthorizedGrantTypes()` 的原始逗号串；
     /// 未配置（NULL / 空白）拒绝一切 grant（见 [`client_may_use_grant`]）。
     authorized_grant_types: Option<String>,
+    /// 客户端登记的 scope 原始串（Java `BaseClientDetails.getScope()` 的来源）。
+    scope: Option<String>,
 }
 
 impl AuthenticatedClient {
@@ -699,6 +705,46 @@ impl AuthenticatedClient {
             Err(format!("Unauthorized grant type: {grant_type}"))
         }
     }
+
+    /// 客户端登记的 scope 原始串（`invalid_scope` 响应体的 `scope` 字段原样回传）。
+    pub fn registered_scope(&self) -> &str {
+        self.scope.as_deref().unwrap_or("")
+    }
+
+    /// 请求的 scope 里客户端未登记的那些项，按出现顺序、去重。
+    ///
+    /// Java 实测口径：请求串按 `String.split(" ")` 切分（逗号不是分隔符，`"all,nope"`
+    /// 是一个整体；末尾的空串被丢弃，开头的空串保留——`" all"` 里就有一个空名
+    /// 的未知项），逐项对照客户端登记的 scope（逗号 / 空白分隔），未登记的项以
+    /// 逗号拼接进 `Invalid scope: …` 文案。请求未带 scope 时为空（取客户端默认）。
+    pub fn unknown_scopes<'a>(&self, requested: Option<&'a str>) -> Vec<&'a str> {
+        let Some(requested) = requested else {
+            return Vec::new();
+        };
+        let registered: std::collections::HashSet<&str> = self
+            .registered_scope()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut unknown: Vec<&str> = Vec::new();
+        for token in java_split_on_space(requested) {
+            if !registered.contains(token) && !unknown.contains(&token) {
+                unknown.push(token);
+            }
+        }
+        unknown
+    }
+}
+
+/// Java `String.split(" ")` 的结果：按单个空格切分，末尾的空串丢弃，其余（含开头
+/// 与中间的空串）保留。
+fn java_split_on_space(value: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = value.split(' ').collect();
+    while tokens.last().is_some_and(|token| token.is_empty()) {
+        tokens.pop();
+    }
+    tokens
 }
 
 /// `authorized_grant_types` 是否放行 `grant_type`。
@@ -807,7 +853,7 @@ pub async fn authenticate_oauth_client(
     let row = load_oauth_client(db, &credentials.client_id)
         .await
         .map_err(OauthClientAuthError::Lookup)?
-        .ok_or(OauthClientAuthError::InvalidCredentials)?;
+        .ok_or(OauthClientAuthError::UnknownClient)?;
 
     let raw_secret = credentials.client_secret.clone();
     let stored_secret = row.client_secret;
@@ -821,6 +867,7 @@ pub async fn authenticate_oauth_client(
     Ok(AuthenticatedClient {
         client_id: row.client_id,
         authorized_grant_types: row.authorized_grant_types,
+        scope: row.scope,
     })
 }
 
@@ -1212,12 +1259,47 @@ mod client_auth_tests {
         let client = AuthenticatedClient {
             client_id: "web".into(),
             authorized_grant_types: Some("refresh_token".into()),
+            scope: Some("all".into()),
         };
         assert_eq!(
             client.authorize_grant("password"),
             Err("Unauthorized grant type: password".into())
         );
         assert_eq!(client.authorize_grant("refresh_token"), Ok(()));
+    }
+
+    /// scope 校验对齐 Java 实测口径（`String.split(" ")` + 客户端登记 scope 的逗号/
+    /// 空白分隔），未登记项按出现顺序去重：
+    /// - 未带 scope → 无未登记项（取客户端默认）；
+    /// - `"all"` / `"all "` → 无（末尾空串被 Java 丢弃）；
+    /// - `"all read"` → `read`；`"all,nope"` → 整体 `all,nope`（逗号不是分隔符）；
+    /// - `" all"` → 开头空串算一个未登记项。
+    #[test]
+    fn unknown_scopes_follow_java_split_and_registered_scope() {
+        let client = AuthenticatedClient {
+            client_id: "client".into(),
+            authorized_grant_types: Some("password".into()),
+            scope: Some("all".into()),
+        };
+        assert!(client.unknown_scopes(None).is_empty());
+        assert!(client.unknown_scopes(Some("all")).is_empty());
+        assert!(client.unknown_scopes(Some("all ")).is_empty());
+        assert_eq!(client.unknown_scopes(Some("all read")), vec!["read"]);
+        assert_eq!(client.unknown_scopes(Some("all,nope")), vec!["all,nope"]);
+        assert_eq!(client.unknown_scopes(Some(" all")), vec![""]);
+        assert_eq!(
+            client.unknown_scopes(Some("all read read nope")),
+            vec!["read", "nope"]
+        );
+
+        // 客户端登记多个 scope：逗号 / 空白都算分隔。
+        let multi = AuthenticatedClient {
+            client_id: "client".into(),
+            authorized_grant_types: Some("password".into()),
+            scope: Some("all,read".into()),
+        };
+        assert!(multi.unknown_scopes(Some("all read")).is_empty());
+        assert_eq!(multi.unknown_scopes(Some("all write")), vec!["write"]);
     }
 }
 

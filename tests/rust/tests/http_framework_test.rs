@@ -1111,7 +1111,8 @@ async fn service_wrapper_strips_allow_on_non_405_and_normalizes_405() {
     assert!(!resp.headers().contains_key(header::DATE));
     assert_no_vary(&resp, "GET /api/area/get/list (401)");
 
-    // (c) Real 405 on `/health` -> normalised `Allow: GET, HEAD`.
+    // (c) Real 405 on `/health` -> `Allow: GET`（Java 实测：405 的 Allow 不列
+    // axum 为 GET 路由隐式附带的 HEAD；自动 OPTIONS 应答才列）。
     let resp = app
         .clone()
         .oneshot(
@@ -1123,7 +1124,7 @@ async fn service_wrapper_strips_allow_on_non_405_and_normalizes_405() {
         )
         .await
         .expect("call service");
-    assert_eq!(header_of(&resp, "allow"), Some("GET, HEAD"));
+    assert_eq!(header_of(&resp, "allow"), Some("GET"));
     assert_no_vary(&resp, "405 /health via service");
     assert_spring_error(resp, 405, "Method Not Allowed", "/health").await;
 

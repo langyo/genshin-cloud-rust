@@ -119,14 +119,20 @@ authenticates the OAuth **client** against the `oauth_client_details` table
 afterward. Unauthenticated requests using disallowed methods (e.g.
 `DELETE /oauth/token`) therefore receive the same 401 Basic challenge as
 `POST`, while authenticated requests with disallowed methods receive 405
-(`Method Not Allowed`) with `Allow: GET, HEAD, POST`. Credentials travel on
+(`Method Not Allowed`) with `Allow: GET, POST`. Credentials travel on
 two channels, with Java's precedence:
 
 1. request parameters `client_id` / `client_secret` (query,
    `application/x-www-form-urlencoded` or multipart form — Java
-   `allowFormAuthenticationForClients()`);
+   `allowFormAuthenticationForClients()`); a request carrying `client_id`
+   is authenticated on this channel only and never falls back to Basic;
 1. `Authorization: Basic base64(client_id:client_secret)` (what the admin
    frontend sends for login and refresh).
+
+A request whose `Authorization` scheme is `Bearer` is first checked by the
+resource server: an invalid token answers the gateway-shaped 401 (empty body,
+`WWW-Authenticate: Bearer error="invalid_token", …`). A valid Bearer token is
+not a client credential — the client check still runs.
 
 The secret is verified the way Spring's delegating `PasswordEncoder` does it:
 `{noop}` and `{bcrypt}` (`$2a$` / `$2b$` / `$2y$`) are supported; no prefix or
@@ -138,15 +144,26 @@ connection error) never issues a token (fail closed).
 | Case | Status | Body |
 | --- | --- | --- |
 | No client credentials | 401 | Spring Boot default error body `{"timestamp","status":401,"error":"Unauthorized","message":"","path":"/oauth/token"}` plus `WWW-Authenticate: Basic realm="oauth2/client"` |
-| Basic channel: unknown client / wrong secret | 401 | same as above (does not reveal whether the client_id exists) |
-| Request-parameter channel: unknown client / wrong secret | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` |
+| Basic header that does not decode | 401 | same as above (Spring drops the header, the entry point answers) |
+| Basic channel: unknown client / wrong secret | 302 | empty body, `Location: http://<Host>/login`, keeps `WWW-Authenticate: Basic realm="oauth2/client"` (Spring form-login failure handler) |
+| Request-parameter channel: unknown `client_id` | 401 | `{"error":"unauthorized","error_description":"客户端不存在"}` plus `WWW-Authenticate: Form realm="oauth2/client", error="unauthorized", error_description="客户端不存在"` |
+| Request-parameter channel: wrong secret | 401 | `{"error":"invalid_client","error_description":"Bad client credentials"}` plus `WWW-Authenticate: Form realm="oauth2/client", error="invalid_client", error_description="Bad client credentials"` |
 | Missing `grant_type` (including form fields sent inside a JSON body) | 400 | `{"error":"invalid_request","error_description":"Missing grant type"}` |
-| Unsupported grant | 400 | `{"error":"unsupported_grant_type", …}` |
+| Unsupported grant | 400 | `{"error":"unsupported_grant_type","error_description":"Unsupported grant type: <grant>"}` |
+| Client scope does not cover the requested `scope` | 400 | `{"error":"invalid_scope","error_description":"Invalid scope: <unknown>","scope":"<registered>"}` |
 | Client not authorized for that grant | 400 | `{"error":"unauthorized_client","error_description":"Unauthorized grant type: <grant>"}` |
+| `password` grant without `username` (or an empty one) | 401 | `{"error":"unauthorized","error_description":"Source bean must be not null."}` plus the matching `Bearer error=…` challenge |
+| `password` grant: unknown user or wrong password | 400 | `{"error":"invalid_grant","error_description":"Bad credentials"}` |
+| `refresh_token` grant: missing / unparsable token | 401 | `{"error":"invalid_token","error_description":"Cannot convert access token to JSON"}` plus the matching challenge |
 
-Successful token responses carry `Cache-Control: no-store`, `Pragma: no-cache`
-and `Content-Type: application/json;charset=UTF-8`, and no `Expires`; error
-responses are OAuth2 error bodies (also no-store). A JSON body is **not** a
+Parameter precedence follows the servlet container: query string first, then
+the form body (`application/x-www-form-urlencoded` or multipart), first value
+wins for repeated names. `/oauth/token` **POST** answers (token JSON and OAuth2
+errors) are framed with `Content-Length`; GET answers and the Spring Boot
+default error bodies stay chunked — the same split Java shows. Successful
+token responses carry `Cache-Control: no-store`, `Pragma: no-cache` and
+`Content-Type: application/json;charset=UTF-8`, and no `Expires`; every
+OAuth2 error body also carries the no-store pair. A JSON body is **not** a
 parameter source (same as Java's `request.getParameter`): the frontend's
 refresh sends its parameters in the query string and is unaffected.
 
@@ -325,9 +342,13 @@ body the Java backend accepts is accepted here too:
   ignored;
 - numeric strings are coerced (`"5"` → 5, empty string / `"null"` → null,
   floats are truncated);
+- boolean fields also take `"true"` / `"false"` strings (case-insensitive,
+  trimmed) the way Jackson's `BooleanDeserializer` does — e.g.
+  `{"parentId":"-1","isTraverse":"true"}` is accepted;
 - only shapes Jackson also rejects (non-numeric strings, booleans, objects or
-  arrays for scalars, out-of-range integers, a span other than `DAY`) fail
-  deserialization, and the request is rejected like Spring does.
+  arrays for scalars, other strings for booleans, out-of-range integers, a
+  span other than `DAY`) fail deserialization, and the request is rejected
+  like Spring does.
 
 Java's business validations run in the business layer and answer HTTP 200 +
 `{error:true, errorStatus:500, message}` with the Java text:
@@ -369,6 +390,9 @@ Behaviour notes per endpoint:
   `marker.hidden_flag` without an `and`), so there is no working Java baseline
   to diff against; this repository keeps the endpoint working with that
   filter.
+- `POST /api/icon/get/single/{iconId}`: a missing icon answers the success
+  envelope with `data:null` (Java `IconService.getIcon` returns null); it is
+  not a business error.
 - `DELETE /api/icon/delete/{iconId}`: refuses to delete an icon that a live
   item / item type / area still references (HTTP 200 +
   `该图标已被引用，无法删除（物品 3、物品分类 1、地区 2）`, non-zero kinds in
@@ -449,7 +473,7 @@ exception — its `size` is the number of records on the current page.
 | `POST /api/icon_type/get/list` | icon types on the current page |
 | `POST /api/item/get/list`, `POST /api/item/get/list_byid` | items on the current page / the matched items |
 | `POST /api/item_type/get/list/{self}`, `POST /api/item_type/get/list_all` | item types on the current page / all visible item types |
-| `POST /api/notice/get/list` | notices on the current page |
+| `POST /api/notice/get/list` | notices on the current page — only their **updater** (`NoticeVo.creatorId` is null in Java: the notice DTO has no such field) |
 | `POST /system/action_log/list` | action logs on the current page |
 | `POST /system/invitation/list` | invitations on the current page |
 | `POST /api/marker/get/list_byinfo`, `/list_byid`, `/page` | the returned markers |

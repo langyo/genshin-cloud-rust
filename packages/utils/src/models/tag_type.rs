@@ -42,6 +42,10 @@ pub struct TagTypeListRequest {
     /// 分类 ID 列表（前端契约 typeIdList；-1 表示根/全部，仅对正数 ID 过滤）
     pub type_id_list: Option<Vec<i64>>,
     /// 是否遍历子类型
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_bool"
+    )]
     pub is_traverse: Option<bool>,
 
     #[serde(flatten)]

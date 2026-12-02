@@ -712,7 +712,11 @@ pub async fn do_add(
             .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
     };
 
-    let res = active.insert(&db.pg_conn).await?;
+    // Java `ItemService.createItem` 是 `@Transactional`：物品行与类型关联一起
+    // 落库或一起回滚——`typeIdList` 里有不存在的类型时（「类型ID错误」）不能
+    // 留下一个没有关联的孤儿物品。
+    let txn = db.pg_conn.begin().await?;
+    let res = active.insert(&txn).await?;
     let new_id = res.id;
 
     // 插入类型关联前校验类型存在（item_type 表）：
@@ -720,7 +724,7 @@ pub async fn do_add(
     if !payload.type_id_list.is_empty() {
         let existing: std::collections::HashSet<i64> = item_type_model::Entity::find_safety()
             .filter(item_type_model::Column::Id.is_in(payload.type_id_list.clone()))
-            .all(&db.pg_conn)
+            .all(&txn)
             .await?
             .into_iter()
             .map(|t| t.id)
@@ -743,9 +747,10 @@ pub async fn do_add(
                 type_id: Set(*t),
                 item_id: Set(new_id),
             };
-            active.insert(&db.pg_conn).await?;
+            active.insert(&txn).await?;
         }
     }
+    txn.commit().await?;
 
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(

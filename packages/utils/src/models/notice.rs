@@ -83,6 +83,11 @@ pub struct NoticeAddRequest {
 #[serde(rename_all = "camelCase")]
 pub struct NoticeListRequest {
     pub channels: Option<Vec<NoticeChannel>>,
+    /// 是否只取当前有效的公告（Java `Boolean`，接受 `"true"` / `"false"` 字符串）
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_bool"
+    )]
     pub get_valid: Option<bool>,
     pub sort: Option<Vec<NoticeSort>>,
     pub title: Option<String>,

@@ -17,7 +17,9 @@
 //! - [`date_header`]：按组件归属补齐 IMF-fixdate `Date`（跳过带
 //!   [`GatewayGenerated`] 标记的网关自产响应）；
 //! - [`chunked_json`]：将非网关产出的非空 JSON 响应体转为无定长流，使 hyper 在
-//!   HTTP/1 上以 `Transfer-Encoding: chunked` 分帧（对齐 Java api-core）；
+//!   HTTP/1 上以 `Transfer-Encoding: chunked` 分帧（对齐 Java api-core）；带
+//!   [`FixedLengthJson`] 标记的响应例外（`/oauth/token` 的 POST 应答在 Java 上
+//!   以 `Content-Length` 定长分帧）；
 //! - [`cors_vary`]：仅对 CORS 预检（三条独立 `Vary`）或实际带
 //!   `Access-Control-Allow-Origin` 的跨域响应写 `Vary`；
 //! - [`is_cors_preflight`] / [`gateway_preflight_rejection`]：未配置 CORS 白名单
@@ -30,7 +32,7 @@
 //!   必须在服务边界执行——axum 在所有 `Router::layer` 之外才附着 `Allow`；
 //! - [`normalize_allow_header`]：服务边界规整 `Allow`——非 405 一律剥离（带
 //!   [`SpringAutoOptions`] 标记的自动 `OPTIONS` 应答除外），405 按 Java 口径
-//!   大写排序去重并以 `", "` 拼接。
+//!   去掉 axum 为 GET 路由隐式附带的 `HEAD`、大写排序去重并以 `", "` 拼接。
 //!
 //! 业务层契约不在本模块范围：`RouteError` 的 R 包装（HTTP 200 + `errorStatus`）
 //! 见 [`crate::routes::internal_error`]，鉴权的 401/403 保持各自形状。
@@ -454,6 +456,14 @@ pub(crate) fn gateway_preflight_rejection(path: &str) -> Response {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GatewayGenerated;
 
+/// 标记由路由产出、但 Java 上以 `Content-Length` 定长分帧的 JSON 响应。目前
+/// 只有 `/oauth/token` 的 POST 应答（令牌 JSON 与 OAuth2 错误体）：Java 上这些
+/// 响应写出前长度已知，线上是 `content-length` 而非 `Transfer-Encoding:
+/// chunked`。[`chunked_json`] 见到本标记后不转流；其余头处理（`Date`、安全头、
+/// 禁缓存三件套）与一般 api-core 响应相同。仅存在于响应 `Extensions` 内存态。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedLengthJson;
+
 /// 按组件归属补齐 HTTP/1 `Date` 头（IMF-fixdate，如 `Tue, 01 Dec 2026 10:55:00 GMT`）。
 ///
 /// `main.rs` 关闭了 hyper 的 `auto_date_header`，使网关侧响应（鉴权层 401/403、
@@ -515,11 +525,14 @@ fn status_allows_body(status: StatusCode) -> bool {
 
 /// 路由产出的 JSON 响应改用无定长流分帧（HTTP/1 上由 hyper 写出
 /// `Transfer-Encoding: chunked` 且不写 `Content-Length`），对齐 Java api-core
-/// （Tomcat）对业务信封、Spring MVC 错误体与 `/oauth/token` JSON 的输出。
+/// （Tomcat）对业务信封、Spring MVC 错误体与 `/oauth/token` 上非 POST 应答的
+/// 输出；该端点 POST 的令牌 / 错误 JSON 以 `Content-Length` 定长分帧，由
+/// [`FixedLengthJson`] 标记后从这里放行。
 ///
 /// 仅在同时满足以下条件时生效，其余响应（`GatewayGenerated` 网关自产响应、
-/// `*_doc` 二进制、`/cdn` 代理、`/metrics` 纯文本、1xx/204/304 与空体）原样放行：
-/// - 未标记 [`GatewayGenerated`]；
+/// `FixedLengthJson` 定长 JSON、`*_doc` 二进制、`/cdn` 代理、`/metrics` 纯文本、
+/// 1xx/204/304 与空体）原样放行：
+/// - 未标记 [`GatewayGenerated`] / [`FixedLengthJson`]；
 /// - 状态码允许携带响应体（非 1xx / 204 / 304）；
 /// - `Content-Type` 的 media type 为 `application/json`（含带 `;charset=UTF-8`
 ///   等参数的情况）；
@@ -531,7 +544,9 @@ pub async fn chunked_json(request: Request, next: Next) -> Response {
 }
 
 fn apply_chunked_json(response: &mut Response) {
-    if response.extensions().get::<GatewayGenerated>().is_some() {
+    if response.extensions().get::<GatewayGenerated>().is_some()
+        || response.extensions().get::<FixedLengthJson>().is_some()
+    {
         return;
     }
     if !status_allows_body(response.status()) {
@@ -650,9 +665,11 @@ fn vary_contains(headers: &HeaderMap, target: &str) -> bool {
 ///   Java 仅在 405 响应上发送 `Allow`）。唯一例外是带 [`SpringAutoOptions`]
 ///   标记的 Spring 自动 `OPTIONS` 应答（200 + `Allow: …,OPTIONS`）——`Allow`
 ///   已按 Java 线上格式写好，整头保留；
-/// - 405 响应将所有 `Allow` 头行按逗号拆分，去空白、转大写、丢弃空项、按字典序
-///   排序并去重，以 `", "` 拼成单行写回（保留 Rust 实际声明的方法集合，不增删
-///   `HEAD`/`OPTIONS`）；若没有有效方法 token 则移除该头。
+/// - 405 响应将所有 `Allow` 头行按逗号拆分，去空白、转大写、丢弃空项与 `HEAD`
+///   （axum 为 GET 路由隐式附带的 `HEAD`；Spring MVC 的 405 `Allow` 只列显式声明的
+///   映射方法，实测 `PUT /system/role/list` → `Allow: GET`，自动 `OPTIONS` 应答则
+///   仍带 `HEAD`），再按字典序排序并去重，以 `", "` 拼成单行写回；若没有有效
+///   方法 token 则移除该头。
 ///
 /// axum 在所有 `Router::layer` 之外才由 `MethodRouter` 附着 `Allow`，因此本函数
 /// 必须经 [`crate::routes::service`] 包在整棵 `Router` 外侧作为服务响应映射执行。
@@ -680,7 +697,7 @@ fn normalize_allow_headers(status: StatusCode, headers: &mut HeaderMap) {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(|token| token.trim().to_ascii_uppercase())
-        .filter(|token| !token.is_empty())
+        .filter(|token| !token.is_empty() && token != "HEAD")
         .collect();
     methods.sort();
     methods.dedup();
@@ -1183,7 +1200,8 @@ mod tests {
     }
 
     /// `normalize_allow_headers`：非 405 一律剥离 `Allow`；405 将全部头行拆分、
-    /// 去空白、大写、去空、排序、去重并以 `", "` 拼回单行（对已规整头幂等）。
+    /// 去空白、大写、去空、去掉 axum 为 GET 路由隐式附带的 `HEAD`、排序、去重并以
+    /// `", "` 拼回单行（对已规整头幂等）。
     #[test]
     fn normalize_allow_headers_strips_non_405_and_normalizes_405() {
         for status in [
@@ -1201,20 +1219,22 @@ mod tests {
             );
         }
 
-        // axum 默认格式 -> 排序且 ", " 分隔。
+        // axum 默认格式 -> 去掉隐式 HEAD、排序且 ", " 分隔（Java 实测：405 的 Allow
+        // 不列 HEAD，`PUT /system/role/list` -> `Allow: GET`）。
         for (raw, expected) in [
-            ("GET,HEAD", "GET, HEAD"),
-            ("POST,GET,HEAD", "GET, HEAD, POST"),
-            ("POST", "POST"),
-            ("GET, HEAD, POST", "GET, HEAD, POST"),
-            (" post , , delete , POST ", "DELETE, POST"),
+            ("GET,HEAD", Some("GET")),
+            ("POST,GET,HEAD", Some("GET, POST")),
+            ("POST", Some("POST")),
+            ("GET, HEAD, POST", Some("GET, POST")),
+            (" post , , delete , POST ", Some("DELETE, POST")),
+            ("HEAD", None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::ALLOW, HeaderValue::from_str(raw).unwrap());
             normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut headers);
             assert_eq!(
                 only_header(&headers, "allow"),
-                Some(expected),
+                expected,
                 "raw Allow = {raw:?}"
             );
         }
@@ -1224,7 +1244,7 @@ mod tests {
         multi.append(header::ALLOW, HeaderValue::from_static("post, get"));
         multi.append(header::ALLOW, HeaderValue::from_static("HEAD, GET, "));
         normalize_allow_headers(StatusCode::METHOD_NOT_ALLOWED, &mut multi);
-        assert_eq!(only_header(&multi, "allow"), Some("GET, HEAD, POST"));
+        assert_eq!(only_header(&multi, "allow"), Some("GET, POST"));
 
         // 全空 token -> 移除头；原本无 Allow -> 保持无头。
         let mut empty_tokens = HeaderMap::new();
@@ -1279,6 +1299,22 @@ mod tests {
             Some("14")
         );
         assert_eq!(gateway_json.body().size_hint().exact(), Some(14));
+
+        // 路由产出但 Java 上定长分帧的 JSON（FixedLengthJson，/oauth/token 的 POST
+        // 应答）：保留 Content-Length 与定长 body。
+        let mut fixed_json = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, payload.len())
+            .body(Body::from(payload))
+            .unwrap();
+        fixed_json.extensions_mut().insert(FixedLengthJson);
+        apply_chunked_json(&mut fixed_json);
+        assert_eq!(
+            only_header(fixed_json.headers(), "content-length"),
+            Some("14")
+        );
+        assert_eq!(fixed_json.body().size_hint().exact(), Some(14));
 
         // 非 JSON（二进制 / 图片 / Prometheus 文本）：不动。
         for mime in [

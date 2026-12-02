@@ -147,5 +147,9 @@ pub struct ItemTypeListLegacyRequest {
     /// 权限屏蔽标记
     pub hidden_flag: Option<HiddenFlag>,
     /// 是否遍历子类型
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_bool"
+    )]
     pub is_traverse: Option<bool>,
 }

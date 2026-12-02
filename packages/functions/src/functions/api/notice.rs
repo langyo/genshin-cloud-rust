@@ -15,7 +15,6 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        audit_user_ids,
         notice::{
             NoticeAddRequest, NoticeChannel, NoticeListRequest, NoticeListResponse, NoticeSort,
             NoticeUpdateRequest, NoticeVO,
@@ -258,9 +257,14 @@ pub async fn do_get_notice_list(
     let offset = current.saturating_sub(1).saturating_mul(size);
     let items: Vec<notice_model::Model> = rows.into_iter().skip(offset).take(size).collect();
 
-    // Java NoticeController.listNotice：对当前页记录各调一次 appendUser
-    //（creatorId、updaterId）—— 只取当前页，不是过滤后的全集。
-    let user_ids = audit_user_ids(&items, |n| n.creator_id, |n| n.updater_id);
+    // Java `NoticeController.listNotice`：对当前页记录调 `appendUser`，取 id 的
+    // getter 是 `NoticeVo::getCreatorId` / `NoticeVo::getUpdaterId`——而
+    // `NoticeSearchDto → NoticeVo` 的 `getVo()` 由 `NoticeDto`（无 creatorId 字段）
+    // 拷贝而来，实测 creatorId 恒为 null，users 只含 updaterId 对应的用户。这里按
+    // 实测口径：公告列表的 VO 沿用库内 creator_id（Java 该字段实测为 null），
+    // users 只按 updaterId 取。
+    let user_ids: std::collections::HashSet<i64> =
+        items.iter().filter_map(|n| n.updater_id).collect();
 
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
@@ -291,7 +295,10 @@ pub async fn do_get_notice_list(
             update_time: it
                 .update_time
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
-            creator_id: it.creator_id,
+            // Java 实测：`NoticeSearchDto` → `NoticeVo` 的 `getVo()` 经 `NoticeDto`
+            // 拷贝，而 DTO 没有 creatorId 字段，列表里该字段恒为 null（库里
+            // creator_id 仍有值，只是不下发）。users 字典同理只含 updaterId 的用户。
+            creator_id: None,
             updater_id: it.updater_id,
             title: it.title,
             content: it.content,

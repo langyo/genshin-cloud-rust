@@ -765,13 +765,17 @@ pub async fn do_add_single(
             .map(|m| serde_json::to_value(m).unwrap_or(serde_json::json!({})))),
     };
 
-    let res = active.insert(pg).await?;
+    // Java `createMarker` 是 `@Transactional`：点位行与 item_list 关联一起落库或
+    // 一起回滚——itemId 不存在时不能留下一个没有任何关联的孤儿点位。
+    let txn = pg.begin().await?;
+    let res = active.insert(&txn).await?;
     // item_list 落库（parse_item_entries 支持裸数字 / {id|itemId, count}）；
     // 同一 itemId 重复提交时取最后一次——Java 的两参 Collectors.toMap 遇到
     // 重复会抛 IllegalStateException（500），这里有意更宽容。
     for (item_id, count) in dedup_item_entries(parse_item_entries(&payload.item_list)) {
-        insert_item_link(pg, auth.info.id, res.id, item_id, count).await?;
+        insert_item_link(&txn, auth.info.id, res.id, item_id, count).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     // 直接返回裸 id，前端期望 data 为 number
     super::super::ws::ws_broadcast("MarkerAdded", serde_json::json!(res.id));

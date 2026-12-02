@@ -45,8 +45,8 @@ use _database::models::{
     tag::tag as tag_model,
 };
 use _functions::functions::api::{
-    area as area_fns, icon as icon_fns, marker as marker_fns, marker_link as marker_link_fns,
-    score as score_fns,
+    area as area_fns, icon as icon_fns, item as item_fns, marker as marker_fns,
+    marker_link as marker_link_fns, score as score_fns,
 };
 use _functions::functions::system::{
     device as device_fns, invitation as invitation_fns, user as user_fns,
@@ -1769,4 +1769,130 @@ async fn icon_delete_guard_against_db() {
         .await
         .expect("count leftover item types");
     assert_eq!(leftover_types, 0, "no cstream item types left behind");
+}
+
+/// Java `ItemService.createItem` / `IconService.createIcon` / `MarkerService.createMarker`
+/// 都是 `@Transactional`：后续步骤失败（类型 ID 不存在、itemId 不存在）时必须把
+/// 已经写入的主行一并回滚，不能留下孤儿物品 / 图标 / 点位。
+#[tokio::test]
+async fn create_paths_roll_back_when_a_later_step_fails() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_rb_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("rollback_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+    let area_id = add_area(
+        &map,
+        &admin,
+        json!({
+            "parentId": -1,
+            "name": format!("{run}_a"),
+            "code": format!("CSTREAM_RB_{run}"),
+            "hiddenFlag": 0,
+            "iconId": 0,
+        }),
+    )
+    .await;
+
+    // 1) 物品：类型 ID 不存在 → 「类型ID错误」，且不留物品行。
+    let err = item_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "areaId": area_id,
+            "name": format!("{run}_i"),
+            "typeIdList": [9_000_000_001i64],
+        })),
+    )
+    .await
+    .expect_err("unknown type id must fail the item create");
+    assert_eq!(business_message(err), "类型ID错误");
+    let orphan_items = item_model::Entity::find()
+        .filter(item_model::Column::Name.eq(format!("{run}_i")))
+        .count(&db)
+        .await
+        .expect("count item rows");
+    assert_eq!(orphan_items, 0, "the item row must be rolled back");
+
+    // 2) 图标：类型 ID 不存在 → 不留图标行。
+    let err = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "tag": format!("{run}_icon"),
+            "url": "https://example.com/x.png",
+            "typeIdList": [9_000_000_001i64],
+        })),
+    )
+    .await
+    .expect_err("unknown type id must fail the icon create");
+    assert_eq!(business_message(err), "类型ID错误");
+    let orphan_icons = icon_model::Entity::find()
+        .filter(icon_model::Column::Tag.eq(format!("{run}_icon")))
+        .count(&db)
+        .await
+        .expect("count icon rows");
+    assert_eq!(orphan_icons, 0, "the icon row must be rolled back");
+
+    // 3) 点位：itemId 不存在 → 批次失败，且不留点位行。
+    let err = marker_fns::do_add_single(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "itemList": [{"itemId": 9_000_000_001i64, "count": 1}],
+            "markerTitle": format!("{run}_m"),
+            "position": "1.0,1.0",
+        })),
+    )
+    .await
+    .expect_err("an unknown itemId must fail the marker create");
+    // 插入 item 关联时由数据库外键拒绝；错误经 `?` 原样上抛（DbErr），文案因驱动
+    // 而异——这里只断言「这是数据库错误而不是业务错误」，并核对点位行已回滚。
+    assert!(
+        err.downcast_ref::<DomainError>().is_none(),
+        "expected a database error, got {err:?}"
+    );
+    let orphan_markers = marker_model::Entity::find()
+        .filter(marker_model::Column::MarkerTitle.eq(format!("{run}_m")))
+        .count(&db)
+        .await
+        .expect("count marker rows");
+    assert_eq!(orphan_markers, 0, "the marker row must be rolled back");
+
+    cleanup(&db).await.expect("cleanup cstream rows");
 }

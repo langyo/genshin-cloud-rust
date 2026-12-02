@@ -774,7 +774,8 @@ async fn icon_list_treats_an_empty_type_list_as_no_filter() {
     );
 }
 
-/// `POST /api/icon/get/single/{id}` 在 Java 侧同样追加该图标的创建者与编辑者。
+/// `POST /api/icon/get/single/{id}` 在 Java 侧同样追加该图标的创建者与编辑者；
+/// 图标不存在时 Java 回 `data:null` 的成功信封（`error:false`），不是业务错误。
 #[tokio::test]
 async fn icon_single_attaches_users() {
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
@@ -795,6 +796,18 @@ async fn icon_single_attaches_users() {
     assert_eq!(wire["data"]["id"], 9);
     assert_eq!(keys_sorted(&wire["data"]), java_keys(JAVA_ICON_VO));
     assert_eq!(keys_sorted(&wire["users"]), ["1", "16"]);
+
+    // 图标不存在：成功信封 + data:null，且只发一次查询。
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([Vec::<icon_model::Model>::new()]);
+    let db = db_map(mock);
+    let resp = icon::do_get_single(&db, auth(7, SystemUserRole::MapUser), 9)
+        .await
+        .expect("missing icon is not an error");
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_success_envelope(&wire);
+    assert_eq!(wire["data"], serde_json::Value::Null);
+    assert_eq!(sql_log(db).len(), 1, "a missing icon issues one query");
 }
 
 /// 引用守卫（本仓库有意偏离 Java）：图标仍被未删除的物品 / 物品分类 / 地区引用时，
@@ -1309,11 +1322,12 @@ fn notice_request() -> NoticeListRequest {
 }
 
 /// 无参请求：没有隐式排序（与 Java 的查询同序），`size` 回的是**当前页记录数**，
-/// users 只取当前页的创建者 ∪ 编辑者（不是过滤后的全集）。
+/// users 只取当前页的编辑者（Java `NoticeVo::getCreatorId` 实测恒为 null——DTO 无
+/// 该字段），记录里的 `creatorId` 同样是 null。
 #[tokio::test]
 async fn notice_list_bodyless_reports_page_length_and_page_users() {
     let rows: Vec<notice_model::Model> = (1..=12)
-        .map(|id| notice_row(id, (id % 3) as i32, Some(100 + id), None))
+        .map(|id| notice_row(id, (id % 3) as i32, Some(200 + id), Some(100 + id)))
         .collect();
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([rows])
@@ -1332,6 +1346,14 @@ async fn notice_list_bodyless_reports_page_length_and_page_users() {
     assert_eq!(wire["data"]["total"], 12);
     assert_eq!(wire["data"]["size"], 10);
     assert_eq!(wire["data"]["record"].as_array().expect("array").len(), 10);
+    assert!(
+        wire["data"]["record"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|record| record["creatorId"].is_null()),
+        "the notice VO never carries a creatorId (Java DTO has no such field)"
+    );
     assert_eq!(
         keys_sorted(&wire["data"]["record"][0]),
         [
@@ -1375,7 +1397,7 @@ async fn notice_list_bodyless_reports_page_length_and_page_users() {
 #[tokio::test]
 async fn notice_list_filters_follow_java_semantics() {
     let mut rows: Vec<notice_model::Model> = (1..=4)
-        .map(|id| notice_row(id, id as i32, Some(100 + id), None))
+        .map(|id| notice_row(id, id as i32, Some(200 + id), Some(100 + id)))
         .collect();
     // 2 已过期，3 尚未生效；1、4 无界（恒有效）。
     let now = chrono::Utc::now().naive_utc();

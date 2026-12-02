@@ -127,6 +127,40 @@ pub mod jackson {
         Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
     }
 
+    /// `Option<bool>` 字段（Java `Boolean`）：布尔原样；字符串按 Jackson 的
+    /// `BooleanDeserializer` 语义解析——去空白后大小写不敏感，`"true"` / `"false"`
+    /// 有效，其他字符串报反序列化失败（Spring 400）；数字、对象、数组同样失败。
+    /// 缺省 / null / 空串 → None。
+    ///
+    /// 实测依据：`{"parentId":"-1","isTraverse":"true"}` 在 Java 上被接受
+    /// （`POST /api/area/get/list` 返回完整列表），而只做数字强转的实现会 400。
+    pub fn optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        match v {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(b)),
+            Value::String(s) => {
+                let text = s.trim();
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                if text.eq_ignore_ascii_case("true") {
+                    Ok(Some(true))
+                } else if text.eq_ignore_ascii_case("false") {
+                    Ok(Some(false))
+                } else {
+                    Err(serde::de::Error::custom(format!("invalid boolean: {s}")))
+                }
+            },
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean: {other}"
+            ))),
+        }
+    }
+
     /// `Option<HiddenFlag>` 字段：数字、数字字符串或枚举名；缺省 / null /
     /// 空串 → None（Java `Integer` 语义）。
     pub fn optional_hidden_flag<'de, D>(deserializer: D) -> Result<Option<HiddenFlag>, D::Error>

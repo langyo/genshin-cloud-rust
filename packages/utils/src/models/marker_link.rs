@@ -11,7 +11,7 @@ use crate::models::marker::jackson;
 #[serde(rename_all = "camelCase")]
 pub struct MarkerLinkSearchRequest {
     /// 是否遍历全部关联（true 时忽略 groupIds，返回全量）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
     pub is_traverse: Option<bool>,
     /// 关联组 ID 列表
     #[serde(default)]
@@ -96,7 +96,7 @@ pub struct MarkerLinkage {
     #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub to_id: Option<i64>,
     /// 是否反向（前端箭头方向契约 linkReverse；缺省 false）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
     pub link_reverse: Option<bool>,
 }
 
@@ -138,7 +138,8 @@ pub struct MarkerLinkVO {
     pub to_id: i64,
     /// 关联操作类型（自由文本，原样透传存储值）
     pub link_action: Option<String>,
-    /// 是否反向
+    /// 是否反向（Java `Boolean`：同样接受 `"true"` / `"false"` 字符串）
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
     pub link_reverse: Option<bool>,
     /// 路线
     pub path: Option<Vec<Option<MarkerLinkagePathEdge>>>,

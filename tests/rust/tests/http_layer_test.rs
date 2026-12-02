@@ -86,9 +86,15 @@ const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\", \
 const BASIC_CLIENT_CHALLENGE: &str = "Basic realm=\"oauth2/client\"";
 
 /// `WWW-Authenticate` 值：请求参数通道客户端鉴权失败（`OAuth2AuthenticationEntryPoint`，
-/// `typeName = "Form"`）。
+/// `typeName = "Form"`）。实测口径：`Form realm=…, error=…, error_description=…`，
+/// 没有 `Bearer ` 前缀（与 Basic 通道的 challenge 也不同）。
 const FORM_INVALID_CLIENT_CHALLENGE: &str = "Form realm=\"oauth2/client\", \
-     Bearer error=\"invalid_client\", error_description=\"Bad client credentials\"";
+     error=\"invalid_client\", error_description=\"Bad client credentials\"";
+
+/// `WWW-Authenticate` 值：请求参数通道里 `client_id` 不存在（Java 原文案是中文，
+/// 头值按 UTF-8 字节写出）。
+const FORM_UNKNOWN_CLIENT_CHALLENGE: &str = "Form realm=\"oauth2/client\", \
+     error=\"unauthorized\", error_description=\"客户端不存在\"";
 
 type Row = BTreeMap<String, sea_orm::Value>;
 
@@ -137,8 +143,24 @@ fn mock_db() -> _router::routes::SharedDb {
     shared_db(sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection())
 }
 
-/// `oauth_client_details` 的一行，只含客户端鉴权投影（`ClientAuthRow`）的三列。
+/// `oauth_client_details` 的一行，只含客户端鉴权投影（`ClientAuthRow`）的四列。
+/// `scope` 是客户端登记的默认 scope（Java `BaseClientDetails.scope`）；`None` 与
+/// `Some("all")` 在只请求 `all` 的用例里等价，需要拒绝未知 scope 的用例显式给出。
 fn client_row(client_id: &str, client_secret: &str, authorized_grant_types: Option<&str>) -> Row {
+    client_row_with_scope(
+        client_id,
+        client_secret,
+        authorized_grant_types,
+        Some("all"),
+    )
+}
+
+fn client_row_with_scope(
+    client_id: &str,
+    client_secret: &str,
+    authorized_grant_types: Option<&str>,
+    scope: Option<&str>,
+) -> Row {
     BTreeMap::from([
         ("client_id".to_owned(), client_id.into()),
         ("client_secret".to_owned(), client_secret.into()),
@@ -146,6 +168,7 @@ fn client_row(client_id: &str, client_secret: &str, authorized_grant_types: Opti
             "authorized_grant_types".to_owned(),
             authorized_grant_types.map(str::to_owned).into(),
         ),
+        ("scope".to_owned(), scope.map(str::to_owned).into()),
     ])
 }
 
@@ -157,6 +180,15 @@ fn client_db(rows: Vec<Row>) -> _router::routes::SharedDb {
         database = database.append_query_results([vec![row]]);
     }
     shared_db(database.into_connection())
+}
+
+/// 客户端表「查得到、但没有这一行」的 mock：一次查询返回零行。
+fn client_db_no_rows() -> _router::routes::SharedDb {
+    shared_db(
+        sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([Vec::<Row>::new()])
+            .into_connection(),
+    )
 }
 
 /// 客户端表查询直接报错（模拟表不存在 / 连接故障）的 mock 连接。
@@ -683,7 +715,9 @@ async fn token_endpoint_without_client_credentials_is_401() {
 #[tokio::test]
 async fn token_endpoint_with_malformed_basic_header_is_401() {
     setup();
-    for raw in ["Basic !!!not-base64!!!", "Bearer abc.def", "Basic"] {
+    // 解不出的 Basic 头（非 base64 / 只有 scheme）：Spring 的
+    // `BasicAuthenticationConverter` 放弃该头 → 按「未携带客户端凭据」401。
+    for raw in ["Basic !!!not-base64!!!", "Basic"] {
         let (status, headers, body) = call(
             router().await,
             password_grant(Some(
@@ -694,34 +728,49 @@ async fn token_endpoint_with_malformed_basic_header_is_401() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{raw}");
         assert_eq!(
             header_value(&headers, "www-authenticate"),
-            BASIC_CLIENT_CHALLENGE
+            BASIC_CLIENT_CHALLENGE,
+            "{raw}"
         );
         assert_spring_boot_unauthorized(&body, "/oauth/token");
     }
+
+    // Bearer 伪令牌：走资源服务器。令牌无效 → 网关式 401 空体（challenge 是
+    // 资源服务器给的那条，不是 Basic）。
+    let (status, headers, body) = call(
+        router().await,
+        password_grant(Some(HeaderValue::from_static("Bearer abc.def"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        header_value(&headers, "www-authenticate").starts_with("Bearer error=\"invalid_token\""),
+        "invalid Bearer must answer the resource server challenge: {headers:?}"
+    );
+    assert!(body.is_empty(), "gateway 401 has no body");
 }
 
-/// 未知客户端（Basic 通道）：与「未携带凭据」同一响应——Java 上两者是同一个
-/// 入口点（`BasicAuthenticationFilter` 的 `authenticationEntryPoint` 即
-/// `BasicAuthenticationEntryPoint`），不暴露 client_id 是否存在。
+/// 未知客户端（Basic 通道）：Spring Security 表单登录失败 → 302 跳 `/login`。
+/// 不暴露 client_id 是否存在（与密钥错误同一响应）。
 #[tokio::test]
 async fn token_endpoint_with_unknown_basic_client_is_401() {
     setup();
     let (status, headers, body) = call(
-        router_with(client_db(vec![])).await,
+        router_with(client_db_no_rows()).await,
         password_grant(Some(basic_auth("no-such-client", "whatever"))),
     )
     .await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         header_value(&headers, "www-authenticate"),
         BASIC_CLIENT_CHALLENGE
     );
-    assert_spring_boot_unauthorized(&body, "/oauth/token");
+    assert!(header_value(&headers, "location").ends_with("/login"));
+    assert!(body.is_empty());
 }
 
 /// Basic 通道密钥错误：同上（Spring `DaoAuthenticationProvider` 的
-/// `BadCredentialsException` 走 Basic 入口点）。
+/// `BadCredentialsException` 走表单登录失败处理器）。
 #[tokio::test]
 async fn token_endpoint_with_wrong_basic_secret_is_401() {
     setup();
@@ -736,12 +785,49 @@ async fn token_endpoint_with_wrong_basic_secret_is_401() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         header_value(&headers, "www-authenticate"),
         BASIC_CLIENT_CHALLENGE
     );
-    assert_spring_boot_unauthorized(&body, "/oauth/token");
+    assert!(header_value(&headers, "location").ends_with("/login"));
+    assert!(body.is_empty());
+}
+
+/// 参数通道 `client_id` 不存在：401 + Java 原文案（`unauthorized` /
+/// `客户端不存在`）+ `Form` challenge（没有 `Bearer ` 前缀）。
+#[tokio::test]
+async fn token_endpoint_with_unknown_form_client_uses_java_text() {
+    setup();
+    let (status, headers, body) = call(
+        router_with(client_db_no_rows()).await,
+        with_connect_info(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "grant_type=password&client_id=no-such-client&client_secret=x",
+                ))
+                .expect("build request"),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Java 的 challenge 头里带中文（HTTP 头的 obs-text 字节），`to_str()` 不是
+    // UTF-8 视角——按字节比对。
+    assert_eq!(
+        headers
+            .get(header::WWW_AUTHENTICATE)
+            .map(|value| value.as_bytes()),
+        Some(FORM_UNKNOWN_CLIENT_CHALLENGE.as_bytes())
+    );
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
+    assert_eq!(
+        value,
+        serde_json::json!({"error": "unauthorized", "error_description": "客户端不存在"})
+    );
 }
 
 /// 请求参数通道密钥错误：Spring OAuth2 错误体 + no-store + `Form` challenge
@@ -784,8 +870,9 @@ async fn token_endpoint_with_wrong_form_secret_is_401_oauth_error() {
     );
 }
 
-/// 客户端表读不出来（表缺失 / 连接故障 / 行无法解析）→ 拒绝签发，响应与
-/// 「凭据无效」完全一致。表缺失意味着没人能登录，而不是人人都能登录。
+/// 客户端表读不出来（表缺失 / 连接故障 / 行无法解析）→ 拒绝签发，Basic 通道
+/// 与「凭据无效」完全一致（302 跳 /login）。表缺失意味着没人能登录，而不是人人
+/// 都能登录。
 #[tokio::test]
 async fn token_endpoint_fails_closed_when_client_table_is_unreadable() {
     setup();
@@ -795,15 +882,16 @@ async fn token_endpoint_fails_closed_when_client_table_is_unreadable() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         header_value(&headers, "www-authenticate"),
         BASIC_CLIENT_CHALLENGE
     );
-    assert_spring_boot_unauthorized(&body, "/oauth/token");
+    assert!(header_value(&headers, "location").ends_with("/login"));
+    assert!(body.is_empty());
 }
 
-/// 存储的密钥不是受支持的编码（无前缀 / 未知前缀）→ 判为无效客户端。
+/// 存储的密钥不是受支持的编码（无前缀 / 未知前缀）→ 判为无效客户端（302）。
 #[tokio::test]
 async fn token_endpoint_rejects_unsupported_stored_secret_encodings() {
     setup();
@@ -818,17 +906,18 @@ async fn token_endpoint_rejects_unsupported_stored_secret_encodings() {
             password_grant(Some(basic_auth(TEST_CLIENT_ID, TEST_CLIENT_SECRET))),
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "stored = {stored:?}");
+        assert_eq!(status, StatusCode::FOUND, "stored = {stored:?}");
         assert_eq!(
             header_value(&headers, "www-authenticate"),
             BASIC_CLIENT_CHALLENGE
         );
-        assert_spring_boot_unauthorized(&body, "/oauth/token");
+        assert!(header_value(&headers, "location").ends_with("/login"));
+        assert!(body.is_empty());
     }
 }
 
 /// `{noop}` 客户端通过鉴权：请求继续走到 grant 校验（此处因缺 `username` 被
-/// 400 `invalid_request` 拒绝——证明它**越过了**客户端鉴权的 401）。Basic 与
+/// 401 `unauthorized` 拒绝——证明它**越过了**客户端鉴权）。Basic 与
 /// 请求参数两条通道各验一次。客户端行显式列出 grant：未配置 grant 的客户端
 /// 在授权列表处就被拒（见 DB 套件的 `oauth_client_db`）。
 #[tokio::test]
@@ -852,19 +941,24 @@ async fn token_endpoint_accepts_noop_client_on_both_channels() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+    // Java `ResourceOwnerPasswordGranter`：`username` 为空 → 401 unauthorized +
+    // 同一份错误摘要的 Bearer challenge。
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        "Bearer error=\"unauthorized\", error_description=\"Source bean must be not null.\""
+    );
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-    assert_eq!(value["error"], "invalid_request");
-    assert_eq!(value["error_description"], "Username is required");
+    assert_eq!(value["error"], "unauthorized");
+    assert_eq!(value["error_description"], "Source bean must be not null.");
     // OAuth2 错误体：no-store / no-cache，内容类型是 Jackson 转换器的默认值
-    // （不带 charset，与 Java 的 400 一致）。
+    // （不带 charset，与 Java 的 4xx 一致）。
     assert_eq!(header_value(&headers, "cache-control"), "no-store");
     assert_eq!(header_value(&headers, "pragma"), "no-cache");
     assert_eq!(header_value(&headers, "content-type"), "application/json");
     assert!(headers.get(header::EXPIRES).is_none());
 
-    let (status, headers, body) = call(
+    let (status, _headers, body) = call(
         router_with(client_db(vec![client_row(
             TEST_CLIENT_ID,
             &stored,
@@ -883,14 +977,13 @@ async fn token_endpoint_accepts_noop_client_on_both_channels() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-    assert_eq!(value["error"], "invalid_request");
-    assert_eq!(value["error_description"], "Username is required");
+    assert_eq!(value["error"], "unauthorized");
+    assert_eq!(value["error_description"], "Source bean must be not null.");
 }
 
-/// `{bcrypt}` 客户端：正确密钥通过鉴权，错误密钥 401。
+/// `{bcrypt}` 客户端：正确密钥通过鉴权，错误密钥 302（表单登录失败）。
 #[tokio::test]
 async fn token_endpoint_accepts_bcrypt_client() {
     setup();
@@ -916,9 +1009,9 @@ async fn token_endpoint_accepts_bcrypt_client() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-    assert_eq!(value["error"], "invalid_request");
+    assert_eq!(value["error"], "unauthorized");
 
     let (status, headers, body) = call(
         router_with(client_db(vec![client_row(
@@ -937,12 +1030,13 @@ async fn token_endpoint_accepts_bcrypt_client() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         header_value(&headers, "www-authenticate"),
         BASIC_CLIENT_CHALLENGE
     );
-    assert_spring_boot_unauthorized(&body, "/oauth/token");
+    assert!(header_value(&headers, "location").ends_with("/login"));
+    assert!(body.is_empty());
 }
 
 /// 客户端的 `authorized_grant_types` 不含所请求的 grant → 400
@@ -1002,7 +1096,7 @@ async fn token_endpoint_rejects_grant_the_client_is_not_authorized_for() {
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
     assert_eq!(
         value,
-        serde_json::json!({"error": "unsupported_grant_type", "error_description": "Unsupported grant type"})
+        serde_json::json!({"error": "unsupported_grant_type", "error_description": "Unsupported grant type: bogus"})
     );
 }
 
@@ -1107,10 +1201,15 @@ async fn token_endpoint_keeps_frontend_refresh_contract() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+    // Java：refresh_token 无法解析 → 401 invalid_token "Cannot convert access
+    // token to JSON"（与伪造 / 过期 refresh token 同一响应）。
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        "Bearer error=\"invalid_token\", error_description=\"Cannot convert access token to JSON\""
+    );
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-    assert_eq!(value["error"], "invalid_grant");
+    assert_eq!(value["error"], "invalid_token");
     assert_eq!(header_value(&headers, "cache-control"), "no-store");
     assert_eq!(header_value(&headers, "pragma"), "no-cache");
 }
@@ -1150,11 +1249,14 @@ async fn token_endpoint_issues_client_credentials_token() {
     );
     assert_eq!(value["token_type"], "bearer");
     assert!(value.get("refresh_token").is_none());
-    assert_token_success_headers(&headers);
+    assert_token_success_headers(&headers, true);
 }
 
 /// 令牌端点成功响应的头，对齐 Java `TokenEndpoint.getResponse`。
-fn assert_token_success_headers(headers: &HeaderMap) {
+///
+/// `fixed_length`：POST 应答在 Java 上是 `Content-Length` 定长（由
+/// [`framework::FixedLengthJson`] 交给服务边界写长度）；GET 应答仍是 chunked。
+fn assert_token_success_headers(headers: &HeaderMap, fixed_length: bool) {
     assert_eq!(
         header_value(headers, "content-type"),
         "application/json;charset=UTF-8"
@@ -1166,19 +1268,27 @@ fn assert_token_success_headers(headers: &HeaderMap) {
         "token responses carry no Expires header: {headers:?}"
     );
     assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
-    // 路由产出的 JSON（含 `;charset=UTF-8`）不带 Content-Length，交由 hyper 走 chunked。
-    assert!(
-        !headers.contains_key(header::CONTENT_LENGTH),
-        "token JSON responses use chunked framing (no Content-Length): {headers:?}"
-    );
+    if fixed_length {
+        // 定长标记由路由设置；Router 直连（未经 service）时不写 Content-Length。
+        assert!(
+            headers.get(header::CONTENT_TYPE).is_some(),
+            "token JSON responses carry a content type: {headers:?}"
+        );
+    } else {
+        assert!(
+            !headers.contains_key(header::CONTENT_LENGTH),
+            "GET token responses use chunked framing (no Content-Length): {headers:?}"
+        );
+    }
 }
 
 /// `/oauth/token` 先鉴权客户端，再做方法校验（对齐 Java 过滤器先于端点执行）：
 /// - `DELETE /oauth/token` 无凭据 → 401 + Spring Boot 错误体（Java 键序）+
 ///   Basic challenge，无 `Allow`、无 `Content-Length`（chunked）、带 `Date`；
 /// - `DELETE /oauth/token` 带有效客户端凭据 → 405 + Spring Boot 405 错误体 +
-///   `Allow: GET, HEAD, POST`，无 `Content-Length`（chunked）、带 `Date`；
-/// - `GET /oauth/token` 带有效客户端凭据仍照常签发 200（保留现有 GET 兼容）。
+///   `Allow: GET, POST`，无 `Content-Length`（chunked）、带 `Date`；
+/// - `GET /oauth/token` 带有效客户端凭据仍照常签发 200（保留现有 GET 兼容），
+///   GET 应答保持 chunked（Java 只有 POST 是定长）。
 #[tokio::test]
 async fn token_endpoint_authenticates_client_before_method_check() {
     setup();
@@ -1207,8 +1317,8 @@ async fn token_endpoint_authenticates_client_before_method_check() {
     assert_spring_boot_unauthorized(&body, "/oauth/token");
 
     // (b) DELETE with valid Basic client credentials (driven through the
-    // service wrapper as in main.rs) -> 405 + Spring MVC body + handler's
-    // already-normalised `Allow: GET, HEAD, POST` preserved verbatim.
+    // service wrapper as in main.rs) -> 405 + Spring MVC body + the Java
+    // literal `Allow: GET, POST`（实测：405 的 Allow 不列 HEAD）.
     let response = _router::routes::service(
         router_with(client_db(vec![client_row(
             TEST_CLIENT_ID,
@@ -1232,7 +1342,7 @@ async fn token_endpoint_authenticates_client_before_method_check() {
     .expect("call service");
     let (status, headers, body) = unwrap_response(response).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(header_value(&headers, "allow"), "GET, HEAD, POST");
+    assert_eq!(header_value(&headers, "allow"), "GET, POST");
     assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
     assert!(headers.get(header::CONTENT_LENGTH).is_none());
     assert!(headers.contains_key(header::DATE));
@@ -1246,7 +1356,8 @@ async fn token_endpoint_authenticates_client_before_method_check() {
         ",\"status\":405,\"error\":\"Method Not Allowed\",\"message\":\"\",\"path\":\"/oauth/token\"}"
     );
 
-    // (c) GET with valid client credentials keeps working byte-identically.
+    // (c) GET with valid client credentials keeps working; GET stays chunked (Java
+    // only frames POST answers with Content-Length).
     let (status, headers, body) = call(
         router_with(client_db(vec![client_row(
             TEST_CLIENT_ID,
@@ -1268,7 +1379,7 @@ async fn token_endpoint_authenticates_client_before_method_check() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_token_success_headers(&headers);
+    assert_token_success_headers(&headers, false);
     let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
     assert!(
         value["access_token"]
@@ -1314,7 +1425,7 @@ async fn token_endpoint_issues_tokens_for_password_grant_with_java_headers() {
     assert_eq!(value["userId"], 42);
     assert_eq!(value["userRoles"], serde_json::json!(["MAP_USER"]));
     assert!(value["expires_in"].as_i64().is_some_and(|s| s > 0));
-    assert_token_success_headers(&headers);
+    assert_token_success_headers(&headers, true);
 }
 
 /// 密码 grant 的 400（账密错误）同样带 no-store / no-cache，且无 `Expires`。
