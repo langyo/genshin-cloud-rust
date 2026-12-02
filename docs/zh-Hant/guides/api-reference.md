@@ -114,6 +114,11 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   `selectPageFilterByHiddenFlag` 的 `valid_id_list` 過濾）。Java 該介面本身
   返回 HTTP 500（其 Mapper 把 wrapper 片段與 `marker.hidden_flag` 直接拼接、
   缺 `and`），沒有可用的 Java 基線可比；本倉庫保持介面可用並帶上該過濾。
+- `DELETE /api/icon/delete/{iconId}`：圖示仍被未刪除的物品 / 物品分類 / 地區
+  引用時拒絕刪除（HTTP 200 + `该图标已被引用，无法删除（物品 3、物品分类 1、
+  地区 2）`，按此順序只列非零的類別），不做任何寫入；引用全部軟刪後才軟刪圖示
+  及其分類關聯；圖示不存在返回 `data:false`。這是有意偏離 Java（Java 不校驗
+  引用，刪除後留下懸空 `iconId`）。
 - `POST /system/device/list`：`userId` 必填；`deviceId` / `ipv4` 為模糊匹配
   （`LIKE`）。每條記錄帶 `ipRegion`（Java `ClientUtils.Region` 的 6 個鍵）：
   設定 `IP2REGION_XDB_PATH` 指向 ip2region v2 xdb 檔案時據此解析，未設定、

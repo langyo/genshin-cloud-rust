@@ -32,13 +32,21 @@ use tower::ServiceExt;
 
 use _database::DatabaseConnectionMap;
 use _database::models::{
-    area::area as area_model, area::item_area_public as iap_model,
-    common::history as history_model, item::item as item_model, marker::marker as marker_model,
-    marker::marker_item_link as mil_model, marker::marker_linkage as linkage_model,
-    system::sys_user as sys_user_model, tag::tag as tag_model,
+    area::area as area_model,
+    area::item_area_public as iap_model,
+    common::history as history_model,
+    icon::{icon as icon_model, icon_type_link as itl_model},
+    item::item as item_model,
+    item::item_type as item_type_model,
+    marker::marker as marker_model,
+    marker::marker_item_link as mil_model,
+    marker::marker_linkage as linkage_model,
+    system::sys_user as sys_user_model,
+    tag::tag as tag_model,
 };
 use _functions::functions::api::{
-    area as area_fns, marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
+    area as area_fns, icon as icon_fns, marker as marker_fns, marker_link as marker_link_fns,
+    score as score_fns,
 };
 use _functions::functions::system::{
     device as device_fns, invitation as invitation_fns, user as user_fns,
@@ -695,6 +703,9 @@ async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
         create_table_if_not_exists(area_model::Entity),
         create_table_if_not_exists(tag_model::Entity),
         create_table_if_not_exists(item_model::Entity),
+        create_table_if_not_exists(item_type_model::Entity),
+        create_table_if_not_exists(icon_model::Entity),
+        create_table_if_not_exists(itl_model::Entity),
         create_table_if_not_exists(history_model::Entity),
         create_table_if_not_exists(marker_model::Entity),
         create_table_if_not_exists(mil_model::Entity),
@@ -808,6 +819,28 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .exec(db)
             .await?;
     }
+    // 图标引用守卫用例的行：分类关联引用图标（外键），先于图标删除。
+    let scratch_icons: Vec<i64> = icon_model::Entity::find()
+        .select_only()
+        .column(icon_model::Column::Id)
+        .filter(icon_model::Column::Tag.starts_with("cstream_"))
+        .into_tuple()
+        .all(db)
+        .await?;
+    if !scratch_icons.is_empty() {
+        itl_model::Entity::delete_many()
+            .filter(itl_model::Column::IconId.is_in(&scratch_icons))
+            .exec(db)
+            .await?;
+    }
+    item_type_model::Entity::delete_many()
+        .filter(item_type_model::Column::Name.starts_with("cstream_"))
+        .exec(db)
+        .await?;
+    icon_model::Entity::delete_many()
+        .filter(icon_model::Column::Tag.starts_with("cstream_"))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -1506,4 +1539,212 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     assert_eq!(got_admin_ids, sorted(vec![m_live, m_hidden_area]));
 
     cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 图标引用守卫（真库）：未删除的物品 / 物品分类 / 地区引用会拦下删除，已软删的
+/// 引用行不算；引用全部消失后才能删，删掉后再删返回 `data:false`。
+#[tokio::test]
+async fn icon_delete_guard_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+
+    let run = format!(
+        "cstream_icg_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("icon_guard_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    let icon_id = icon_model::Entity::insert(icon_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(Some(user_id)),
+        del_flag: Set(false),
+        tag: Set(run.clone()),
+        description: Set(String::new()),
+        url: Set(format!("https://example.com/{run}.png")),
+        url_variants: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed icon")
+    .last_insert_id;
+    let seed_item = |icon_id: i64, name: String| {
+        let db = db.clone();
+        async move {
+            item_model::Entity::insert(item_model::ActiveModel {
+                version: Set(1),
+                id: NotSet,
+                create_time: Set(now),
+                update_time: Set(Some(now)),
+                creator_id: Set(Some(user_id)),
+                updater_id: Set(Some(user_id)),
+                del_flag: Set(false),
+                name: Set(name),
+                area_id: Set(-1),
+                default_refresh_time: Set(0),
+                default_content: Set(None),
+                default_count: Set(1),
+                icon_id: Set(icon_id),
+                icon_style_type: Set(_utils::types::IconStyleType::Default),
+                hidden_flag: Set(HiddenFlag::Visible),
+                sort_index: Set(0),
+                special_flag: Set(Some(0)),
+            })
+            .exec(&db)
+            .await
+            .expect("seed item")
+            .last_insert_id
+        }
+    };
+    let soft_delete = |entity: &'static str, id: i64| {
+        let db = db.clone();
+        async move {
+            let flag = sea_orm::sea_query::Expr::value(true);
+            let stmt = match entity {
+                "item" => item_model::Entity::update_many()
+                    .col_expr(item_model::Column::DelFlag, flag)
+                    .filter(item_model::Column::Id.eq(id))
+                    .exec(&db)
+                    .await
+                    .map(|_| ()),
+                "item_type" => item_type_model::Entity::update_many()
+                    .col_expr(item_type_model::Column::DelFlag, flag)
+                    .filter(item_type_model::Column::Id.eq(id))
+                    .exec(&db)
+                    .await
+                    .map(|_| ()),
+                "area" => area_model::Entity::update_many()
+                    .col_expr(area_model::Column::DelFlag, flag)
+                    .filter(area_model::Column::Id.eq(id))
+                    .exec(&db)
+                    .await
+                    .map(|_| ()),
+                other => panic!("unknown entity {other}"),
+            };
+            stmt.expect("soft-delete row");
+        }
+    };
+    let icon_live = |icon_id: i64| {
+        let db = db.clone();
+        async move {
+            icon_model::Entity::find()
+                .filter(icon_model::Column::Id.eq(icon_id))
+                .filter(icon_model::Column::DelFlag.eq(false))
+                .count(&db)
+                .await
+                .expect("count live icon")
+        }
+    };
+
+    // 1) 被未删除的物品引用 → 拒绝，图标仍在
+    let item_id = seed_item(icon_id, format!("{run}_i")).await;
+    let err = icon_fns::do_delete(&map, admin.clone(), icon_id)
+        .await
+        .expect_err("referenced by a live item");
+    assert_eq!(business_message(err), "该图标已被引用，无法删除（物品 1）");
+    assert_eq!(icon_live(icon_id).await, 1);
+
+    // 2) 物品软删后不再算引用；物品分类与地区引用它 → 拒绝，文案只列这两类
+    soft_delete("item", item_id).await;
+    let type_id = item_type_model::Entity::insert(item_type_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(Some(user_id)),
+        del_flag: Set(false),
+        icon_id: Set(icon_id),
+        name: Set(format!("{run}_t")),
+        content: Set(None),
+        parent_id: Set(-1),
+        is_final: Set(true),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+    })
+    .exec(&db)
+    .await
+    .expect("seed item type")
+    .last_insert_id;
+    let area_id = add_area(
+        &map,
+        &admin,
+        json!({
+            "parentId": -1,
+            "name": format!("{run}_a"),
+            "code": format!("CSTREAM_IA_{run}"),
+            "hiddenFlag": 0,
+            "iconId": icon_id,
+        }),
+    )
+    .await;
+    let err = icon_fns::do_delete(&map, admin.clone(), icon_id)
+        .await
+        .expect_err("referenced by a live item type and area");
+    assert_eq!(
+        business_message(err),
+        "该图标已被引用，无法删除（物品分类 1、地区 1）"
+    );
+    assert_eq!(icon_live(icon_id).await, 1);
+
+    // 3) 引用全部软删 → 删除成功；再删返回 data:false
+    soft_delete("item_type", type_id).await;
+    soft_delete("area", area_id).await;
+    let deleted = icon_fns::do_delete(&map, admin.clone(), icon_id)
+        .await
+        .expect("unreferenced icon is deleted");
+    assert_eq!(deleted.data, Some(true));
+    assert_eq!(icon_live(icon_id).await, 0);
+    let again = icon_fns::do_delete(&map, admin, icon_id)
+        .await
+        .expect("second delete");
+    assert_eq!(again.data, Some(false));
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+    let leftover_icons = icon_model::Entity::find()
+        .filter(icon_model::Column::Tag.starts_with("cstream_"))
+        .count(&db)
+        .await
+        .expect("count leftover icons");
+    assert_eq!(leftover_icons, 0, "no cstream icons left behind");
+    let leftover_types = item_type_model::Entity::find()
+        .filter(item_type_model::Column::Name.starts_with("cstream_"))
+        .count(&db)
+        .await
+        .expect("count leftover item types");
+    assert_eq!(leftover_types, 0, "no cstream item types left behind");
 }
