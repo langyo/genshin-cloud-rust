@@ -1411,6 +1411,10 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     };
     let _serial = DB_TEST_SERIAL.lock().await;
     ensure_tables(&db).await.expect("ensure tables");
+    // 先清遗留：本用例断言的是「点位只凭自己的关联可见」，别的套件重建 marker 表后
+    // 留下的旧关联会被新建点位的 id 继承（见 cleanup 的注释）。不能指望别的 DB
+    // 用例碰巧先跑并替本用例清掉——CI 上两者顺序不固定。
+    cleanup(&db).await.expect("cleanup leftovers");
 
     let run = format!(
         "cstream_lbid_{}",
@@ -1550,6 +1554,7 @@ async fn icon_delete_guard_against_db() {
     };
     let _serial = DB_TEST_SERIAL.lock().await;
     ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
 
     let run = format!(
         "cstream_icg_{}",
