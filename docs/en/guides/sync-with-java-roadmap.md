@@ -71,6 +71,22 @@ domains reuse the template.
 published); JWK rotation is RS256-only (see batch 7, covered by
 `tests/rust/tests/jwks_rotation_test.rs`).
 
+- **Deliberately not ported** (the parity suite lists them as differences
+  because the Java side answers): the `/api/route` endpoints (the entity stays
+  for schema parity), `/api/punctuate` and `/api/punctuate_audit` (the
+  workflow is deprecated; the staging table remains) and `/v3/api-docs`.
+
+- **Java answers HTTP 500 on endpoints the suite exercises** (measured
+  2026-12-02 against the running Java stack, Spring Boot default error body
+  `{error,message,path,status,timestamp}`): `POST /api/area/get/list` with an
+  empty body or null fields, `POST /api/marker/get/page` (mapper SQL missing an
+  `and`), `POST /api/item/get/list_byid` with `[]`,
+  `POST /system/invitation/list`, `POST /system/action_log/list`,
+  `GET /api/res/get`, `GET /api/jwk/...` and `/api/marker/get/list_byid` with a
+  negative id. These are Java defects; this repository answers the documented
+  success / business-error shapes instead. The cases therefore stay listed as
+  differences with a failing Java baseline, not as Rust regressions.
+
 - Database schema drift against the production database still needs data
 
 validation (`marker_linkage` nullable columns, `sys_user_archive`
