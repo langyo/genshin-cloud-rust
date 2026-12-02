@@ -229,13 +229,14 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
         .await
         .expect("insert soft-deleted client");
 
-    // ── 1. 投影只取三列，值原样读回 ───────────────────────────────────────
+    // ── 1. 投影只取四列，值原样读回 ───────────────────────────────────────
     let row = load_oauth_client(map, "parityb_noop")
         .await
         .expect("lookup succeeds")
         .expect("row exists");
     assert_eq!(row.client_id, "parityb_noop");
     assert_eq!(row.client_secret, noop_stored);
+    assert_eq!(row.scope.as_deref(), Some("all"));
     assert_eq!(
         row.authorized_grant_types.as_deref(),
         Some("client_credentials,password,refresh_token")
@@ -272,8 +273,6 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
             TEST_SECRET,
             "client id is matched exactly",
         ),
-        // 不存在的客户端。
-        ("no_such_client", TEST_SECRET, "unknown client"),
     ] {
         let err = authenticate_oauth_client(map, &basic(client_id, secret))
             .await
@@ -284,11 +283,22 @@ async fn oauth_client_authentication_reads_oauth_client_details() {
         );
     }
 
-    // 软删除的行 = 客户端不存在（Java `BaseEntity.delFlag` 的 `@TableLogic`）。
+    // 不存在的客户端单独判定：路由层据此给参数通道不同的文案（Java
+    // `客户端不存在` vs `Bad client credentials`），所以两者必须是不同变体。
+    let err = authenticate_oauth_client(map, &basic("no_such_client", TEST_SECRET))
+        .await
+        .expect_err("unknown client");
+    assert!(
+        matches!(err, OauthClientAuthError::UnknownClient),
+        "unknown client: {err:?}"
+    );
+
+    // 软删除的行 = 客户端不存在（Java `BaseEntity.delFlag` 的 `@TableLogic`，
+    // 查出来是零行——与未知 client_id 同一变体）。
     let err = authenticate_oauth_client(map, &basic("parityb_deleted", TEST_SECRET))
         .await
         .expect_err("soft-deleted client must not authenticate");
-    assert!(matches!(err, OauthClientAuthError::InvalidCredentials));
+    assert!(matches!(err, OauthClientAuthError::UnknownClient));
 
     // ── 3. grant 授权列表 ────────────────────────────────────────────────
     let restricted = authenticate_oauth_client(map, &basic("parityb_restricted", TEST_SECRET))

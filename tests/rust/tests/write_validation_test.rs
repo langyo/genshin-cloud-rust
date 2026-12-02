@@ -1869,30 +1869,42 @@ async fn create_paths_roll_back_when_a_later_step_fails() {
         .expect("count icon rows");
     assert_eq!(orphan_icons, 0, "the icon row must be rolled back");
 
-    // 3) 点位：itemId 不存在 → 批次失败，且不留点位行。
-    let err = marker_fns::do_add_single(
+    // 3) 图标更新：类型 ID 不存在 → 图标行（含新 tag）必须回滚。这条路径不依赖
+    //    数据库外键，在剥离了外键的 CI 建表上同样生效。
+    let icon_id = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"tag": format!("{run}_icon_upd"), "url": "https://example.com/y.png"})),
+    )
+    .await
+    .expect("create icon for the update case")
+    .data
+    .expect("icon id");
+    let err = icon_fns::do_update(
         &map,
         admin.clone(),
         parse(json!({
-            "itemList": [{"itemId": 9_000_000_001i64, "count": 1}],
-            "markerTitle": format!("{run}_m"),
-            "position": "1.0,1.0",
+            "id": icon_id,
+            "version": 1,
+            "tag": format!("{run}_icon_renamed"),
+            "url": "https://example.com/z.png",
+            "typeIdList": [9_000_000_001i64],
         })),
     )
     .await
-    .expect_err("an unknown itemId must fail the marker create");
-    // 插入 item 关联时由数据库外键拒绝；错误经 `?` 原样上抛（DbErr），文案因驱动
-    // 而异——这里只断言「这是数据库错误而不是业务错误」，并核对点位行已回滚。
-    assert!(
-        err.downcast_ref::<DomainError>().is_none(),
-        "expected a database error, got {err:?}"
-    );
-    let orphan_markers = marker_model::Entity::find()
-        .filter(marker_model::Column::MarkerTitle.eq(format!("{run}_m")))
-        .count(&db)
+    .expect_err("unknown type id must fail the icon update");
+    assert_eq!(business_message(err), "类型ID错误");
+    let after = icon_model::Entity::find()
+        .filter(icon_model::Column::Id.eq(icon_id))
+        .one(&db)
         .await
-        .expect("count marker rows");
-    assert_eq!(orphan_markers, 0, "the marker row must be rolled back");
+        .expect("load icon")
+        .expect("icon still exists");
+    assert_eq!(
+        after.tag,
+        format!("{run}_icon_upd"),
+        "the icon update must be rolled back"
+    );
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }
