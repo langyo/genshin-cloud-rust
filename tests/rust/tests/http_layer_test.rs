@@ -715,24 +715,32 @@ async fn token_endpoint_without_client_credentials_is_401() {
 #[tokio::test]
 async fn token_endpoint_with_malformed_basic_header_is_401() {
     setup();
-    // 解不出的 Basic 头（非 base64 / 只有 scheme）：Spring 的
-    // `BasicAuthenticationConverter` 放弃该头 → 按「未携带客户端凭据」401。
-    for raw in ["Basic !!!not-base64!!!", "Basic"] {
-        let (status, headers, body) = call(
-            router().await,
-            password_grant(Some(
-                HeaderValue::from_str(raw).expect("valid header value"),
-            )),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{raw}");
-        assert_eq!(
-            header_value(&headers, "www-authenticate"),
-            BASIC_CLIENT_CHALLENGE,
-            "{raw}"
-        );
-        assert_spring_boot_unauthorized(&body, "/oauth/token");
-    }
+    // 裸 `Basic`（scheme 后面没有载荷）：算「未携带凭据」→ 401 + Spring Boot 体。
+    // 带载荷但解不出（非 base64）是凭据无效 → 302 跳 /login（实测 Java 口径）。
+    let (status, headers, body) = call(
+        router().await,
+        password_grant(Some(HeaderValue::from_static("Basic"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        BASIC_CLIENT_CHALLENGE
+    );
+    assert_spring_boot_unauthorized(&body, "/oauth/token");
+
+    let (status, headers, body) = call(
+        router().await,
+        password_grant(Some(HeaderValue::from_static("Basic !!!not-base64!!!"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        BASIC_CLIENT_CHALLENGE
+    );
+    assert!(header_value(&headers, "location").ends_with("/login"));
+    assert!(body.is_empty());
 
     // Bearer 伪令牌：走资源服务器。令牌无效 → 网关式 401 空体（challenge 是
     // 资源服务器给的那条，不是 Basic）。

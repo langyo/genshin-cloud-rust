@@ -535,11 +535,12 @@ async fn token_endpoint(
     } else {
         match credentials {
             Credentials::Basic(payload) => {
-                // 解不出的 Basic 头按「未携带客户端凭据」处理（401 + Basic
-                // challenge）：Spring 的 `BasicAuthenticationConverter` 放弃该头后
-                // 链上没有任何认证，入口点给出 401，不会走表单登录的 302。
+                // Basic 头带 scheme 但载荷解不出（非 base64 / 非 UTF-8）→ 与凭据
+                // 无效同一出口：302 跳 /login。实测 Java：`Basic !!!not-base64!!!`
+                // 是 302；只有裸 `Basic`（没有载荷、split_once(' ') 失败）才算
+                // 「未携带凭据」的 401。
                 let Some(credentials) = basic_credentials(&payload) else {
-                    return Err(client_auth_required(&path));
+                    return Ok(login_redirect(host.as_ref()));
                 };
                 match authenticate_basic(db, credentials, host.as_ref()).await {
                     Ok(client) => client,
