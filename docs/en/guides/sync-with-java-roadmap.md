@@ -287,10 +287,10 @@ Follow-ups still open after this wave: area update ignores the client
 
 ### Further deliberate deviations confirmed by the 2026-12-02 full replay
 
-A full replay of the parity suite the same day (181 observations, 151 cases
-green on each side) left the differences below. They are **deliberate** Rust
-behaviour, not open defects, and need a waiver on the frontend side (per the
-PLAN.md rule):
+A full replay of the parity suite the same day (151 cases producing 181
+observation snapshots, 151/151 green on each backend) left the differences
+below. They are **deliberate** Rust behaviour, not open defects, and need a
+waiver on the frontend side (per the PLAN.md rule):
 
 - **Access tokens live 15 days** (`EXPIRED_APPEND_DURATION`); Java's
   `JwtAccessToken` pins 30 minutes (`expires_in: 1800`). `expires_in` and the

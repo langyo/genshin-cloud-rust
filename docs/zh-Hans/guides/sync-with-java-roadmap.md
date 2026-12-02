@@ -229,8 +229,9 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
 
 ### 2026-12-02 全量重放确认的其余刻意偏差
 
-同日以对齐套件全量重放（181 个观测、双端各 151 条用例全绿）复核后，以下差异
-是**有意保留**的 Rust 行为，不是待修缺陷；前端侧需按 PLAN.md 的口径登记豁免：
+同日以对齐套件全量重放（151 条用例采集 181 个观测快照，双端各自 151/151 通过）
+复核后，以下差异是**有意保留**的 Rust 行为，不是待修缺陷；前端侧需按 PLAN.md
+的口径登记豁免：
 
 - **access token 有效期 15 天**（`EXPIRED_APPEND_DURATION`）：Java
   `JwtAccessToken` 固定 30 分钟（`expires_in: 1800`）。`expires_in` 与 JWT `exp`
