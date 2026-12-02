@@ -1,6 +1,9 @@
 use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
-use sea_orm::{ActiveValue::Set, ColumnTrait, QueryFilter, QueryOrder, QuerySelect, prelude::*};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    prelude::*,
+};
 
 use _database::{
     DatabaseConnectionMap,
@@ -70,13 +73,18 @@ pub async fn do_generate_score(
         resolve_score_span(start_time, end_time, scope, span)?;
     let now = Utc::now().naive_utc();
 
+    // Java `generateScore` 的 `clearData` + `saveData` 虽然不是同一事务（与 Java
+    // 一致），但清空旧数据与重新写入之间不能留下「清了一半」：整个生成过程放在
+    // 一个事务里，失败时旧数据原样保留，而不是整段 score 变成空表。
+    let txn = db.begin().await?;
+
     // 1. 批量软删除旧数据（该 scope + span + 时间范围内的 score_stat 行）
     let old_ids: Vec<i64> = score_stat_model::Entity::find_safety()
         .filter(score_stat_model::Column::Scope.eq(&scope))
         .filter(score_stat_model::Column::Span.eq(&span_name))
         .filter(score_stat_model::Column::SpanStartTime.gte(span_start))
         .filter(score_stat_model::Column::SpanEndTime.lte(span_end))
-        .all(db)
+        .all(&txn)
         .await?
         .into_iter()
         .map(|m| m.id)
@@ -89,7 +97,7 @@ pub async fn do_generate_score(
                 sea_orm::sea_query::Expr::value(true),
             )
             .filter(score_stat_model::Column::Id.is_in(old_ids))
-            .exec(db)
+            .exec(&txn)
             .await?;
     }
 
@@ -99,7 +107,7 @@ pub async fn do_generate_score(
         .filter(history_model::Column::CreateTime.gte(span_start))
         .filter(history_model::Column::CreateTime.lte(span_end))
         .order_by_asc(history_model::Column::CreateTime)
-        .all(db)
+        .all(&txn)
         .await?;
 
     // 3. 点位全集 = 历史涉及的点位 ∪ 区间内新建的点位（Java markerFullList）
@@ -107,12 +115,13 @@ pub async fn do_generate_score(
     let created_markers = marker_model::Entity::find_safety()
         .filter(marker_model::Column::CreateTime.gte(span_start))
         .filter(marker_model::Column::CreateTime.lte(span_end))
-        .all(db)
+        .all(&txn)
         .await?;
     marker_ids.extend(created_markers.iter().map(|m| m.id));
     marker_ids.sort_unstable();
     marker_ids.dedup();
     if marker_ids.is_empty() {
+        txn.commit().await?;
         return Ok(CommonResponse::new(Ok("ok".to_string())));
     }
     let mut markers: std::collections::HashMap<i64, marker_model::Model> =
@@ -120,7 +129,7 @@ pub async fn do_generate_score(
     for chunk in marker_ids.chunks(1000) {
         for m in marker_model::Entity::find_safety()
             .filter(marker_model::Column::Id.is_in(chunk.to_vec()))
-            .all(db)
+            .all(&txn)
             .await?
         {
             markers.insert(m.id, m);
@@ -130,12 +139,20 @@ pub async fn do_generate_score(
     // 4. 初始化比对条目（Java getInitializeHistory）：区间内**新建**的点位，
     //    以其首个关联物品的名称/默认说明合成「变更前」记录。
     // 每个点位的**首个**关联物品（Java：mil 按 create_time、id 升序取第一条）。
-    let mils = mil_model::Entity::find_safety()
-        .filter(mil_model::Column::MarkerId.is_in(marker_ids.clone()))
-        .order_by_asc(mil_model::Column::CreateTime)
-        .order_by_asc(mil_model::Column::Id)
-        .all(db)
-        .await?;
+    // marker_ids 可能有十万级：`IN` 按 1000 分块（PostgreSQL 单条语句的绑定参数
+    // 上限是 65535，整表 IN 会直接报错——Java 用 unnest 数组绕开同一限制）。
+    let mut mils: Vec<mil_model::Model> = Vec::new();
+    for chunk in marker_ids.chunks(1000) {
+        mils.extend(
+            mil_model::Entity::find_safety()
+                .filter(mil_model::Column::MarkerId.is_in(chunk.to_vec()))
+                .order_by_asc(mil_model::Column::CreateTime)
+                .order_by_asc(mil_model::Column::Id)
+                .all(&txn)
+                .await?,
+        );
+    }
+    mils.sort_by_key(|l| (l.create_time, l.id));
     let mut first_item: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     for l in mils {
         first_item.entry(l.marker_id).or_insert(l.item_id);
@@ -147,7 +164,7 @@ pub async fn do_generate_score(
         for chunk in ids.chunks(1000) {
             for it in item_model::Entity::find_safety()
                 .filter(item_model::Column::Id.is_in(chunk.to_vec()))
-                .all(db)
+                .all(&txn)
                 .await?
             {
                 items.insert(it.id, it);
@@ -156,14 +173,20 @@ pub async fn do_generate_score(
     }
 
     // 5. 末次比对条目（Java getFinalizeHistory）：区间后首条历史优先；
-    //    无则由点位现状合成（creator=updater，time=update+100s）。
-    let post_histories = history_model::Entity::find_safety()
-        .filter(history_model::Column::HistoryType.eq(HistoryOperationType::Position))
-        .filter(history_model::Column::CreateTime.gt(span_end))
-        .filter(history_model::Column::TId.is_in(marker_ids.clone()))
-        .order_by_asc(history_model::Column::CreateTime)
-        .all(db)
-        .await?;
+    //    无则由点位现状合成（creator=updater，time=update+100s）。同样按 1000
+    //    分块避免超出 PostgreSQL 的绑定参数上限。
+    let mut post_histories: Vec<history_model::Model> = Vec::new();
+    for chunk in marker_ids.chunks(1000) {
+        post_histories.extend(
+            history_model::Entity::find_safety()
+                .filter(history_model::Column::HistoryType.eq(HistoryOperationType::Position))
+                .filter(history_model::Column::CreateTime.gt(span_end))
+                .filter(history_model::Column::TId.is_in(chunk.to_vec()))
+                .all(&txn)
+                .await?,
+        );
+    }
+    post_histories.sort_by_key(|h| (h.create_time, h.id));
     let mut post_first: std::collections::HashMap<i64, &history_model::Model> =
         std::collections::HashMap::new();
     for h in &post_histories {
@@ -305,9 +328,10 @@ pub async fn do_generate_score(
                 "chars": chars,
             }))),
         };
-        score_stat_model::Entity::insert(am).exec(db).await?;
+        score_stat_model::Entity::insert(am).exec(&txn).await?;
     }
 
+    txn.commit().await?;
     Ok(CommonResponse::new(Ok("ok".to_string())))
 }
 
