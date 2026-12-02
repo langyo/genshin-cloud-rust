@@ -285,6 +285,49 @@ case and needs a waiver on the frontend side.
 Follow-ups still open after this wave: area update ignores the client
 `version` (Java answers `data:false` on a stale version).
 
+### Further deliberate deviations confirmed by the 2026-12-02 full replay
+
+A full replay of the parity suite the same day (151 cases producing 181
+observation snapshots, 151/151 green on each backend) left the differences
+below. They are **deliberate** Rust behaviour, not open defects, and need a
+waiver on the frontend side (per the PLAN.md rule):
+
+- **Access tokens live 15 days** (`EXPIRED_APPEND_DURATION`); Java's
+  `JwtAccessToken` pins 30 minutes (`expires_in: 1800`). `expires_in` and the
+  JWT `exp` therefore differ; the frontend must not depend on the 30-minute
+  figure.
+- **Refresh rotates and revokes the old access token**: with Redis reachable a
+  refresh claims the old refresh key atomically (`GETDEL`), so the old refresh
+  is dead and its paired old access token is revoked. Java keeps the old access
+  token valid (on the parity scenario `auth.protected.valid-token`, Java 200 /
+  Rust 401). The frontend has to replace the stored access token after a
+  refresh.
+- **No gateway session cookie**: Java's public entry is a Spring Cloud Gateway,
+  which appends `Set-Cookie: KSP-Sign=…` / `KSP-Payload=uid=…&exp=…` to token
+  responses (gateway login tickets used for session stickiness); Rust is the
+  backend exposed directly with stateless JWTs and writes no such cookies (the
+  `set-cookie` differences on the login / refresh / frontend-login cases). The
+  frontend does not use these cookies.
+- **`/.well-known/jwks.json` is reachable**: Java's api-core implements its own
+  `JwkController` (direct on 13081 it answers 200) but the gateway on 13080 routes
+  no such path, so the public entry answers 404; Rust serves the key set on the
+  public entry. This is required for auditing and for life after the gateway.
+- **`list_byid` accepts a bare array and an empty array**:
+  `/api/marker/get/list_byid` in Java only binds a `MarkerSearchVo` object (a bare
+  `[]` fails deserialisation → 400) and `/api/item/get/list_byid` only binds a
+  `List<Long>` (an empty array reaches MyBatis `IN ()` → 500); Rust accepts both
+  shapes and answers 200 + an empty list for an empty array. Both backends agree
+  on non-empty arrays, so the frontend need not depend on either error code.
+- **Fixed `WWW-Authenticate` wording**: an invalid token always answers
+  `Bearer error="invalid_token", error_description="Invalid or expired token", …`
+  and never echoes Java's decoder detail (`Missing dot delimiter(s)` etc.).
+
+The same replay also confirmed the differences that are **not** to be fixed
+(Java defects/crashes, see "Deliberately not replicated" above): 26 Java-500
+crash scenarios and the two unported domains `/api/route/**` and
+`/api/punctuate/**` (404 on Rust). The rest is run-scoped random ids / runId
+prefixes and comparison noise.
+
 ## 2026-11 response-envelope wave (Java → Rust dual-environment diff)
 
 Input: the 2026-11-13 Java → Rust dual-environment comparison report. The

@@ -227,6 +227,40 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
 本轮之后仍未闭合的跟进项：地区更新不校验客户端 `version`（Java 对过期
 版本返回 `data:false`）。
 
+### 2026-12-02 全量重放确认的其余刻意偏差
+
+同日以对齐套件全量重放（151 条用例采集 181 个观测快照，双端各自 151/151 通过）
+复核后，以下差异是**有意保留**的 Rust 行为，不是待修缺陷；前端侧需按 PLAN.md
+的口径登记豁免：
+
+- **access token 有效期 15 天**（`EXPIRED_APPEND_DURATION`）：Java
+  `JwtAccessToken` 固定 30 分钟（`expires_in: 1800`）。`expires_in` 与 JWT `exp`
+  因此与 Java 不同；前端不得依赖 30 分钟这一具体数值。
+- **refresh 轮换吊销旧 access token**：Redis 可达时刷新以 `GETDEL` 原子轮换，
+  旧 refresh 立即作废、配对的旧 access 同时吊销。Java 刷新后旧 access 仍有效
+  （对齐场景 `auth.protected.valid-token` 上 Java 200 / Rust 401）。前端必须在
+  刷新成功后替换本地 access token。
+- **响应不带网关会话 cookie**：Java 的公开入口是 Spring Cloud Gateway，令牌响应
+  会被网关追加 `Set-Cookie: KSP-Sign=…` / `KSP-Payload=uid=…&exp=…`（网关侧
+  登录票据，用于后续请求的会话粘滞）；Rust 是直接暴露的后端、无状态 JWT，不写
+  这类 cookie（登录 / 刷新 / 前端登录用例上的 `set-cookie` 差异）。前端不使用
+  这两个 cookie。
+- **`/.well-known/jwks.json` 可直接取到**：Java api-core 自身实现了
+  `JwkController`（直连 13081 返回 200），但网关 13080 未路由该路径，公开入口
+  因此 404；Rust 在公开入口直接返回 key set。这是审计与网关退出后的必备端点。
+- **`list_byid` 接受裸数组与空数组**：`/api/marker/get/list_byid` 的 Java 签名只收
+  `MarkerSearchVo` 对象（裸 `[]` 反序列化失败 → 400），`/api/item/get/list_byid`
+  的 Java 签名只收 `List<Long>`（空数组进 MyBatis `IN ()` → 500）；Rust 两种形态
+  都接受，空数组返回 200 + 空列表。两个后端对非空数组的语义一致，前端无需依赖
+  这两个错误码。
+- **`WWW-Authenticate` 文案固定**：无效令牌的挑战固定为
+  `Bearer error="invalid_token", error_description="Invalid or expired token", …`，
+  不回显 Java 的解码异常细节（`Missing dot delimiter(s)` 等）。
+
+同一轮重放里，以下差异**不修**（Java 自身缺陷/崩溃，见上文「有意不复制」）：
+26 个 Java 500 崩溃场景、`/api/route/**` 与 `/api/punctuate/**` 两个未移植域
+（Rust 404）。其余差异为运行期随机 id / runId 前缀与比对噪声。
+
 ## 2026-11 信封对齐波次（Java → Rust 双环境比对）
 
 以 2026-11-13 的 Java → Rust 双环境比对报告为输入，对照 Java 源码逐端点
