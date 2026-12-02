@@ -821,9 +821,9 @@ async fn icon_delete_refuses_while_referenced() {
         .expect_err("a referenced icon must not be deleted");
     assert_eq!(business_message(err), "该图标已被引用，无法删除（物品 2）");
     let sql = sql_log(db);
+    assert_eq!(sql.len(), 4, "icon row + three counts only: {sql:?}");
     assert!(
-        sql.iter()
-            .all(|s| !s.starts_with("UPDATE") && !s.starts_with("DELETE")),
+        sql.iter().all(|s| s.starts_with("SELECT")),
         "a refused delete must not write: {sql:?}"
     );
     for (needle, table) in [

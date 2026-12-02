@@ -262,6 +262,11 @@ fn referenced_message(refs: &IconReferences) -> String {
     if refs.areas > 0 {
         parts.push(format!("地区 {}", refs.areas));
     }
+    // 调用方只在 !is_empty() 时走到这里；全零的引用数不该产出空括号文案。
+    debug_assert!(
+        !parts.is_empty(),
+        "referenced_message needs a non-empty reference count"
+    );
     format!("该图标已被引用，无法删除（{}）", parts.join("、"))
 }
 

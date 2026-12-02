@@ -677,7 +677,7 @@ where
 
 /// 同一二进制内的用例默认并行运行，而 [`cleanup`] 按 `cstream_` 前缀清理：先
 /// 结束的 DB 用例会把另一个 DB 用例正在使用的数据一并删掉（CI 的 DB
-/// integration job 上实际发生过）。两个 DB 用例共用这把锁串行执行。
+/// integration job 上实际发生过）。本套件的 DB 用例共用这把锁串行执行。
 static DB_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn test_db() -> Option<sea_orm::DatabaseConnection> {
@@ -814,12 +814,10 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .filter(area_model::Column::Code.starts_with("CSTREAM_"))
             .exec(db)
             .await?;
-        sys_user_model::Entity::delete_many()
-            .filter(sys_user_model::Column::Id.is_in(users))
-            .exec(db)
-            .await?;
     }
-    // 图标引用守卫用例的行：分类关联引用图标（外键），先于图标删除。
+    // 图标引用守卫用例的行。删除顺序按外键依赖：分类关联引用图标，物品分类与
+    // 图标又通过 creator_id / updater_id 引用测试用户——在带外键的库（迁移 /
+    // init_db 建出的）上，用户必须最后删。
     let scratch_icons: Vec<i64> = icon_model::Entity::find()
         .select_only()
         .column(icon_model::Column::Id)
@@ -841,6 +839,12 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
         .filter(icon_model::Column::Tag.starts_with("cstream_"))
         .exec(db)
         .await?;
+    if !users.is_empty() {
+        sys_user_model::Entity::delete_many()
+            .filter(sys_user_model::Column::Id.is_in(users))
+            .exec(db)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1607,7 +1611,7 @@ async fn icon_delete_guard_against_db() {
     .await
     .expect("seed icon")
     .last_insert_id;
-    let seed_item = |icon_id: i64, name: String| {
+    let seed_item = |area_id: i64, icon_id: i64, name: String| {
         let db = db.clone();
         async move {
             item_model::Entity::insert(item_model::ActiveModel {
@@ -1619,7 +1623,7 @@ async fn icon_delete_guard_against_db() {
                 updater_id: Set(Some(user_id)),
                 del_flag: Set(false),
                 name: Set(name),
-                area_id: Set(-1),
+                area_id: Set(area_id),
                 default_refresh_time: Set(0),
                 default_content: Set(None),
                 default_count: Set(1),
@@ -1675,8 +1679,21 @@ async fn icon_delete_guard_against_db() {
         }
     };
 
-    // 1) 被未删除的物品引用 → 拒绝，图标仍在
-    let item_id = seed_item(icon_id, format!("{run}_i")).await;
+    // 1) 被未删除的物品引用 → 拒绝，图标仍在（物品挂在一个不带图标的临时地区下：
+    // item.area_id 在带外键的库上必须指向真实地区）
+    let item_area = add_area(
+        &map,
+        &admin,
+        json!({
+            "parentId": -1,
+            "name": format!("{run}_ia"),
+            "code": format!("CSTREAM_IB_{run}"),
+            "hiddenFlag": 0,
+            "iconId": 0,
+        }),
+    )
+    .await;
+    let item_id = seed_item(item_area, icon_id, format!("{run}_i")).await;
     let err = icon_fns::do_delete(&map, admin.clone(), icon_id)
         .await
         .expect_err("referenced by a live item");
