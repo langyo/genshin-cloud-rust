@@ -884,13 +884,17 @@ pub async fn do_delete(
     let affected: HashSet<i64> = markers.iter().copied().collect();
     assert_markers_visible(pg, &auth, &affected).await?;
 
+    // Java `deleteMarkerLinkage` 是 `@Transactional`（单条 `deleteByIds`）：整组 /
+    // 整批关联一起软删，中途数据库错误不会留下删了一半的组。
+    let txn = pg.begin().await?;
     for item in rows {
         let mut am: linkage_model::ActiveModel = item.into();
         am.del_flag = Set(true);
         // 审计字段：软删也是修改，设置 update 组
         am.updater_id = Set(Some(auth.info.id));
-        linkage_model::Entity::delete_safety(am)?.exec(pg).await?;
+        linkage_model::Entity::delete_safety(am)?.exec(&txn).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast(
         "MarkerLinkageDeleted",

@@ -51,9 +51,13 @@ pub async fn do_add(
         sort_index: Set(Some(0)),
     };
 
-    let res = tag_type_model::Entity::insert(am).exec(pg).await?;
+    // Java `addTagType` 同域的其它写接口一样在事务里：类型行与父级末端标志一起
+    // 提交（本仓库遗留接口，无对应 Java 端点，遵循同族实现的一致性）。
+    let txn = pg.begin().await?;
+    let res = tag_type_model::Entity::insert(am).exec(&txn).await?;
     // 父级不再是末端（Java updateTagTypeIsFinal）
-    set_parent_is_final(pg, payload.parent_id, false).await;
+    set_parent_is_final(&txn, payload.parent_id, false).await;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
@@ -83,10 +87,11 @@ pub async fn do_update(
     else {
         return Ok(CommonResponse::new(Ok(false)));
     };
-    // 父级变化时联动新旧父级的末端标志
+    // 父级变化时联动新旧父级的末端标志；与本类型行同一事务。
+    let txn = pg.begin().await?;
     if t.parent_id != payload.base.parent_id {
-        set_parent_is_final(pg, payload.base.parent_id, false).await;
-        recalc_parent_is_final(pg, t.parent_id, true).await;
+        set_parent_is_final(&txn, payload.base.parent_id, false).await;
+        recalc_parent_is_final(&txn, t.parent_id, true).await;
     }
     let mut am: tag_type_model::ActiveModel = t.into();
 
@@ -95,11 +100,12 @@ pub async fn do_update(
     // Java updateTagTypeIsFinal(tagType)：无子级才是末端
     let children = tag_type_model::Entity::find_safety()
         .filter(tag_type_model::Column::ParentId.eq(payload.id))
-        .count(pg)
+        .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
 
-    tag_type_model::Entity::update_safety_strict(am, pg).await?;
+    tag_type_model::Entity::update_safety_strict(am, &txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
@@ -253,7 +259,7 @@ pub async fn do_delete(
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateTagTypeIsFinal）。
 /// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
 /// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, is_final: bool) {
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
     let _ = super::set_derived_is_final(
         db,
         tag_type_model::Entity,
@@ -268,8 +274,8 @@ async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, i
 }
 
 /// 父级 isFinal 重算（Java recalculateTagTypeIsFinal）。
-async fn recalc_parent_is_final(
-    db: &sea_orm::DatabaseConnection,
+async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
     parent_id: i64,
     before_modify: bool,
 ) {

@@ -3,7 +3,7 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QueryFilter, QuerySelect,
+    QueryFilter, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -84,7 +84,10 @@ pub async fn do_update(
     am.tag = Set(new_tag.clone());
     am.icon_id = Set(payload.base.icon_id);
 
-    tag_model::Entity::update_safety_strict(am, pg).await?;
+    // 标签改名与 tag_type_link 的同步重写在同一事务里：不能出现「tag 已改名、
+    // 旧关联还挂在旧名字下」的悬空状态。
+    let txn = pg.begin().await?;
+    tag_model::Entity::update_safety_strict(am, &txn).await?;
 
     // 改名时同步 tag_type_link（该表以 tag_name 为键，否则旧关联悬空）
     if new_tag != old_tag {
@@ -94,9 +97,10 @@ pub async fn do_update(
                 sea_orm::sea_query::Expr::value(new_tag.clone()),
             )
             .filter(ttl_model::Column::TagName.eq(old_tag))
-            .exec(pg)
+            .exec(&txn)
             .await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
@@ -227,16 +231,19 @@ pub async fn do_update_type(
         }
     }
 
+    // 旧关联的软删与新关联的重建在同一事务里：中途失败不能留下「旧的删了、
+    // 新的没写」——那会让该标签从所有分类里消失。
+    let txn = pg.begin().await?;
     // 删除该 tag 的旧关联
     let links = ttl_model::Entity::find_safety()
         .filter(ttl_model::Column::TagName.eq(&payload.tag))
-        .all(pg)
+        .all(&txn)
         .await?;
     for mut link in links {
         // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
         link.updater_id = Some(auth.info.id);
         ttl_model::Entity::delete_safety(link.into())?
-            .exec(pg)
+            .exec(&txn)
             .await?;
     }
 
@@ -254,9 +261,10 @@ pub async fn do_update_type(
             type_id: Set(type_id),
             tag_name: Set(payload.tag.clone()),
         })
-        .exec(pg)
+        .exec(&txn)
         .await?;
     }
+    txn.commit().await?;
 
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
@@ -325,20 +333,22 @@ pub async fn do_delete_by_name(
         .one(pg)
         .await?
         .ok_or_else(|| DomainError::Business("无删除的标签".into()))?;
-    // Java deleteTag：先删 tag_type_link 再删 tag，避免悬空关联
+    // Java deleteTag：先删 tag_type_link 再删 tag，避免悬空关联；两步同一事务。
+    let txn = pg.begin().await?;
     ttl_model::Entity::update_many()
         .col_expr(
             ttl_model::Column::DelFlag,
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(ttl_model::Column::TagName.eq(&tag_name))
-        .exec(pg)
+        .exec(&txn)
         .await?;
     let mut am: tag_model::ActiveModel = t.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    tag_model::Entity::delete_safety(am)?.exec(pg).await?;
+    tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",

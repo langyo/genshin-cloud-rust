@@ -27,8 +27,8 @@ use _utils::{
 
 /// 全部 `item_type_link` 的 item_id → type_id 列表映射。
 /// 前端按 `typeIdList` 过滤/分组物品，`ItemVO` 必须携带该字段。
-pub(crate) async fn type_id_map(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn type_id_map<C: sea_orm::ConnectionTrait>(
+    db: &C,
 ) -> Result<std::collections::HashMap<i64, Vec<i64>>> {
     let links = link_model::Entity::find_safety().all(db).await?;
     let mut map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
@@ -147,13 +147,16 @@ pub async fn do_update(
         }
     }
     auth.require_non_anonymous()?;
-    let pg = &db.pg_conn;
+    // Java `ItemService.updateItem` 是整个 `itemVoList` 批次一个 `@Transactional`：
+    // 任何一条失败（id 不存在、乐观锁、类型关联外键）都回滚整批，不留「前几条
+    // 已改、后几条未改」的中间态与幻影 history。
+    let txn = db.pg_conn.begin().await?;
     for p in payload {
         // editSame=1：按 name 找到全部同名物品一起更新（Java 语义）
         let target_ids: Vec<i64> = if edit_same {
             item_model::Entity::find_safety()
                 .filter(item_model::Column::Name.eq(p.name.clone()))
-                .all(pg)
+                .all(&txn)
                 .await?
                 .into_iter()
                 .map(|m| m.id)
@@ -169,9 +172,10 @@ pub async fn do_update(
             return Err(DomainError::Business("Item not found".into()).into());
         }
         for id in target_ids {
-            update_one(pg, auth.info.id, id, &p).await?;
+            update_one(&txn, auth.info.id, id, &p).await?;
         }
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -209,8 +213,8 @@ fn item_history_content(
 }
 
 /// 更新单个物品及其类型关联（`typeIdList` 全量替换）。
-async fn update_one(
-    db: &sea_orm::DatabaseConnection,
+async fn update_one<C: sea_orm::ConnectionTrait + Send + Sync>(
+    db: &C,
     operator_id: i64,
     id: i64,
     p: &ItemUpdateData,
@@ -257,12 +261,11 @@ async fn update_one(
 
     item_model::Entity::update_safety_strict(am, db).await?;
 
-    // 类型关联：先逻辑删除旧 link，再按新 typeIdList 插入。
-    // 删除+插入包事务，失败整体回滚，避免半更新状态（物品已改、类型关联丢失）。
-    let txn = db.begin().await?;
+    // 类型关联：先逻辑删除旧 link，再按新 typeIdList 插入。调用方（批更新）已把
+    // 整批包在事务里，这里直接用同一个连接句柄，失败由外层整体回滚。
     let old_links = link_model::Entity::find_safety()
         .filter(link_model::Column::ItemId.eq(id))
-        .all(&txn)
+        .all(db)
         .await?;
     for link in old_links {
         let mut lam: link_model::ActiveModel = link.into();
@@ -270,7 +273,7 @@ async fn update_one(
         lam.updater_id = Set(Some(operator_id));
         // 必须走 delete_safety：update_safety 固定 del_flag=NotSet，用它做软删
         // 等于 no-op（旧关联永远不会被清掉）。
-        link_model::Entity::delete_safety(lam)?.exec(&txn).await?;
+        link_model::Entity::delete_safety(lam)?.exec(db).await?;
     }
     for t in &p.type_id_list {
         let now = chrono::Utc::now().naive_utc();
@@ -287,9 +290,8 @@ async fn update_one(
             type_id: Set(*t),
             item_id: Set(id),
         };
-        active.insert(&txn).await?;
+        active.insert(db).await?;
     }
-    txn.commit().await?;
     Ok(())
 }
 
@@ -447,12 +449,14 @@ pub async fn do_join_type(
             return Err(DomainError::Business("物品ID存在错误".into()).into());
         }
     }
+    // Java `joinItemsInType` 是 `@Transactional`：整批 link 插入要么全成、要么全回滚。
+    let txn = pg.begin().await?;
     for item_id in payload {
         // 该 item 已存在此 type 的 link 则跳过（追加语义，不再覆盖其他类型关联）
         let ex = link_model::Entity::find_safety()
             .filter(link_model::Column::ItemId.eq(item_id))
             .filter(link_model::Column::TypeId.eq(type_id))
-            .one(pg)
+            .one(&txn)
             .await?;
         if ex.is_some() {
             continue;
@@ -471,8 +475,9 @@ pub async fn do_join_type(
             type_id: Set(type_id),
             item_id: Set(item_id),
         };
-        active.insert(pg).await?;
+        active.insert(&txn).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -543,12 +548,15 @@ pub async fn do_delete(
         return Err(DomainError::Business("不允许删除公共物品".into()).into());
     }
 
+    // Java `deleteItem` 是 `@Transactional`：历史行、物品软删与两类关联清理一起
+    // 提交或回滚，不留「物品已删、关联还在」的半成品。
+    let txn = pg.begin().await?;
     // 历史（Java deleteItem.saveHistoryItem(DELETE)）：记录**删除前**状态。
     {
-        let type_map = type_id_map(pg).await?;
+        let type_map = type_id_map(&txn).await?;
         let content = item_history_content(&item, &type_map);
         super::history::record(
-            pg,
+            &txn,
             _utils::types::HistoryOperationType::Item,
             _utils::types::HistoryEditType::Deleted,
             id,
@@ -561,7 +569,7 @@ pub async fn do_delete(
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    item_model::Entity::delete_safety(am)?.exec(pg).await?;
+    item_model::Entity::delete_safety(am)?.exec(&txn).await?;
 
     // 清理 item_type_link 关联（软删）
     link_model::Entity::update_many()
@@ -570,7 +578,7 @@ pub async fn do_delete(
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(link_model::Column::ItemId.eq(id))
-        .exec(pg)
+        .exec(&txn)
         .await?;
 
     // Java ItemService：同步清理 marker_item_link（Java 为物理删除，此处软删）
@@ -580,8 +588,9 @@ pub async fn do_delete(
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(marker_link_model::Column::ItemId.eq(id))
-        .exec(pg)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
 
     // Java ItemController：删除成功后同时清 item 缓存与 marker 缓存
     super::binary_doc::invalidate_doc_cache(db).await;
@@ -620,11 +629,11 @@ pub async fn do_copy_to_area(
 
     auth.require_non_anonymous()?;
     let mut new_ids = Vec::with_capacity(payload.len());
+    // Java `copyItemToArea` 是 `@Transactional`：整批复制（物品行 + 类型关联）要么
+    // 全成、要么全回滚。
+    let txn = db.pg_conn.begin().await?;
     for id in payload {
-        if let Some(item) = item_model::Entity::find_safety_by_id(id)
-            .one(&db.pg_conn)
-            .await?
-        {
+        if let Some(item) = item_model::Entity::find_safety_by_id(id).one(&txn).await? {
             let mut am: item_model::ActiveModel = item.into();
             // 复制为新行：IDENTITY 列走自增（显式 Set(0) 会在第二次复制时撞主键）
             am.id = NotSet;
@@ -637,12 +646,12 @@ pub async fn do_copy_to_area(
             am.version = Set(0);
             am.creator_id = Set(Some(auth.info.id));
             am.updater_id = Set(Some(auth.info.id));
-            let res = am.insert(&db.pg_conn).await?;
+            let res = am.insert(&txn).await?;
             let new_id = res.id;
             // 复制类型关联
             let links = link_model::Entity::find_safety()
                 .filter(link_model::Column::ItemId.eq(id))
-                .all(&db.pg_conn)
+                .all(&txn)
                 .await?;
             for l in links {
                 let active = link_model::ActiveModel {
@@ -658,11 +667,12 @@ pub async fn do_copy_to_area(
                     type_id: Set(l.type_id),
                     item_id: Set(new_id),
                 };
-                active.insert(&db.pg_conn).await?;
+                active.insert(&txn).await?;
             }
             new_ids.push(new_id);
         }
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -764,8 +774,8 @@ pub async fn do_add(
 /// 前端以 `iconTag`（tag 表标签名）而非 `iconId` 提交图标：
 /// iconId 为 0 且提供了 iconTag 时，按 tag 名查 tag 表得到 icon_id；
 /// 查不到则回退 0（不强制失败，保持与旧行为一致）。
-async fn resolve_icon_id(
-    db: &sea_orm::DatabaseConnection,
+async fn resolve_icon_id<C: sea_orm::ConnectionTrait>(
+    db: &C,
     icon_id: i64,
     icon_tag: Option<&str>,
 ) -> Result<i64> {

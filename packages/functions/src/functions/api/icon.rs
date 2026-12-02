@@ -309,9 +309,9 @@ pub async fn do_delete(
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    icon_model::Entity::delete_safety(am)?
-        .exec(&db.pg_conn)
-        .await?;
+    // Java `deleteIcon` 是 `@Transactional`：图标行与 icon_type_link 关联一起软删。
+    let txn = db.pg_conn.begin().await?;
+    icon_model::Entity::delete_safety(am)?.exec(&txn).await?;
     // Java deleteIcon：同步删除 icon_type_link，避免悬空关联
     _database::models::icon::icon_type_link::Entity::update_many()
         .col_expr(
@@ -319,8 +319,9 @@ pub async fn do_delete(
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(_database::models::icon::icon_type_link::Column::IconId.eq(id))
-        .exec(&db.pg_conn)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -397,8 +398,8 @@ fn icon_to_vo(
 }
 
 /// tag 名 -> icon_id 映射（前端 iconTag → 图标 ID，取第一条匹配）。
-pub(crate) async fn icon_id_by_tag(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn icon_id_by_tag<C: sea_orm::ConnectionTrait>(
+    db: &C,
     tag: &str,
 ) -> Result<Option<i64>> {
     use _database::models::tag::tag as tag_model;

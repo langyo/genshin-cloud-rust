@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QueryOrder, QuerySelect,
+    QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -141,19 +141,26 @@ pub async fn do_add(
         special_flag: Set(payload.special_flag.unwrap_or(0)),
     };
 
-    let res = active.insert(db).await?;
-    // Java createArea：把公共物品（`item_area_public` 标记的 item）复制进新地区。
-    copy_public_items_into_area(db, auth.info.id, res.id).await?;
-    // Java createArea：父级（>0）因新增子级不再是末端。
-    set_parent_is_final(db, parent_id, false).await?;
+    let res = {
+        // Java `createArea` 是 `@Transactional`：地区行、公共物品复制与父级末端标志
+        // 一起提交或一起回滚。
+        let txn = db.begin().await?;
+        let res = active.insert(&txn).await?;
+        // Java createArea：把公共物品（`item_area_public` 标记的 item）复制进新地区。
+        copy_public_items_into_area(&txn, auth.info.id, res.id).await?;
+        // Java createArea：父级（>0）因新增子级不再是末端。
+        set_parent_is_final(&txn, parent_id, false).await?;
+        txn.commit().await?;
+        res
+    };
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
 /// Java `createArea` 的「插入公共物品」：`item_area_public` 标记的每个未删除
 /// 物品在新地区复制一行，审计字段记为本次操作（与 `copy` 端点同口径）。
 /// 与 Java 一致，只复制物品行本身，不复制类型关联。
-async fn copy_public_items_into_area(
-    db: &sea_orm::DatabaseConnection,
+async fn copy_public_items_into_area<C: sea_orm::ConnectionTrait + Send + Sync>(
+    db: &C,
     operator_id: i64,
     area_id: i64,
 ) -> Result<()> {
@@ -213,6 +220,9 @@ pub async fn do_update(
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
 
+    // Java `updateArea` 是 `@Transactional`：新旧父级的末端标志、本地区行（含
+    // 乐观锁拒绝）要么一起生效、要么一起回滚，不能出现「父级标志已改、地区没挪」。
+    let txn = db.begin().await?;
     // Java updateArea：父级变化时，新父级不再是末端；旧父级按**修改前**的
     // 子级数量重算（recalculateAreaIsFinal(parentId, beforeModify = true)）：
     // 此刻本地区还挂在旧父级下，所以「修改前只剩这一个子级」才会在挪走后
@@ -220,9 +230,9 @@ pub async fn do_update(
     // 挪走之前，唯一的子级被挪走后旧父级永远不会恢复成末端。
     let old_parent_id = item.parent_id;
     if old_parent_id != parent_id {
-        set_parent_is_final(db, parent_id, false).await?;
-        let old_parent_becomes_leaf = child_count(db, old_parent_id).await? == 1;
-        set_parent_is_final(db, old_parent_id, old_parent_becomes_leaf).await?;
+        set_parent_is_final(&txn, parent_id, false).await?;
+        let old_parent_becomes_leaf = child_count(&txn, old_parent_id).await? == 1;
+        set_parent_is_final(&txn, old_parent_id, old_parent_becomes_leaf).await?;
     }
 
     let mut am: area_model::ActiveModel = item.into();
@@ -234,12 +244,12 @@ pub async fn do_update(
     // Java `BeanUtils.copyNotNull(dto, entity)`：请求里缺省 / null 的字段保持
     // 库中原值（不会被默认值 0 覆盖）；iconId 仅在显式提交时解析落库。
     if let Some(icon_id) = payload.icon_id {
-        am.icon_id = Set(resolve_icon_id(db, icon_id, payload.icon_tag.as_deref()).await?);
+        am.icon_id = Set(resolve_icon_id(&txn, icon_id, payload.icon_tag.as_deref()).await?);
     }
     am.parent_id = Set(parent_id);
     // Java updateAreaIsFinal(area)：本地区是否末端按子级数量重算，
     // 客户端传入的 isFinal 被忽略。
-    am.is_final = Set(is_leaf(db, id).await?);
+    am.is_final = Set(is_leaf(&txn, id).await?);
     if let Some(hidden_flag) = payload.hidden_flag {
         am.hidden_flag = Set(hidden_flag);
     }
@@ -250,12 +260,13 @@ pub async fn do_update(
         am.special_flag = Set(special_flag);
     }
 
-    area_model::Entity::update_safety_strict(am, db).await?;
+    area_model::Entity::update_safety_strict(am, &txn).await?;
+    txn.commit().await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
 /// 地区的未删除子级数量。
-async fn child_count(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<u64> {
+async fn child_count<C: sea_orm::ConnectionTrait>(db: &C, area_id: i64) -> Result<u64> {
     area_model::Entity::find_safety()
         .filter(area_model::Column::ParentId.eq(area_id))
         .count(db)
@@ -264,15 +275,15 @@ async fn child_count(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<u
 }
 
 /// 该地区是否为末端（无未删除子级）。Java updateAreaIsFinal(area) 的判定。
-async fn is_leaf(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<bool> {
+async fn is_leaf<C: sea_orm::ConnectionTrait>(db: &C, area_id: i64) -> Result<bool> {
     Ok(child_count(db, area_id).await? == 0)
 }
 
 /// Java updateAreaIsFinal(parentId, isFinal)：直接设置地区（父级）的末端标志。
 /// parentId <= 0（如根级 -1）表示无父级，跳过。
 /// 实现统一见 super::set_derived_is_final。
-async fn set_parent_is_final(
-    db: &sea_orm::DatabaseConnection,
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
     parent_id: i64,
     is_final: bool,
 ) -> Result<()> {
@@ -290,7 +301,7 @@ async fn set_parent_is_final(
 }
 
 /// Java recalculateAreaIsFinal：按剩余非删除子级数量重算末端标志。
-async fn recalc_is_final(db: &sea_orm::DatabaseConnection, area_id: i64) -> Result<()> {
+async fn recalc_is_final<C: sea_orm::ConnectionTrait>(db: &C, area_id: i64) -> Result<()> {
     set_parent_is_final(db, area_id, is_leaf(db, area_id).await?).await
 }
 
@@ -532,8 +543,8 @@ async fn delete_marker_and_item_in_area(
 /// 前端以 `iconTag`（tag 表标签名）而非 `iconId` 提交图标：
 /// iconId 为 0 且提供了 iconTag 时，按 tag 名查 tag 表得到 icon_id；
 /// 查不到则回退 0（不强制失败，保持与旧行为一致）。
-async fn resolve_icon_id(
-    db: &sea_orm::DatabaseConnection,
+async fn resolve_icon_id<C: sea_orm::ConnectionTrait>(
+    db: &C,
     icon_id: i64,
     icon_tag: Option<&str>,
 ) -> Result<i64> {

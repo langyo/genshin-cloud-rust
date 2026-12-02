@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ExprTrait, QueryFilter, QuerySelect,
+    ExprTrait, QueryFilter, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -26,7 +26,7 @@ use _utils::{
 
 /// 重算某类型的 `is_final`：无未删除子级 → true（末端），有子级 → false。
 /// 仅在实际值变化时写库。type_id <= 0（根占位）直接跳过。
-async fn refresh_is_final(db: &sea_orm::DatabaseConnection, type_id: i64) -> Result<()> {
+async fn refresh_is_final<C: sea_orm::ConnectionTrait>(db: &C, type_id: i64) -> Result<()> {
     if type_id <= 0 {
         return Ok(());
     }
@@ -70,10 +70,13 @@ pub async fn do_update(
         return Ok(CommonResponse::new(Ok(false)));
     };
 
+    // Java `updateItemType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
+    // 提交或回滚（乐观锁拒绝时不能留下父级标志已改的中间态）。
+    let txn = db.pg_conn.begin().await?;
     // 父级变化时联动新旧父级的末端标志（Java updateItemTypeIsFinal 语义）
     if item.parent_id != payload.parent_id {
-        set_parent_is_final(&db.pg_conn, payload.parent_id, false).await;
-        recalc_parent_is_final(&db.pg_conn, item.parent_id, true).await;
+        set_parent_is_final(&txn, payload.parent_id, false).await;
+        recalc_parent_is_final(&txn, item.parent_id, true).await;
     }
 
     let mut am: item_type_model::ActiveModel = item.into();
@@ -81,8 +84,7 @@ pub async fn do_update(
     am.updater_id = Set(Some(auth.info.id));
 
     // icon_tag -> icon_id
-    am.icon_id =
-        Set(resolve_icon_id(&db.pg_conn, payload.icon_id, payload.icon_tag.as_deref()).await?);
+    am.icon_id = Set(resolve_icon_id(&txn, payload.icon_id, payload.icon_tag.as_deref()).await?);
 
     if let Some(name) = payload.name {
         am.name = Set(name);
@@ -92,7 +94,7 @@ pub async fn do_update(
     // Java updateItemTypeIsFinal(entity)：无子级才是末端（请求值被重算覆盖）
     let children = item_type_model::Entity::find_safety()
         .filter(item_type_model::Column::ParentId.eq(payload.id))
-        .count(&db.pg_conn)
+        .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
     am.hidden_flag = Set(payload.hidden_flag);
@@ -100,7 +102,8 @@ pub async fn do_update(
         am.sort_index = Set(si.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
     }
 
-    item_type_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
+    item_type_model::Entity::update_safety_strict(am, &txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -142,12 +145,15 @@ pub async fn do_move_to_target(
     {
         return Err(DomainError::Business(format!("ItemType not found: {target_type_id}")).into());
     }
+    // Java `moveItemType` 是 `@Transactional`：整批移动加上目标 / 原父级的末端
+    // 重算一起提交，中途失败不会留下一半类型已挪走、标志未更新的状态。
+    let txn = pg.begin().await?;
     // 记录被移动类型的原父级，移动后重算 is_final。
     // Java selectList(in ids)：集合中不存在的类型静默跳过。
     let mut old_parents: Vec<i64> = Vec::new();
     for type_id in payload {
         let Some(item) = item_type_model::Entity::find_safety_by_id(type_id)
-            .one(pg)
+            .one(&txn)
             .await?
         else {
             continue;
@@ -158,13 +164,14 @@ pub async fn do_move_to_target(
             am.parent_id = Set(target_type_id);
             // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
             am.updater_id = Set(Some(auth.info.id));
-            item_type_model::Entity::update_safety_strict(am, pg).await?;
+            item_type_model::Entity::update_safety_strict(am, &txn).await?;
         }
     }
-    refresh_is_final(pg, target_type_id).await?;
+    refresh_is_final(&txn, target_type_id).await?;
     for p in old_parents {
-        refresh_is_final(pg, p).await?;
+        refresh_is_final(&txn, p).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -177,7 +184,7 @@ pub async fn do_move_to_target(
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateItemTypeIsFinal）。
 /// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
 /// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, is_final: bool) {
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
     let _ = super::set_derived_is_final(
         db,
         item_type_model::Entity,
@@ -192,8 +199,8 @@ async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, i
 }
 
 /// 父级 isFinal 重算（Java recalculateItemTypeIsFinal）。
-async fn recalc_parent_is_final(
-    db: &sea_orm::DatabaseConnection,
+async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
     parent_id: i64,
     before_modify: bool,
 ) {
@@ -380,6 +387,9 @@ pub async fn do_delete(
         }
     }
 
+    // Java `deleteItemType` 是 `@Transactional`：子树软删、类型关联清理与父级
+    // is_final 重算一起提交或一起回滚，不能留下「父级已删、后代还在」的半棵树。
+    let txn = pg.begin().await?;
     // 软删自身与所有后代
     for tid in &to_delete {
         if let Some(model) = all.iter().find(|t| t.id == *tid) {
@@ -387,7 +397,9 @@ pub async fn do_delete(
             am.del_flag = Set(true);
             // 审计字段：软删也是修改，设置 update 组
             am.updater_id = Set(Some(auth.info.id));
-            item_type_model::Entity::delete_safety(am)?.exec(pg).await?;
+            item_type_model::Entity::delete_safety(am)?
+                .exec(&txn)
+                .await?;
         }
     }
 
@@ -398,11 +410,12 @@ pub async fn do_delete(
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(link_model::Column::TypeId.is_in(to_delete.iter().copied()))
-        .exec(pg)
+        .exec(&txn)
         .await?;
 
     // is_final 重算：被删类型的父级若再无子级，恢复为末端类型
-    refresh_is_final(pg, root_parent_id).await?;
+    refresh_is_final(&txn, root_parent_id).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -456,9 +469,12 @@ pub async fn do_add(
         sort_index: Set(sort_index),
     };
 
-    let res = active.insert(&db.pg_conn).await?;
+    // Java `addItemType` 是 `@Transactional`：类型行与父级末端标志一起提交。
+    let txn = db.pg_conn.begin().await?;
+    let res = active.insert(&txn).await?;
     // 父级新增子级后不再是末端类型
-    refresh_is_final(&db.pg_conn, payload.parent_id).await?;
+    refresh_is_final(&txn, payload.parent_id).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -471,8 +487,8 @@ pub async fn do_add(
 /// 前端以 `iconTag`（tag 表标签名）而非 `iconId` 提交图标：
 /// iconId 为 0 且提供了 iconTag 时，按 tag 名查 tag 表得到 icon_id；
 /// 查不到则回退 0（不强制失败，保持与旧行为一致）。
-async fn resolve_icon_id(
-    db: &sea_orm::DatabaseConnection,
+async fn resolve_icon_id<C: sea_orm::ConnectionTrait>(
+    db: &C,
     icon_id: i64,
     icon_tag: Option<&str>,
 ) -> Result<i64> {

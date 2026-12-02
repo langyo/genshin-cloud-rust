@@ -294,10 +294,15 @@ pub async fn do_tweak(
     let pg = &db.pg_conn;
 
     let mut touched_ids: Vec<i64> = Vec::new();
+    // Java 的单个 `TweakVo.markerIds` 批次是一个 `@Transactional`：批里任一 marker
+    // 被拒（可见性 / 越权设置内容等级 / 乐观锁 / 外键）时整批回滚，不留「前几个
+    // 点位已改、history 已写」的中间态。多个 `TweakVo` 之间仍是各自独立的事务
+    // （Java `tweakMultiMarkers` 逐个调用 `tweakMarkers`）。
     for payload in payloads {
+        let txn = pg.begin().await?;
         for marker_id in payload.marker_ids.iter() {
             let m = marker_model::Entity::find_safety_by_id(*marker_id)
-                .one(pg)
+                .one(&txn)
                 .await?;
             if m.is_none() {
                 // 跳过缺失的标记
@@ -310,10 +315,6 @@ pub async fn do_tweak(
             if !allowed_flags.contains(&(m.hidden_flag as i32)) {
                 return Err(DomainError::Business("无权操作该点位".into()).into());
             }
-            // Java tweakMarkers 带 @Transactional：history 行、物品关联调整与
-            // 点位行同一事务，中途被拒（如无权设置的内容等级）时不留下孤儿
-            // history。
-            let txn = pg.begin().await?;
             // 历史（Java tweakMarkers.saveHistory(TWEAK)）：记录**改写前**原值。
             {
                 let ids = [*marker_id];
@@ -443,9 +444,9 @@ pub async fn do_tweak(
             // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
             am.updater_id = Set(Some(auth.info.id));
             marker_model::Entity::update_safety_strict(am, &txn).await?;
-            txn.commit().await?;
             touched_ids.push(*marker_id);
         }
+        txn.commit().await?;
     }
     // 返回被修改 marker 的 VO 列表
     if touched_ids.is_empty() {
