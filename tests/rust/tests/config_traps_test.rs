@@ -18,6 +18,7 @@ use axum::{
     extract::FromRequestParts,
     http::{Request, StatusCode},
 };
+use redis::AsyncCommands;
 use sea_orm::{DatabaseBackend, MockDatabase};
 use tower::ServiceExt;
 
@@ -330,4 +331,101 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
         assert_eq!(vo.id, 42);
         assert_eq!(claims.sub, 42);
     }
+}
+
+/// 真库 + 真 Redis 端到端校验（由 `GCS_TEST_DB=1` 门控；不建表、不删表，仅读写单个
+/// 唯一 UUIDv7 Redis 键并在结束时清理）：
+/// 1) Redis 可达且键不存在 → `Token revoked`；
+/// 2) 写入会话键后 → 解析成功；
+/// 3) 删除会话键后 → 再次拒绝；
+/// 4) 同一 `pg_conn` 去掉 `redis_conn`（`None`）且 `REDIS_REQUIRED=true` → fail-closed。
+#[tokio::test]
+async fn oauth_parse_token_live_redis_required_db() {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        return;
+    }
+    let _lock = REDIS_REQUIRED_LOCK.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // SAFETY: 单二进制测试，仅设置固定测试密钥（与其它用例同值）。
+    unsafe {
+        std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
+    }
+    let _guard = EnvGuard::set("REDIS_REQUIRED", Some("true"));
+
+    let db = _database::connect_db_map()
+        .await
+        .expect("GCS_TEST_DB=1: connect_db_map must succeed (use DB_HOST=127.0.0.1 REDIS_HOST=127.0.0.1 on Windows)");
+    let redis_client = db
+        .redis_conn
+        .as_ref()
+        .expect("GCS_TEST_DB=1: redis_conn must be present");
+    let mut redis_conn = redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to live Redis");
+    let pong: String = redis::cmd("PING")
+        .query_async(&mut redis_conn)
+        .await
+        .expect("live Redis PING");
+    assert_eq!(pong, "PONG");
+
+    let jti = uuid::Uuid::now_v7();
+    let key = format!("jwt:access:0:{jti}");
+    let token = generate_token(
+        chrono::Utc::now(),
+        0,
+        jti,
+        "access",
+        chrono::Duration::hours(1),
+    )
+    .await
+    .expect("generate access token");
+
+    // 1) 键不存在 → Token revoked
+    let err = oauth_parse_token(&db, token.clone())
+        .await
+        .expect_err("absent Redis session key must be rejected as revoked");
+    assert!(
+        err.to_string().contains("Token revoked"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2) 写入会话键 → 命中缓存，放行
+    let _: () = redis_conn
+        .set_ex(&key, r#"{"anon":true}"#, 60)
+        .await
+        .expect("seed Redis session key");
+    let (vo, claims) = oauth_parse_token(&db, token.clone())
+        .await
+        .expect("present Redis session key must succeed under REDIS_REQUIRED=true");
+    assert_eq!(vo.id, 0);
+    assert_eq!(claims.jti, jti);
+
+    // 3) 删除会话键 → 立即吊销
+    let _: usize = redis_conn
+        .del(&key)
+        .await
+        .expect("delete Redis session key");
+    let err = oauth_parse_token(&db, token.clone())
+        .await
+        .expect_err("deleted Redis session key must be rejected as revoked");
+    assert!(
+        err.to_string().contains("Token revoked"),
+        "unexpected error: {err:#}"
+    );
+
+    // 4) 去掉 redis_conn（模拟启动期 Redis 不可用）→ REDIS_REQUIRED=true 下 fail-closed
+    let no_redis_db = _database::DatabaseConnectionMap {
+        pg_conn: db.pg_conn.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let err = oauth_parse_token(&no_redis_db, token)
+        .await
+        .expect_err("redis_conn=None with REDIS_REQUIRED=true must fail closed");
+    assert!(
+        err.to_string()
+            .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+        "unexpected error: {err:#}"
+    );
 }
