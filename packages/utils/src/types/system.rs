@@ -23,19 +23,6 @@ pub enum SystemActionLogAction {
 /// `{"accessPaths":[{policy, passed}]}`（`AccessPathVo` 两个字段），本仓库写
 /// 登录日志时沿用该形态，见 `functions/system/oauth.rs` 的 `record_login_log`。
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccessPolicyItem {
-    pub passed: bool,
-    pub policy: AccessPolicyItemEnum,
-}
-
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
-pub struct SysActionLogExtra {
-    pub access_paths: Vec<AccessPolicyItem>,
-}
-
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct AccessPolicyList(pub Vec<AccessPolicyItemEnum>);
 

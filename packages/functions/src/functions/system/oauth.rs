@@ -589,7 +589,12 @@ async fn record_login_log(
         // 列是自由字符串（Java `String action`）；本仓库只写 "LOGIN"。
         action: Set(SystemActionLogAction::Login.to_value()),
         is_error: Set(is_error),
-        extra_data: Set(Some(Default::default())),
+        // Java 登录日志的 extraData 形态：`{"accessPaths":[{policy, passed}]}`
+        //（AccessPathVo 的两个字段，SysUserDeviceService.java:113-120 追加策略
+        // 判定、AuthorizationServerConfiguration.java:81-84 写入）。本仓库未
+        // 实装设备风控策略链，恒为空列表；extraData 本身可容纳任意 JSON 对象
+        //（Java `Map<String, Object>`，缺省 `{}`）。
+        extra_data: Set(Some(serde_json::json!({"accessPaths": []}))),
     }
     .insert(&db.pg_conn)
     .await
