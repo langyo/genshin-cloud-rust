@@ -389,6 +389,11 @@ async fn area_and_item_doc_business_assertions() {
     )
     .await
     .expect("recreate area + item + marker + punctuate tables");
+    // The tables were just rebuilt, so any archive page set left in Redis by an
+    // earlier run (a persistent local Redis keeps `binmd5:result:*` for an hour)
+    // describes data that no longer exists. Bump the epoch once here so the
+    // first md5 assertion below computes from this run's fixtures.
+    binary_doc::invalidate_all(map).await;
 
     // ── Seed one area + two items (different hidden_flag → 2 MD5 groups) ─────
     let now = chrono::Utc::now().naive_utc();
@@ -1080,7 +1085,7 @@ async fn area_and_item_doc_business_assertions() {
         auth.clone(),
         Some(start_ms),
         Some(end_ms),
-        Some("map".into()),
+        Some("PUNCTUATE".into()),
         Some("DAY"),
     )
     .await
@@ -1122,7 +1127,7 @@ async fn area_and_item_doc_business_assertions() {
         auth.clone(),
         Some(start_ms),
         Some(end_ms),
-        Some("map".into()),
+        Some("PUNCTUATE".into()),
         Some("DAY"),
     )
     .await
@@ -1140,9 +1145,10 @@ async fn area_and_item_doc_business_assertions() {
         "score read back from content"
     );
 
-    // ── Java-form score_stat content ({chars:{...},fields:{...}}, camelCase)
-    //    must be merged verbatim by do_get_score_data alongside the simplified
-    //    `{type,count,fieldWeight}` rows do_generate_score writes. ───────────
+    // ── Java-written score_stat rows must be merged verbatim by
+    //    do_get_score_data. Java only ever reads and writes scope PUNCTUATE
+    //    (`ScoreGenerateService.java:36`, `ScoreDataService.java:34`), so the
+    //    Java-shaped row is seeded under that scope.
     // Audit sample: `{"chars":{"markerTitle":0,"content":5},
     // "fields":{"updaterId":1,"updateTime":1,"content":1}}` (Java-written row).
     let java_user: i64 = 78;
@@ -1154,7 +1160,7 @@ async fn area_and_item_doc_business_assertions() {
         creator_id: Set(Some(java_user)),
         updater_id: Set(None),
         del_flag: Set(false),
-        scope: Set("map".into()),
+        scope: Set("PUNCTUATE".into()),
         span: Set("DAY".into()),
         span_start_time: Set(now_naive - chrono::Duration::days(1)),
         span_end_time: Set(now_naive + chrono::Duration::days(1)),
@@ -1173,7 +1179,7 @@ async fn area_and_item_doc_business_assertions() {
         auth.clone(),
         Some(start_ms),
         Some(end_ms),
-        Some("map".into()),
+        Some("PUNCTUATE".into()),
         Some("DAY"),
     )
     .await
@@ -1182,13 +1188,27 @@ async fn area_and_item_doc_business_assertions() {
     .expect("get score data ok (java-form)");
     let samples = data.as_array().expect("samples array");
     assert!(!samples.is_empty(), "score rows returned");
-    let any = samples[0]["data"].as_object().expect("data map");
-    assert!(
-        any.contains_key("chars") || any.contains_key("fields"),
-        "score data carries chars/fields maps"
+    let java_sample = samples
+        .iter()
+        .find(|s| s["userId"].as_i64() == Some(java_user))
+        .expect("java-written row is returned under scope PUNCTUATE");
+    assert_eq!(
+        java_sample["data"]["chars"]["content"], 5,
+        "java-form chars are merged verbatim"
     );
-    // Per-user rows are merged by do_get_score_data; the exact row set
-    // depends on the generate/query time windows, so only shape is asserted above.
+    assert_eq!(
+        java_sample["data"]["fields"]["updaterId"], 1,
+        "java-form fields are merged verbatim"
+    );
+    assert_eq!(java_sample["scope"], "PUNCTUATE");
+    assert_eq!(java_sample["span"], "DAY");
+    // The generated row from the previous assertion is merged as well.
+    assert!(
+        samples
+            .iter()
+            .any(|s| s["userId"].as_i64() == Some(score_uid)),
+        "generated row is returned alongside the java-written one"
+    );
 
     // ── item_common: the add/delete/list pipeline operates on the
     //    item_area_public link table (Java parity), NOT on the item table ──
@@ -1504,7 +1524,9 @@ async fn area_and_item_doc_business_assertions() {
         .expect("access token parses to a user VO");
     assert_eq!(issue_vo.id, uid_issue);
 
-    // Redis session keys (skipped without a reachable Redis — CI has none).
+    // Redis session keys. Under GCS_TEST_REDIS the shared connection helper
+    // panics when Redis is unreachable, so this branch is exercised in CI's DB
+    // integration job; the else branch only runs in an ungated local run.
     if let Some(mut r) = oauth_redis_conn().await {
         let access_key = format!("jwt:access:{}:{}", uid_issue, issue.jti);
         let refresh_key = format!("jwt:refresh:{}:{}", uid_issue, issue_refresh_claims.jti);
@@ -2422,7 +2444,15 @@ async fn area_and_item_doc_business_assertions() {
     );
 
     // 3. score scope 校验 + 6 字段 SysUserSmallVo（含已软删用户）断言
-    let day_ms = now.and_utc().timestamp_millis() as f64;
+    // 查询窗口与夹具都钉在固定的历史日（2026-06-15，+08:00 日历日），不依赖
+    // 运行时刻：若用 now-1h 之类的相对时间，在本地时间 00:00–01:00 之间运行
+    // 时夹具会落到前一天的桶里，被窗口过滤掉。
+    use chrono::TimeZone;
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let day_ms = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis() as f64;
     score_fns::do_generate_score(
         map,
         stub_auth(),
@@ -2471,9 +2501,16 @@ async fn area_and_item_doc_business_assertions() {
             .expect("seed score user");
     }
 
-    // 写入 3 条 score_stat（活跃用户 901、已软删用户 902、不存在用户 999）
-    let span_start = now - chrono::Duration::hours(1);
-    let span_end = now + chrono::Duration::hours(1);
+    // 写入 3 条 score_stat（活跃用户 901、已软删用户 902、不存在用户 999）。
+    // 桶边界与 Java 一致：该日的 00:00:00 与 23:59:59（+08:00），存为 UTC。
+    let span_start = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 0, 0, 0)
+        .unwrap()
+        .naive_utc();
+    let span_end = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 23, 59, 59)
+        .unwrap()
+        .naive_utc();
     for uid in [901i64, 902i64, 999i64] {
         let am = score_stat_model::ActiveModel {
             id: NotSet,
