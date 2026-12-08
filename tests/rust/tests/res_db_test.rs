@@ -1,10 +1,13 @@
 //! MinIO-backed res-upload test (PLAN.md M3 / F15).
 //!
-//! Same `GCS_TEST_DB` gate as the other DB tests; additionally requires a
-//! reachable MinIO (`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` set, instance up
-//! via `tests/docker/docker-compose.e2e.yml`). Skips (with a notice) when
-//! either is missing — CI's `integration` job only provisions Postgres, so
-//! this test only runs locally / on MinIO-enabled setups.
+//! Gated on `GCS_TEST_DB`: when unset, skips cleanly so `cargo test --workspace`
+//! stays green without Postgres/MinIO. When `GCS_TEST_DB` is set, both Postgres
+//! and a reachable MinIO (`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` /
+//! `MINIO_BASE_URL`, e.g. via `tests/docker/docker-compose.e2e.yml`) are
+//! required — missing or unreachable Postgres/MinIO fails closed (panics). CI's
+//! `DB integration` job provisions only Postgres + Redis (no MinIO) and
+//! excludes `--test res_db`; run this binary locally against the full compose
+//! stack.
 //!
 //! Verifies `do_upload_image` stores the bytes in the `images` bucket and
 //! returns a public URL, then round-trips the object back out of MinIO and
@@ -47,20 +50,18 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     Some(arc)
 }
 
-/// Skip when Postgres+MinIO are not configured (mirrors `api_db_test::map`).
-/// 返回自持映射与其中的 MinIO 客户端（配置缺失时打印跳过说明）。
+/// 返回自持映射与其中的 MinIO 客户端；`GCS_TEST_DB` 已设置但 MinIO 未配置或不可达时
+/// 直接 panic（fail-closed），不再静默跳过。
 async fn minio() -> Option<(
     &'static DatabaseConnectionMap,
     &'static minio::s3::MinioClient,
 )> {
     let map = map().await?;
-    let Some(client) = map.minio_conn.as_ref() else {
-        eprintln!(
-            "skipped: MinIO is not configured (set MINIO_ACCESS_KEY / MINIO_SECRET_KEY / \
-             MINIO_BASE_URL and start the service)"
-        );
-        return None;
-    };
+    let client = map.minio_conn.as_ref().expect(
+        "GCS_TEST_DB is set, but MinIO is not configured or unreachable — \
+         start the full e2e compose stack (tests/docker/docker-compose.e2e.yml) with \
+         MINIO_ACCESS_KEY / MINIO_SECRET_KEY / MINIO_BASE_URL, or unset GCS_TEST_DB to skip",
+    );
     Some((map, client))
 }
 
