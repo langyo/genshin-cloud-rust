@@ -112,7 +112,7 @@ async fn item_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
                 let vos: Vec<_> = group_items
                     .iter()
                     .map(|m| {
-                        // Java `ItemDaoImpl.getItemVoGroups:424-437`:
+                        // Java `ItemDaoImpl.getItemVoGroups:412-437`:
                         // 1. countSplit 先把「可被本组 flag 覆盖」的子项归并到 flag，再按 flag 升序；
                         // 2. count 只累加「可被本组 flag 覆盖」的子项（对 NORMAL 组即只计 NORMAL 桶）；
                         // 3. typeIdList 按 typeId 升序。
@@ -369,7 +369,7 @@ mod tests {
     }
 
     /// countSplit 归并：可被组 flag 覆盖的子项并入组 flag，其余保留，
-    /// 输出按 flag 升序；count = 归并后求和。
+    /// 输出按 flag 升序；count 只累加可被组 flag 覆盖的桶（Java :424-429）。
     #[test]
     fn count_split_merges_overridable_buckets() {
         let mut split = std::collections::HashMap::new();

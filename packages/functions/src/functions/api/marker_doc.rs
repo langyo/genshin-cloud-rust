@@ -398,11 +398,13 @@ pub async fn diff_snapshot_bytes(
 
     // 连线组表远小于点位表：三列全量顺序扫描一次，比按点位 id 分块
     // OR-IN（又一轮 ⌈N/1000⌉ 次往返）便宜，再在内存里过滤可见集。
+    // 按主键升序：「命中多组时取第一条」才是确定的结果。
     let linkage_pairs: Vec<(i64, i64, String)> = linkage_model::Entity::find_safety()
         .select_only()
         .column(linkage_model::Column::FromId)
         .column(linkage_model::Column::ToId)
         .column(linkage_model::Column::GroupId)
+        .order_by_asc(linkage_model::Column::Id)
         .into_tuple::<(i64, i64, String)>()
         .all(db)
         .await?;

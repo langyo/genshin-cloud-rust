@@ -169,15 +169,17 @@ async fn seed_common_item(
         .last_insert_id)
 }
 
-/// Seed an icon row (used by the icon_doc assertions).
+/// Seed an icon row with an explicit id (used by the icon_doc assertions):
+/// ids can be handed out in an order other than the physical (insertion) one.
 async fn seed_icon(
     db: &sea_orm::DatabaseConnection,
     now: chrono::NaiveDateTime,
     name: &str,
+    id: i64,
 ) -> anyhow::Result<i64> {
     let am = icon_model::ActiveModel {
         version: Set(1),
-        id: NotSet,
+        id: Set(id),
         create_time: Set(now),
         update_time: Set(None),
         creator_id: Set(None),
@@ -188,10 +190,33 @@ async fn seed_icon(
         url: Set(format!("https://example.test/{name}.png")),
         url_variants: Set(None),
     };
-    Ok(icon_model::Entity::insert(am)
-        .exec(db)
-        .await?
-        .last_insert_id)
+    icon_model::Entity::insert(am).exec(db).await?;
+    Ok(id)
+}
+
+/// Seed one icon → type link with an explicit row id.
+async fn seed_icon_type_link(
+    db: &sea_orm::DatabaseConnection,
+    now: chrono::NaiveDateTime,
+    id: i64,
+    icon_id: i64,
+    type_id: i64,
+) -> anyhow::Result<()> {
+    itl_model::Entity::insert(itl_model::ActiveModel {
+        version: Set(1),
+        id: Set(id),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        type_id: Set(type_id),
+        icon_id: Set(icon_id),
+    })
+    .exec(db)
+    .await
+    .map(|_| ())
+    .map_err(Into::into)
 }
 
 async fn seed_user(
@@ -1356,23 +1381,19 @@ async fn area_and_item_doc_business_assertions() {
         first.keys().collect::<Vec<_>>()
     );
 
-    // icon_doc: seed icons + a type link, then all_bin_md5 / all_bin.
-    let icon_1 = seed_icon(db, now, "icon-a").await.expect("seed icon a");
-    let icon_2 = seed_icon(db, now, "icon-b").await.expect("seed icon b");
-    itl_model::Entity::insert(itl_model::ActiveModel {
-        version: Set(1),
-        id: NotSet,
-        create_time: Set(now),
-        update_time: Set(None),
-        creator_id: Set(None),
-        updater_id: Set(None),
-        del_flag: Set(false),
-        type_id: Set(7),
-        icon_id: Set(icon_1),
-    })
-    .exec(db)
-    .await
-    .expect("seed icon type link");
+    // icon_doc: seed icons + type links, then all_bin_md5 / all_bin. Rows are
+    // inserted in an order other than id order (icons 30 then 20; links 30
+    // then 10), so a blob that follows the physical order instead of an
+    // explicit ORDER BY is caught: the md5 must not depend on the physical
+    // layout.
+    let icon_1 = seed_icon(db, now, "icon-a", 30).await.expect("seed icon a");
+    let icon_2 = seed_icon(db, now, "icon-b", 20).await.expect("seed icon b");
+    seed_icon_type_link(db, now, 30, icon_1, 7)
+        .await
+        .expect("seed link 30");
+    seed_icon_type_link(db, now, 10, icon_1, 9)
+        .await
+        .expect("seed link 10");
 
     let icon_md5 = icon_doc::do_all_bin_md5(map, auth.clone(), serde_json::Value::Null)
         .await
@@ -1388,17 +1409,20 @@ async fn area_and_item_doc_business_assertions() {
     std::io::Read::read_to_end(&mut decoder, &mut decoded).expect("gunzip icon blob");
     let icons: Vec<serde_json::Value> = serde_json::from_slice(&decoded).expect("icon json");
     assert_eq!(icons.len(), 2, "both icons in the blob");
-    assert!(
-        icons.iter().any(|i| i["id"] == icon_2),
-        "second icon present in the blob"
+    let icon_ids: Vec<i64> = icons.iter().filter_map(|i| i["id"].as_i64()).collect();
+    assert_eq!(
+        icon_ids,
+        vec![icon_2, icon_1],
+        "icons ascend by id (20 before 30), not by insertion order"
     );
     let with_link = icons
         .iter()
         .find(|i| i["id"] == icon_1)
         .expect("icon 1 present");
     assert_eq!(
-        with_link["typeIdList"][0], 7,
-        "icon carries its typeIdList (camelCase, Java IconVo)"
+        with_link["typeIdList"],
+        serde_json::json!([9, 7]),
+        "icon carries its typeIdList (camelCase, Java IconVo), links by row id          (10 before 30), not by insertion order"
     );
     assert!(
         with_link.get("type_id_list").is_none(),

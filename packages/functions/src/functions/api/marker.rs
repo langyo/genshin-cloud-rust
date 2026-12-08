@@ -71,7 +71,11 @@ pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
                 .await?,
         );
     }
-    let item_ids: Vec<i64> = links.iter().map(|l| l.item_id).collect();
+    // 同一物品被多个点位引用时只查一次：去重 + 升序，`IN` 参数与返回行序
+    // 都确定（结果只按 id 取用，行序不影响输出）。
+    let mut item_ids: Vec<i64> = links.iter().map(|l| l.item_id).collect();
+    item_ids.sort_unstable();
+    item_ids.dedup();
     let mut item_icon_ids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     if !item_ids.is_empty() {
         for chunk in item_ids.chunks(1000) {
@@ -116,6 +120,8 @@ pub(crate) async fn marker_linkage_map<C: sea_orm::ConnectionTrait>(
                         .add(linkage_model::Column::FromId.is_in(chunk))
                         .add(linkage_model::Column::ToId.is_in(chunk)),
                 )
+                // 「命中多组时取第一条」依赖确定的行序：按主键升序。
+                .order_by_asc(linkage_model::Column::Id)
                 .all(db)
                 .await?,
         );

@@ -7,7 +7,7 @@
 //! Cached at the result level, so warm requests perform no database scan.
 
 use anyhow::Result;
-use sea_orm::{ColumnTrait, QueryFilter};
+use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
 
 use _database::{
@@ -60,15 +60,22 @@ pub async fn do_all_bin(db: &DatabaseConnectionMap, _auth: AuthInfo) -> Result<V
 async fn icon_result(db: &DatabaseConnectionMap) -> Result<ResultEntry> {
     let entries = get_result_cached(db, "icon:result".into(), async {
         let db = &db.pg_conn;
-        let icons = icon_model::Entity::find_safety().all(db).await?;
+        // 主键升序：无 ORDER BY 时行序取决于物理布局，同一份数据在不同进程 /
+        // VACUUM 之后可能不同，blob 的 MD5 会无故漂移。
+        let icons = icon_model::Entity::find_safety()
+            .order_by_asc(icon_model::Column::Id)
+            .all(db)
+            .await?;
         let ids: Vec<i64> = icons.iter().map(|i| i.id).collect();
 
-        // typeIdList per icon (Java: `IconTypeLink` by icon_id).
+        // typeIdList per icon (Java: `IconTypeLink` by icon_id)；关联行按主键
+        // （插入顺序）升序，typeIdList 的元素顺序才是确定的。
         let mut type_map: std::collections::BTreeMap<i64, Vec<i64>> =
             std::collections::BTreeMap::new();
         if !ids.is_empty() {
             for link in itl_model::Entity::find_safety()
                 .filter(itl_model::Column::IconId.is_in(ids))
+                .order_by_asc(itl_model::Column::Id)
                 .all(db)
                 .await?
             {

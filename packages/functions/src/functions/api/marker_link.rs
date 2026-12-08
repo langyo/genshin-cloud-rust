@@ -700,9 +700,14 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
 
 /// Java `MarkerLinkageGraphGrouper.groupByTriggers`：起点集合（排序哈希）相同
 /// 的缓存合并为一个。
+///
+/// 输出保持缓存首次出现的顺序（即 `cache_id` 的序号顺序）。不能收进
+/// `HashMap` 再 `into_values()`：其迭代顺序每个进程都不同，会让
+/// `relations[markerId].relationId` 列表与归档 MD5 随重启漂移。
 fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
-    let mut key_map: HashMap<String, String> = HashMap::new();
-    let mut cache_map: HashMap<String, AccCache> = HashMap::new();
+    // 起点集合哈希 → 合并后缓存在 `merged` 里的下标
+    let mut key_map: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<AccCache> = Vec::new();
     for cache in caches {
         let mut from_ids: Vec<i64> = cache
             .links
@@ -720,13 +725,16 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let canonical = key_map
-            .get(&hash)
-            .cloned()
-            .unwrap_or_else(|| cache.cache_id.clone());
-        let entry = cache_map
-            .entry(canonical.clone())
-            .or_insert_with(|| AccCache::new(canonical.clone()));
+        let pos = match key_map.get(&hash) {
+            Some(pos) => *pos,
+            None => {
+                // 首次出现的 cache_id 成为合并后的规范 id
+                merged.push(AccCache::new(cache.cache_id.clone()));
+                key_map.insert(hash, merged.len() - 1);
+                merged.len() - 1
+            },
+        };
+        let entry = &mut merged[pos];
         for link in cache.links {
             if !entry.links.contains(&link) {
                 entry.links.push(link);
@@ -737,9 +745,8 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
                 entry.paths.push(path);
             }
         }
-        key_map.insert(hash, canonical);
     }
-    cache_map.into_values().collect()
+    merged
 }
 
 /// 组装中的 GraphVo（Java `GraphDto`）。
