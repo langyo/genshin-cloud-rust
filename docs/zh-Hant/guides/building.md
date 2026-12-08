@@ -10,12 +10,13 @@
 
 - **[`just`](https://github.com/casey/just)**：所有構建/測試/鉤子命令的統一入口。
 - **Docker**（僅本地調試需要）：用於一鍵拉起 Postgres、Redis、MinIO。
-- **`celestia-devtools`**：提交規範與緩存守護工具，來自
-
-[celestia-island/celestia-devtools](https://github.com/celestia-island/celestia-devtools)，
-安裝：`pip install git+https://github.com/celestia-island/celestia-devtools.git`
-（也可 clone 後 `pip install -e .`）。倉庫根的 `celestia-devtools.just` 是
-vendored 裁剪版，用 `celestia-devtools init --force` 刷新。
+- **`celestia-devtools`**：提交規範與快取守護工具，來自
+  [celestia-island/celestia-devtools](https://github.com/celestia-island/celestia-devtools)，
+  安裝：`pip install git+https://github.com/celestia-island/celestia-devtools.git`
+  （也可 clone 後 `pip install -e .`）。共享配方經 `just fetch` 暫存到已
+  gitignore 的 `./.just/celestia-devtools.just`（不入庫），由 `justfile`
+  以 `import?` 可選引入；可用 `just fetch` 或 `celestia-devtools init --force`
+  重新整理。
 
 ## 常用命令
 
@@ -33,22 +34,42 @@ just ci            # fmt-check + clippy + check + test（CI 等價）
 just fmt           # cargo fmt + Markdown 格式化
 ```
 
-## `.env` 文件
+## `.env` 檔案
 
-在倉庫根目錄創建 `.env`，至少配置數據庫連接。完整可用項：
+在倉庫根目錄建立 `.env`（供 `just dev`、`scripts/*.py` 與 `docker compose`
+讀取；`_router` 行程本身直接讀取行程環境變數，沒有內建 `dotenv` 載入器，直接
+執行 `just run` 或 `cargo run --bin _router` 前需先在 shell 匯出）。以下範例
+與根目錄 `dev.compose.yml` 棧一致：
 
 ```env
+# PostgreSQL
 DB_HOST=127.0.0.1
 DB_PORT=5432
 DB_USERNAME=genshin_map
 DB_PASSWORD=genshin_map
 DB_DATABASE=genshin_map
+
+# Redis
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
+# REDIS_USERNAME=          # 可選
+# REDIS_PASSWORD=          # 可選
+
+# MinIO（S3 相容）
+MINIO_BASE_URL=http://localhost:9000
+MINIO_ACCESS_KEY=genshin_cloud
+MINIO_SECRET_KEY=genshin_cloud
+
+# Server
+# PORT=80                  # 可選；預設 80
 JWT_SECRET=<openssl rand -base64 48>
 ```
 
-> `JWT_SECRET` 爲必填項（進程啓動時校驗，缺失即拒絕啓動）；其餘 DB 項在
-> 本地 docker-compose 環境下有合理默認值。完整變量清單與默認值見根
-> `README.md` 的「環境變量」章節與 `.env.example`。
+> `JWT_SECRET` 為必填項（行程啓動時校驗，缺失即拒絕啓動）。`DB_HOST` 與
+> `REDIS_HOST` 預設回落為 `127.0.0.1` 而非 `localhost`：Windows 上 `localhost`
+> 先解析為 `::1`，Docker Desktop 僅監聽 IPv4 的埠會使連線一直掛起到逾時而
+> 不回退。MinIO 存取密鑰在使用物件儲存路徑時必填。完整變數清單與預設值見根
+> `README.md` 的「環境變數」章節與 `.env.example`。
 
 ## OAuth 客戶端行（本地登入的前置）
 
@@ -89,23 +110,45 @@ OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
 
 啓動：`docker compose -f dev.compose.yml up -d`。
 
+## 真庫整合測試
+
+`tests/rust/` 下的真庫測試在未設定 `GCS_TEST_DB` 時跳過，**設定後連不上
+Postgres 直接失敗（fail-closed）**。依賴 Redis 的測試（`redis_cache_db` 與
+`api_db` 的 OAuth 工作階段斷言）在設定 `GCS_TEST_REDIS` 時同樣 fail-closed，
+未設定時降級並列印提示。`res_db` 在 `GCS_TEST_DB` 開啓時需要 MinIO（本地用
+`tests/docker/docker-compose.e2e.yml` 全棧執行，CI 不執行）。本地並行跑多個
+工作區時，每個 runner 必須使用**獨佔的 `DB_SCHEMA`**（測試會刪並重建所設定
+schema 裏的表）**和獨佔的 Redis 實例**（BinaryMD5 結果快取在硬編碼的 Redis
+1 號庫，見 `packages/database/src/lib.rs`，鍵形如 `binmd5:result:{epoch}:…`）。
+Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`。
+
 ## CI（GitHub Actions）
 
-`.github/workflows/` 下有八個工作流：
+`.github/workflows/` 下共有 11 個工作流：
 
-- **`rust.yml`**：`cargo fmt --check` / `check` / `clippy -D warnings` /
+- **`rust.yml`**：`Build & Check`（`cargo fmt --check` / `check` /
+  `clippy --workspace --all-targets -- -D warnings` / `build --release`），
+  外加按根 `Cargo.toml` 聲明的 `rust-version = "1.94"` 做 `MSRV check`
+  （下限來自 sqlx 0.9）。
+- **`test.yml`**：`Test (ubuntu-latest)` 與 `Test (windows-latest)`（執行
+  `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres + Redis，
+  `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、顯式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
+  執行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+  `write_validation`、`oauth_client_db` 六個二進位目標，不含 `res_db`）、
+  `Python e2e` 回歸與 `Secrets Scan`（`trufflehog`）。
+- **`commit-msg-lint.yml`**：自 2026-11-06 觸發策略起僅手動
+  `workflow_dispatch` 執行，按 PR 號以 `celestia-devtools` 校驗提交主題。
+- **`pr-title-check.yml`**：自 2026-11-06 觸發策略起僅手動
+  `workflow_dispatch` 執行，按需校驗 PR 標題格式。
+- **`deny.yml`**：`cargo-deny` 依賴安全/授權條款/來源檢查，另每週定時掃新公告。
+- **`hygiene.yml`**：`actionlint`（workflow 語法）、`shellcheck`（shell 腳本）
+  與 `justfile drift`（共享配方漂移檢測）。
+- **`coverage.yml`**：`cargo-llvm-cov` 覆蓋率報告（僅供參考，不做閾值門禁）。
+- **`bench.yml`**：Criterion 基準測試（配 Postgres 與 `GCS_TEST_DB=1`，資訊性）。
+- **`ci-cache.yml`**：`CI Cache Policy` 檢查（`master` push 或手動觸發）。
+- **`docker.yml`**：`Build image`（PR 上驗證構建；官方倉 `kongying-tavern`
+  的 `master` push 與 `v*` tag 構建並推送 GHCR 生產映像檔）。
+- **`docs.yml`**：`docs/**`（或 `docs.yml`）變更時用 `lagrange` 構建多語言
+  文件並部署到 GitHub Pages。
 
-`build --release`，外加按根 `Cargo.toml` 聲明的 `rust-version = "1.94"` 做 MSRV 檢查（下限來自 sqlx 0.9）。
-
-- **`test.yml`**：`cargo test` 全工作區測試（ubuntu/windows 矩陣）、Postgres
-
-DB 集成測試、`trufflehog` 密鑰掃描。
-
-- **`commit-msg.yml`**：PR 標題與每個提交主題的 gitmoji 規範 lint。
-- **`deny.yml`**：cargo-deny 依賴安全/許可證/來源檢查，另每週定時掃新公告。
-- **`hygiene.yml`**：actionlint（workflow 語法）+ shellcheck（shell 腳本）。
-- **`coverage.yml`**：cargo-llvm-cov 覆蓋率報告（僅供參考，不做閾值門禁）。
-- **`docker.yml`**：構建並推送 GHCR 生產鏡像。
-- **`docs.yml`**：用 lagrange 構建多語言文檔並部署到 GitHub Pages。
-
-本地 `just ci` 即爲 CI 的等價命令，提交前跑一遍可避免流水線紅燈。
+本地 `just ci` 即為 CI 的等價命令，提交前跑一遍可避免流水線紅燈。
