@@ -84,6 +84,21 @@ pub fn encode_url_component(input: &str) -> String {
     out
 }
 
+/// `DB_HOST` 的缺省值。
+///
+/// 用 `127.0.0.1` 而不是 `localhost`：Windows 上 `localhost` 先解析成 `::1`，
+/// 而 Docker Desktop 发布的端口常常只监听 IPv4，连 `[::1]:5432` 不是被拒绝
+/// 而是一直挂起；sqlx 的 `connect_timeout` 是整次建连的总预算，等不到回退到
+/// IPv4 就超时失败。
+fn default_db_host() -> String {
+    std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+/// `REDIS_HOST` 的缺省值，理由同 [`default_db_host`]。
+fn default_redis_host() -> String {
+    std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+}
+
 /// 面向 CLI 工具（init_db / _migration CLI）的单用途 Postgres 连接。
 ///
 /// 与 [`connect_db_map`] 的差异：不做连接池调优、不碰 Redis/MinIO——初始化
@@ -102,7 +117,7 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
         "postgres://{}:{}@{}:{}/{}",
         encode_url_component(&std::env::var("DB_USERNAME").unwrap_or("genshin_map".into())),
         encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or_default()),
-        std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into()),
+        default_db_host(),
         db_port,
         encode_url_component(
             &std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into())
@@ -144,7 +159,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
             "postgres://{}:{}@{}:{}/{}",
             encode_url_component(&std::env::var("DB_USERNAME").unwrap_or("genshin_map".into())),
             encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or("".into())),
-            std::env::var("DB_HOST").unwrap_or("localhost".into()),
+            default_db_host(),
             db_port,
             encode_url_component(&std::env::var("DB_DATABASE").unwrap_or("genshin_map".into())),
         ));
@@ -174,7 +189,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
         std::env::var("REDIS_PASSWORD")
             .map(|p| format!(":{}", encode_url_component(&p)))
             .unwrap_or_default(),
-        std::env::var("REDIS_HOST").unwrap_or("localhost".into()),
+        default_redis_host(),
         std::env::var("REDIS_PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())

@@ -128,6 +128,6 @@ for future BinaryMD5 archive storage (currently the `*_doc` endpoints
 generate GZIP-compressed blobs on-the-fly from PostgreSQL rather than
 reading from MinIO).
 
-The default local endpoints are `localhost:5432` (Postgres), `localhost:6379`
-(Redis), and `http://localhost:9000` (MinIO) — see `dev.compose.yml` for the
-matching docker-compose stack.
+The default local endpoints are `127.0.0.1:5432` (Postgres) and
+`127.0.0.1:6379` (Redis); MinIO defaults to `http://localhost:9000` — see
+`dev.compose.yml` for the matching docker-compose stack.

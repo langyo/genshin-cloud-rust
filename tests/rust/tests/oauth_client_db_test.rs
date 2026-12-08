@@ -107,7 +107,9 @@ async fn connection_without_client_table() -> anyhow::Result<DatabaseConnectionM
             &std::env::var("DB_USERNAME").unwrap_or_else(|_| "genshin_map".into())
         ),
         _database::encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or_default()),
-        std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into()),
+        // 与 `_database::connect_db_map` 同一缺省主机（`localhost` 在 Windows 上
+        // 先解析成 `::1`，而本机 Docker 发布的端口只监听 IPv4）。
+        std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
         db_port,
         _database::encode_url_component(
             &std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into())

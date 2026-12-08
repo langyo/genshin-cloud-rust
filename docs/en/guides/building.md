@@ -38,19 +38,19 @@ just ci            # fmt-check + clippy + check + test (the local CI mirror)
 ## The `.env` file
 
 Create a `.env` in the repo root before running the server. All variables are
-read by `database::build_db_map()`; the values below match the bundled
+read by `_database::connect_db_map()`; the values below match the bundled
 `dev.compose.yml` stack.
 
 ```env
 # PostgreSQL
-DB_HOST=localhost
+DB_HOST=127.0.0.1
 DB_PORT=5432
 DB_USERNAME=genshin_map
 DB_PASSWORD=genshin_map
 DB_DATABASE=genshin_map
 
 # Redis
-REDIS_HOST=localhost
+REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 # REDIS_USERNAME=          # optional
 # REDIS_PASSWORD=          # optional
@@ -65,10 +65,13 @@ MINIO_SECRET_KEY=genshin_cloud
 ```
 
 `JWT_SECRET` is required — the process refuses to start without it
-(generate with `openssl rand -base64 48`). The DB variables fall back to the
-localhost defaults shown above. MinIO access/secret keys are required when
-the object-storage path is exercised. See `.env.example` and the root
-`README.md` for the complete variable reference.
+(generate with `openssl rand -base64 48`). `DB_HOST` and `REDIS_HOST` fall
+back to the loopback address `127.0.0.1` shown above rather than to
+`localhost`: on Windows `localhost` resolves to `::1` first, and a Docker
+Desktop port published on IPv4 only makes that connection hang until the
+connect timeout instead of falling back. MinIO access/secret keys are
+required when the object-storage path is exercised. See `.env.example` and
+the root `README.md` for the complete variable reference.
 
 ## OAuth client row (prerequisite for logging in locally)
 
