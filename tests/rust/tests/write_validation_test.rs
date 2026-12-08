@@ -36,9 +36,8 @@ use _database::models::{
     area::area as area_model,
     area::item_area_public as iap_model,
     common::history as history_model,
-    icon::{icon as icon_model, icon_type_link as itl_model},
-    item::item as item_model,
-    item::item_type as item_type_model,
+    icon::{icon as icon_model, icon_type as icon_type_model, icon_type_link as itl_model},
+    item::{item as item_model, item_type as item_type_model, item_type_link as item_type_link_model},
     marker::marker as marker_model,
     marker::marker_item_link as mil_model,
     marker::marker_linkage as linkage_model,
@@ -46,8 +45,8 @@ use _database::models::{
     tag::tag as tag_model,
 };
 use _functions::functions::api::{
-    area as area_fns, icon as icon_fns, item as item_fns, marker as marker_fns,
-    marker_link as marker_link_fns, score as score_fns,
+    area as area_fns, icon as icon_fns, icon_type as icon_type_fns, item as item_fns,
+    marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
 };
 use _functions::functions::system::{
     device as device_fns, invitation as invitation_fns, user as user_fns,
@@ -59,6 +58,7 @@ use _utils::{
     models::{
         AreaListResponse, CommonResponse, MarkerVO, SysUserVO,
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
+        icon::{IconAddRequest, IconUpdateRequest},
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
     },
@@ -220,6 +220,57 @@ fn marker_link_request_bodies_follow_jackson_semantics() {
 
     must_be_rejected::<MarkerLinkage>(json!({"fromId": "abc", "toId": 1}));
     must_be_rejected::<MarkerLinkage>(json!({"fromId": 1, "toId": true}));
+}
+
+#[test]
+fn icon_request_bodies_follow_jackson_semantics() {
+    let empty_add: IconAddRequest = parse(json!({}));
+    assert_eq!(empty_add.tag, None);
+    assert_eq!(empty_add.url, None);
+    assert_eq!(empty_add.description, None);
+    assert_eq!(empty_add.type_id_list, None);
+    assert_eq!(empty_add.url_variants, None);
+
+    let aliased: IconAddRequest = parse(json!({
+        "name": "legacy-tag",
+        "typeIdList": ["5", null, 7],
+        "unknownField": true,
+    }));
+    assert_eq!(aliased.tag.as_deref(), Some("legacy-tag"));
+    assert_eq!(aliased.type_id_list, Some(vec![5, 7]));
+
+    let partial_upd: IconUpdateRequest = parse(json!({
+        "id": "12",
+        "tag": "t",
+        "url": null,
+        "description": null,
+    }));
+    assert_eq!(partial_upd.id, Some(12));
+    assert_eq!(partial_upd.version, None);
+    assert_eq!(partial_upd.base.tag.as_deref(), Some("t"));
+    assert_eq!(partial_upd.base.url, None);
+    assert_eq!(partial_upd.base.description, None);
+
+    must_be_rejected::<IconUpdateRequest>(json!({"id": "abc", "tag": "t"}));
+    must_be_rejected::<IconUpdateRequest>(json!({"id": 1, "version": "abc", "tag": "t"}));
+    must_be_rejected::<IconAddRequest>(json!({"tag": {}, "url": "x"}));
+}
+
+/// Java IconService.createIcon / updateIcon：空白 / 缺省 tag 在触库前即报错。
+#[tokio::test]
+async fn icon_blank_tag_guard_runs_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    for body in [json!({}), json!({"tag": null}), json!({"tag": "   "})] {
+        let err = icon_fns::do_add(&map, auth.clone(), parse(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "图标标签不能为空", "add {body}");
+        let err = icon_fns::do_update(&map, auth.clone(), parse(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(business_message(err), "图标标签不能为空", "update {body}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -704,7 +755,9 @@ async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
         create_table_if_not_exists(tag_model::Entity),
         create_table_if_not_exists(item_model::Entity),
         create_table_if_not_exists(item_type_model::Entity),
+        create_table_if_not_exists(item_type_link_model::Entity),
         create_table_if_not_exists(icon_model::Entity),
+        create_table_if_not_exists(icon_type_model::Entity),
         create_table_if_not_exists(itl_model::Entity),
         create_table_if_not_exists(history_model::Entity),
         create_table_if_not_exists(marker_model::Entity),
@@ -801,6 +854,10 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
                 .filter(iap_model::Column::ItemId.is_in(&item_ids))
                 .exec(db)
                 .await?;
+            item_type_link_model::Entity::delete_many()
+                .filter(item_type_link_model::Column::ItemId.is_in(&item_ids))
+                .exec(db)
+                .await?;
             mil_model::Entity::delete_many()
                 .filter(mil_model::Column::ItemId.is_in(&item_ids))
                 .exec(db)
@@ -815,13 +872,13 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .exec(db)
             .await?;
     }
-    // 图标引用守卫用例的行。删除顺序按外键依赖：分类关联引用图标，物品分类与
-    // 图标又通过 creator_id / updater_id 引用测试用户——在带外键的库（迁移 /
-    // init_db 建出的）上，用户必须最后删。
+    // 图标引用守卫及写路径用例的行。删除顺序按外键依赖：分类关联引用图标/类型，
+    // 物品分类与图标又通过 creator_id / updater_id 引用测试用户——在带外键的库
+    // （迁移 / init_db 建出的）上，用户必须最后删。
     let scratch_icons: Vec<i64> = icon_model::Entity::find()
         .select_only()
         .column(icon_model::Column::Id)
-        .filter(icon_model::Column::Tag.starts_with("cstream_"))
+        .filter(icon_model::Column::Tag.contains("cstream_"))
         .into_tuple()
         .all(db)
         .await?;
@@ -831,12 +888,42 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .exec(db)
             .await?;
     }
+    let scratch_icon_types: Vec<i64> = icon_type_model::Entity::find()
+        .select_only()
+        .column(icon_type_model::Column::Id)
+        .filter(icon_type_model::Column::Name.starts_with("cstream_"))
+        .into_tuple()
+        .all(db)
+        .await?;
+    if !scratch_icon_types.is_empty() {
+        itl_model::Entity::delete_many()
+            .filter(itl_model::Column::TypeId.is_in(&scratch_icon_types))
+            .exec(db)
+            .await?;
+    }
+    let scratch_item_types: Vec<i64> = item_type_model::Entity::find()
+        .select_only()
+        .column(item_type_model::Column::Id)
+        .filter(item_type_model::Column::Name.starts_with("cstream_"))
+        .into_tuple()
+        .all(db)
+        .await?;
+    if !scratch_item_types.is_empty() {
+        item_type_link_model::Entity::delete_many()
+            .filter(item_type_link_model::Column::TypeId.is_in(&scratch_item_types))
+            .exec(db)
+            .await?;
+    }
     item_type_model::Entity::delete_many()
         .filter(item_type_model::Column::Name.starts_with("cstream_"))
         .exec(db)
         .await?;
+    icon_type_model::Entity::delete_many()
+        .filter(icon_type_model::Column::Name.starts_with("cstream_"))
+        .exec(db)
+        .await?;
     icon_model::Entity::delete_many()
-        .filter(icon_model::Column::Tag.starts_with("cstream_"))
+        .filter(icon_model::Column::Tag.contains("cstream_"))
         .exec(db)
         .await?;
     if !users.is_empty() {
@@ -1952,6 +2039,290 @@ async fn create_paths_roll_back_when_a_later_step_fails() {
         format!("{run}_icon_upd"),
         "the icon update must be rolled back"
     );
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 图标新增 / 修改（Java `IconService.createIcon:193-227` / `updateIcon:128-183`）：
+/// 缺省 tag 报错、不 trim、urlVariants 缺省落 `{}`、新增查重含软删行、更新查重不含软删行
+/// 且带空格文案、部分更新保持 url/description/typeIdList、客户端 version 乐观锁。
+#[tokio::test]
+async fn icon_write_paths_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_icw_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("icon_write_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    // 1) add: 缺省 / null / 空白 tag → 「图标标签不能为空」
+    for body in [json!({}), json!({"tag": null}), json!({"tag": "   "})] {
+        let req: IconAddRequest = parse(body.clone());
+        let err = icon_fns::do_add(&map, admin.clone(), req)
+            .await
+            .expect_err("blank tag must fail on add");
+        assert_eq!(business_message(err), "图标标签不能为空", "{body}");
+    }
+
+    // 2) add: 不 trim，且 urlVariants 缺省落 `{}`（不是 NULL）
+    let padded_tag = format!(" {run}_pad ");
+    let pad_id = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "tag": padded_tag,
+            "url": "http://192.0.2.1/pad.png",
+            "description": "keep-pad",
+        })),
+    )
+    .await
+    .expect("add icon with padded tag")
+    .data
+    .expect("icon id");
+    let pad_row = icon_model::Entity::find_safety_by_id(pad_id)
+        .one(&db)
+        .await
+        .expect("read padded icon")
+        .expect("padded icon exists");
+    assert_eq!(
+        pad_row.tag, padded_tag,
+        "Java createIcon does not trim non-blank tag"
+    );
+    assert_eq!(
+        pad_row.url_variants,
+        Some(json!({})),
+        "Java createIcon stores empty object for missing urlVariants"
+    );
+
+    // 3) add: 查重含软删行（Java getIcon(tag, true)），文案无空格
+    let deleted_tag = format!("{run}_deleted");
+    let del_id = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "tag": deleted_tag,
+            "url": "http://192.0.2.1/del.png",
+            "urlVariants": {"small": "http://192.0.2.1/s.png", "drop": null},
+        })),
+    )
+    .await
+    .expect("add icon to delete")
+    .data
+    .expect("icon id");
+    let del_row = icon_model::Entity::find_safety_by_id(del_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        del_row.url_variants,
+        Some(json!({"small": "http://192.0.2.1/s.png"})),
+        "null keys in urlVariants must be stripped on add"
+    );
+    icon_fns::do_delete(&map, admin.clone(), del_id)
+        .await
+        .expect("soft-delete icon");
+    let err = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"tag": deleted_tag, "url": "http://192.0.2.1/del2.png"})),
+    )
+    .await
+    .expect_err("add must reject tag matching soft-deleted icon");
+    assert_eq!(
+        business_message(err),
+        format!("图标标签 [{deleted_tag}]已存在")
+    );
+
+    // 4) update: 部分更新不带 url / description / version / typeIdList → 保持原值
+    let type_id = icon_type_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"name": format!("{run}_itype"), "parentId": -1})),
+    )
+    .await
+    .expect("add icon type");
+    let icon_a_tag = format!("{run}_a");
+    let icon_a = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "tag": icon_a_tag,
+            "url": "http://192.0.2.1/a.png",
+            "description": "keep-me",
+            "typeIdList": [type_id],
+        })),
+    )
+    .await
+    .expect("add icon_a")
+    .data
+    .expect("icon_a id");
+    let icon_b_tag = format!("{run}_b");
+    let _icon_b = icon_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"tag": icon_b_tag, "url": "http://192.0.2.1/b.png"})),
+    )
+    .await
+    .expect("add icon_b")
+    .data
+    .expect("icon_b id");
+
+    let renamed_a = format!("{run}_a_v2");
+    let upd: IconUpdateRequest = parse(json!({
+        "id": icon_a,
+        "tag": renamed_a,
+    }));
+    assert_eq!(
+        icon_fns::do_update(&map, admin.clone(), upd)
+            .await
+            .expect("partial update icon")
+            .data,
+        Some(true)
+    );
+    let after_partial = icon_fns::do_get_single(&map, admin.clone(), icon_a)
+        .await
+        .expect("get icon_a")
+        .data
+        .expect("icon_a")
+        .expect("icon_a vo");
+    assert_eq!(after_partial.tag, renamed_a);
+    assert_eq!(
+        after_partial.url, "http://192.0.2.1/a.png",
+        "missing url must keep DB value"
+    );
+    assert_eq!(
+        after_partial.description, "keep-me",
+        "missing description must keep DB value"
+    );
+    assert_eq!(
+        after_partial.type_id_list,
+        vec![type_id],
+        "missing typeIdList must keep existing links"
+    );
+
+    // 显式 null 等价于缺省，同样保持原值
+    let upd_nulls: IconUpdateRequest = parse(json!({
+        "id": icon_a,
+        "tag": renamed_a,
+        "url": null,
+        "description": null,
+        "typeIdList": null,
+        "version": null,
+    }));
+    assert_eq!(
+        icon_fns::do_update(&map, admin.clone(), upd_nulls)
+            .await
+            .expect("partial update with nulls")
+            .data,
+        Some(true)
+    );
+    let after_nulls = icon_fns::do_get_single(&map, admin.clone(), icon_a)
+        .await
+        .unwrap()
+        .data
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_nulls.url, "http://192.0.2.1/a.png");
+    assert_eq!(after_nulls.description, "keep-me");
+    assert_eq!(after_nulls.type_id_list, vec![type_id]);
+
+    // 5) update: 空白 / 缺省 tag → 「图标标签不能为空」
+    for body in [
+        json!({"id": icon_a, "tag": ""}),
+        json!({"id": icon_a, "tag": "   "}),
+        json!({"id": icon_a, "tag": null}),
+        json!({"id": icon_a}),
+    ] {
+        let err = icon_fns::do_update(&map, admin.clone(), parse(body.clone()))
+            .await
+            .expect_err("blank tag must fail on update");
+        assert_eq!(business_message(err), "图标标签不能为空", "{body}");
+    }
+
+    // 6) update: 改成另一个未删图标的标签 → 「图标标签 [x] 已存在」（含空格）
+    let err = icon_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({"id": icon_a, "tag": icon_b_tag})),
+    )
+    .await
+    .expect_err("duplicate live tag must fail on update");
+    assert_eq!(
+        business_message(err),
+        format!("图标标签 [{icon_b_tag}] 已存在")
+    );
+
+    // 7) update: 客户端 version 过期 → data:false 且不写库；匹配 version → true 且自增
+    let cur_ver = after_nulls.version;
+    let stale = icon_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({"id": icon_a, "version": 999, "tag": format!("{run}_stale")})),
+    )
+    .await
+    .expect("stale icon update returns R{data:false}");
+    assert_eq!(stale.data, Some(false));
+    let still = icon_fns::do_get_single(&map, admin.clone(), icon_a)
+        .await
+        .unwrap()
+        .data
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.tag, renamed_a, "stale update must not mutate tag");
+    assert_eq!(still.version, cur_ver, "stale update must not bump version");
+
+    // 8) update: 改成已软删图标的标签允许通过（Java getIcon(tag, false)）+ 匹配 version
+    let ok = icon_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({"id": icon_a, "version": cur_ver, "tag": deleted_tag})),
+    )
+    .await
+    .expect("update to soft-deleted tag with matching version");
+    assert_eq!(ok.data, Some(true));
+    let final_vo = icon_fns::do_get_single(&map, admin.clone(), icon_a)
+        .await
+        .unwrap()
+        .data
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_vo.tag, deleted_tag);
+    assert_eq!(final_vo.version, cur_ver + 1);
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }
