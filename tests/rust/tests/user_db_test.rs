@@ -168,10 +168,10 @@ async fn user_db_round_trip() {
         "new_pw_123456".into(),
     )
     .await;
-    assert!(
-        wrong_pw.is_err(),
-        "updating the password with a wrong old password must fail"
-    );
+    let err = wrong_pw.expect_err("updating the password with a wrong old password must fail");
+    // Java SysUserService.updatePassword（:143-145）：业务异常「密码错误」
+    //（HTTP 200 + errorStatus 500），不是真实 400。
+    assert_eq!(err.to_string(), "密码错误");
 
     // ── do_update_password: correct old password succeeds and the new
     //    password verifies ────────────────────────────────────────────────────

@@ -355,7 +355,8 @@ pub async fn do_update(
     let m = sys_user_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：目标不存在报「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let old_role = m.role_id;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
@@ -422,27 +423,29 @@ pub async fn do_update_password(
     old_password: String,
     new_password: String,
 ) -> Result<CommonResponse<bool>> {
-    // 密码最小强度：400（客户端输入错误，先于权限/旧密码校验拒绝弱密码）。
-    // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
-    // 该端点「弱密码 → 真实 400」的原有契约。
-    ensure_password_policy(&new_password).map_err(|e| DomainError::BadRequest(e.to_string()))?;
-    // 权限校验：仅本人可凭旧密码改密（Java SysUserController.updatePassword
+    // 权限校验先行：仅本人可凭旧密码改密（Java SysUserController.updatePassword
     // SysUserController.java:93-94：`!updateVo.getUserId().equals(headerUserId)`
     // 即抛业务异常「无法更改其他用户的密码！」——没有 Admin 例外，管理员改密
-    // 走 update_password_by_admin）。
+    // 走 update_password_by_admin）。判定顺序与 Java 一致：先权限，再入参。
     if auth.info.id != user_id {
         return Err(DomainError::Business("无法更改其他用户的密码！".into()).into());
     }
+    // 密码最小强度：400（客户端输入错误，先于库查询与旧密码校验拒绝弱密码）。
+    // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
+    // 该端点「弱密码 → 真实 400」的原有契约。
+    ensure_password_policy(&new_password).map_err(|e| DomainError::BadRequest(e.to_string()))?;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
 
-    // 校验旧密码，拒绝错误凭据（400：客户端凭据错误，非服务端故障）
+    // 校验旧密码：Java `SysUserService.updatePassword`（:143-145）抛业务异常
+    // 「密码错误」（HTTP 200 + errorStatus 500），不是真实 400。
     if !_utils::bcrypt::verify_password(old_password, m.password.clone())
         .map_err(|_| anyhow!("Internal server error"))?
     {
-        return Err(DomainError::BadRequest("Old password is incorrect".into()).into());
+        return Err(DomainError::Business("密码错误".into()).into());
     }
 
     let mut am: sys_user_model::ActiveModel = m.into();
@@ -469,7 +472,8 @@ pub async fn do_update_password_by_admin(
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));

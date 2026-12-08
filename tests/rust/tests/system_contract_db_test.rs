@@ -50,7 +50,7 @@ use _utils::{
 };
 
 /// 自持连接映射：本 binary 只构建一次，不写 `DB_CONN` 全局单例。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 /// The domain tests recreate their tables, so they must not interleave.
 static DB_LOCK: Mutex<()> = Mutex::const_new(());
@@ -62,16 +62,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -319,6 +316,62 @@ async fn user_info_enforces_java_authorization() {
     let err = user_fns::do_get_info(map, auth(manager, SystemUserRole::MapManager), 987654321)
         .await
         .expect_err("missing user must be reported");
+    assert_eq!(err.to_string(), "用户不存在");
+
+    // 4b. 同一句文案也覆盖写路径：Java updateUser / updatePassword /
+    //     updatePasswordByAdmin 都经 getUserNotNull。
+    let missing = 987654321;
+    // 判定顺序与 Java 一致：控制器先判权限（SysUserController.java:82-83），
+    // 服务层才 getUserNotNull——越权请求看不到「用户不存在」。
+    let err = user_fns::do_update(
+        map,
+        auth(manager, SystemUserRole::MapManager),
+        missing,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("a manager must not update another user");
+    assert_eq!(err.to_string(), "权限不足，无法更新其他用户信息");
+    let err = user_fns::do_update(
+        map,
+        auth(1, SystemUserRole::Admin),
+        missing,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("updating a missing user must be reported");
+    assert_eq!(err.to_string(), "用户不存在");
+    let err = user_fns::do_update_password(
+        map,
+        // 本人改密（越过权限判定）才会走到 getUserNotNull
+        auth(missing, SystemUserRole::MapUser),
+        missing,
+        "old_password_1".into(),
+        "new_password_1".into(),
+    )
+    .await
+    .expect_err("changing the password of a missing user must be reported");
+    assert_eq!(err.to_string(), "用户不存在");
+    let err = user_fns::do_update_password_by_admin(
+        map,
+        auth(manager, SystemUserRole::MapManager),
+        "new_password_1".into(),
+        missing,
+    )
+    .await
+    .expect_err("resetting the password of a missing user must be reported");
     assert_eq!(err.to_string(), "用户不存在");
 
     // 5. 同文件的越权写也按 Java 业务异常文案返回（不再是真实 403）：
