@@ -1046,6 +1046,53 @@ async fn area_marker_link_write_paths_against_db() {
     assert_eq!(got.hidden_flag, HiddenFlag::Visible);
     assert!(!got.is_final, "root still has children");
 
+    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：携带过期 version →
+    // 返回 data:false 且不写库；携带匹配 version → 成功并递增 version。
+    let cur_ver = got.version;
+    let stale_resp = area_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "id": root, "version": cur_ver + 99, "parentId": -1,
+            "name": format!("{run}_root_stale"), "code": "CSTREAM_ROOT",
+        })),
+    )
+    .await
+    .expect("stale area update returns R{data:false}");
+    assert_eq!(stale_resp.data, Some(false), "stale version must return false");
+    let after_stale = area_fns::do_get(&map, admin.clone(), root)
+        .await
+        .expect("area get after stale update")
+        .data
+        .expect("area");
+    assert_eq!(
+        after_stale.name,
+        format!("{run}_root_v2"),
+        "stale version must not overwrite name"
+    );
+    assert_eq!(
+        after_stale.version, cur_ver,
+        "stale version must not bump version"
+    );
+    let ok_ver_resp = area_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "id": root, "version": cur_ver, "parentId": -1,
+            "name": format!("{run}_root_v3"), "code": "CSTREAM_ROOT",
+        })),
+    )
+    .await
+    .expect("matching version area update");
+    assert_eq!(ok_ver_resp.data, Some(true));
+    let after_ok = area_fns::do_get(&map, admin.clone(), root)
+        .await
+        .expect("area get after matching version update")
+        .data
+        .expect("area");
+    assert_eq!(after_ok.name, format!("{run}_root_v3"));
+    assert_eq!(after_ok.version, cur_ver + 1);
+
     // 父级变更：grand 从 child 挪到 root，旧父级按剩余子级重算末端标志
     let moved: AreaUpdateRequest = parse(json!({
         "id": grand, "parentId": root, "name": format!("{run}_grand"), "code": "CSTREAM_GRAND",

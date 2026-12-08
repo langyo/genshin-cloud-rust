@@ -36,16 +36,22 @@ use tokio::sync::OnceCell;
 
 use _database::DatabaseConnectionMap;
 use _database::models::{
+    area::area as area_model,
     icon::{icon_type as icon_type_model, icon_type_link as itl_model},
-    marker::{marker as marker_model, marker_linkage as linkage_model},
+    item::item as item_model,
+    marker::{
+        marker as marker_model, marker_item_link as mil_model, marker_linkage as linkage_model,
+    },
 };
-use _functions::functions::api::{icon_type as icon_type_fns, marker_link as marker_link_fns};
+use _functions::functions::api::{
+    area as area_fns, icon_type as icon_type_fns, marker_link as marker_link_fns,
+};
 use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
     models::{SysUserVO, marker_link::MarkerLinkage},
-    types::{AccessPolicyList, HiddenFlag, SystemUserRole},
+    types::{AccessPolicyList, HiddenFlag, IconStyleType, SystemUserRole},
 };
 
 /// Self-owned connection map: this binary builds one connection set and never
@@ -139,6 +145,106 @@ async fn recreate_link_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Resul
         ],
     )
     .await
+}
+
+/// Create the area + item + marker_item_link + marker scratch tables for the
+/// area cascade-delete transaction test.
+async fn recreate_area_cascade_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    recreate_tables(
+        db,
+        &["marker_item_link", "marker", "item", "area"],
+        &[
+            ddl_without_foreign_keys(area_model::Entity),
+            ddl_without_foreign_keys(item_model::Entity),
+            ddl_without_foreign_keys(marker_model::Entity),
+            ddl_without_foreign_keys(mil_model::Entity),
+        ],
+    )
+    .await
+}
+
+async fn seed_area(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+    code: &str,
+    parent_id: i64,
+    is_final: bool,
+) -> anyhow::Result<i64> {
+    let now = chrono::Utc::now().naive_utc();
+    let res = area_model::Entity::insert(area_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(1)),
+        updater_id: Set(Some(1)),
+        del_flag: Set(false),
+        name: Set(name.into()),
+        code: Set(Some(code.into())),
+        content: Set(Some(String::new())),
+        icon_id: Set(0),
+        parent_id: Set(parent_id),
+        is_final: Set(is_final),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+        special_flag: Set(0),
+    })
+    .exec(db)
+    .await?;
+    Ok(res.last_insert_id)
+}
+
+async fn seed_item_for_area(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+    area_id: i64,
+) -> anyhow::Result<i64> {
+    let now = chrono::Utc::now().naive_utc();
+    let res = item_model::Entity::insert(item_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(1)),
+        updater_id: Set(Some(1)),
+        del_flag: Set(false),
+        name: Set(name.into()),
+        area_id: Set(area_id),
+        default_refresh_time: Set(0),
+        default_content: Set(None),
+        default_count: Set(1),
+        icon_id: Set(0),
+        icon_style_type: Set(IconStyleType::Default),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+        special_flag: Set(Some(0)),
+    })
+    .exec(db)
+    .await?;
+    Ok(res.last_insert_id)
+}
+
+async fn seed_mil(
+    db: &sea_orm::DatabaseConnection,
+    marker_id: i64,
+    item_id: i64,
+) -> anyhow::Result<i64> {
+    let now = chrono::Utc::now().naive_utc();
+    let res = mil_model::Entity::insert(mil_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(1)),
+        updater_id: Set(Some(1)),
+        del_flag: Set(false),
+        item_id: Set(item_id),
+        marker_id: Set(marker_id),
+        count: Set(1),
+    })
+    .exec(db)
+    .await?;
+    Ok(res.last_insert_id)
 }
 
 /// Create the icon_type + icon_type_link scratch pair used by the cascade tests.
@@ -531,4 +637,157 @@ async fn write_integrity_round_trip() {
             "icon_type_link {id} must be soft-deleted by the cascade"
         );
     }
+
+    // ── (f) area cascade delete: single transaction rollback, then consistent delete ──
+    recreate_area_cascade_tables(db)
+        .await
+        .expect("recreate area cascade tables");
+    let grandparent = seed_area(db, "gp", "GP", -1, false)
+        .await
+        .expect("seed grandparent");
+    let area_parent = seed_area(db, "ap", "AP", grandparent, false)
+        .await
+        .expect("seed area parent");
+    let area_child = seed_area(db, "ac", "AC", area_parent, true)
+        .await
+        .expect("seed area child");
+    let other_area = seed_area(db, "oa", "OA", -1, true)
+        .await
+        .expect("seed other area");
+    let child_item = seed_item_for_area(db, "child-item", area_child)
+        .await
+        .expect("seed child item");
+    let other_item = seed_item_for_area(db, "other-item", other_area)
+        .await
+        .expect("seed other item");
+    seed_marker(db, 6001).await.expect("seed exclusive marker");
+    seed_marker(db, 6002).await.expect("seed shared marker");
+    let link_excl = seed_mil(db, 6001, child_item)
+        .await
+        .expect("seed exclusive mil");
+    let link_shared_child = seed_mil(db, 6002, child_item)
+        .await
+        .expect("seed shared mil (child)");
+    let link_shared_other = seed_mil(db, 6002, other_item)
+        .await
+        .expect("seed shared mil (other)");
+
+    // Block soft-deleting marker 6001 (the final step of delete_marker_and_item_in_area):
+    // without a transaction, area_parent, area_child, child_item and marker_item_link
+    // would already be committed as del_flag = true.
+    db.execute_unprepared(&format!(
+        r#"ALTER TABLE "{schema}"."marker"
+           ADD CONSTRAINT "chk_wit_block_marker_6001_delete"
+           CHECK (NOT (del_flag AND id = 6001))"#
+    ))
+    .await
+    .expect("install area cascade failure constraint");
+    area_fns::do_delete(map, stub_auth(), area_parent)
+        .await
+        .expect_err("cascade must fail on marker 6001");
+    for (label, id) in [("area_parent", area_parent), ("area_child", area_child)] {
+        assert!(
+            area_model::Entity::find_safety_by_id(id)
+                .one(db)
+                .await
+                .expect("read area after rollback")
+                .is_some(),
+            "rollback must leave {label} alive"
+        );
+    }
+    assert!(
+        item_model::Entity::find_safety_by_id(child_item)
+            .one(db)
+            .await
+            .expect("read item after rollback")
+            .is_some(),
+        "rollback must leave child_item alive"
+    );
+    for (label, id) in [
+        ("link_excl", link_excl),
+        ("link_shared_child", link_shared_child),
+    ] {
+        assert!(
+            mil_model::Entity::find_safety_by_id(id)
+                .one(db)
+                .await
+                .expect("read mil after rollback")
+                .is_some(),
+            "rollback must leave {label} alive"
+        );
+    }
+    assert!(
+        !area_model::Entity::find_safety_by_id(grandparent)
+            .one(db)
+            .await
+            .expect("read grandparent after rollback")
+            .expect("grandparent exists")
+            .is_final,
+        "rollback must keep grandparent is_final = false"
+    );
+    db.execute_unprepared(&format!(
+        r#"ALTER TABLE "{schema}"."marker" DROP CONSTRAINT "chk_wit_block_marker_6001_delete""#
+    ))
+    .await
+    .expect("drop area cascade failure constraint");
+
+    // Retrying after dropping the constraint commits the full cascade atomically.
+    assert_eq!(
+        area_fns::do_delete(map, stub_auth(), area_parent)
+            .await
+            .expect("area cascade delete succeeds")
+            .data,
+        Some(true)
+    );
+    for (label, id) in [("area_parent", area_parent), ("area_child", area_child)] {
+        assert!(
+            area_model::Entity::find_safety_by_id(id)
+                .one(db)
+                .await
+                .expect("read area after cascade")
+                .is_none(),
+            "{label} must be soft-deleted"
+        );
+    }
+    assert!(
+        item_model::Entity::find_safety_by_id(child_item)
+            .one(db)
+            .await
+            .expect("read child_item after cascade")
+            .is_none(),
+        "child_item must be soft-deleted"
+    );
+    assert!(
+        marker_model::Entity::find_safety_by_id(6001)
+            .one(db)
+            .await
+            .expect("read exclusive marker after cascade")
+            .is_none(),
+        "marker exclusively linked to child_item must be soft-deleted"
+    );
+    assert!(
+        marker_model::Entity::find_safety_by_id(6002)
+            .one(db)
+            .await
+            .expect("read shared marker after cascade")
+            .is_some(),
+        "marker still linked to other_item must survive"
+    );
+    assert!(
+        mil_model::Entity::find_safety_by_id(link_shared_other)
+            .one(db)
+            .await
+            .expect("read surviving mil")
+            .is_some(),
+        "link to other_item must survive"
+    );
+    assert!(
+        area_model::Entity::find_safety_by_id(grandparent)
+            .one(db)
+            .await
+            .expect("read grandparent after cascade")
+            .expect("grandparent exists")
+            .is_final,
+        "grandparent becomes leaf again after child subtree deletion"
+    );
 }
