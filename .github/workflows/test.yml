@@ -59,11 +59,15 @@ jobs:
       - name: Run integration tests
         run: cargo test --workspace --tests --no-fail-fast
 
-  # DB-backed integration tests. Provisions Postgres + Redis services and
-  # runs the `*_db` test binaries: user_db / api_db / res_db / redis_cache_db
-  # (the last needs the Redis service below) / write_integrity_db /
-  # oauth_client_db. Tests self-skip when GCS_TEST_DB is unset, so this job is
-  # the only place that actually exercises them. Mirrors
+  # DB-backed integration tests. Provisions Postgres + Redis services and runs
+  # user_db / api_db / redis_cache_db / write_integrity_db / write_validation /
+  # oauth_client_db with GCS_TEST_DB=1 and GCS_TEST_REDIS=1 (both fail closed:
+  # Postgres or Redis connection failures panic instead of silently skipping).
+  # `res_db` is intentionally excluded here because this job provisions no
+  # MinIO service and `res_db` fails closed when MinIO is missing under
+  # GCS_TEST_DB=1; run `res_db` locally against the full compose stack with
+  # MinIO (tests/docker/docker-compose.e2e.yml, also used by the
+  # tests/python/README.md workflow). Mirrors
   # tests/docker/docker-compose.e2e.yml credentials.
   integration:
     name: DB integration
@@ -84,11 +88,10 @@ jobs:
           --health-timeout 3s
           --health-retries 10
 
-      # redis_cache_db needs a reachable Redis: the backend only wires its
-      # redis_conn when REDIS_HOST/REDIS_PORT resolve (see
-      # tests/rust/tests/redis_cache_db_test.rs and REDIS_HOST/REDIS_PORT in
-      # the job env below). Healthcheck mirrors the redis service in
-      # tests/docker/docker-compose.e2e.yml.
+      # redis_cache_db and api_db's OAuth session assertions need a reachable
+      # Redis (enforced by GCS_TEST_REDIS: "1" below; the backend wires
+      # redis_conn via REDIS_HOST/REDIS_PORT). Healthcheck mirrors the redis
+      # service in tests/docker/docker-compose.e2e.yml.
       redis:
         image: redis:7-alpine
         ports:
@@ -101,6 +104,7 @@ jobs:
 
     env:
       GCS_TEST_DB: "1"
+      GCS_TEST_REDIS: "1"
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
@@ -129,7 +133,7 @@ jobs:
           key: ubuntu-cargo-sources-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run DB-backed tests
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test res_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --no-fail-fast
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --no-fail-fast
 
   # Live-API python regression (tests/python): provisions Postgres + Redis +
   # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the
