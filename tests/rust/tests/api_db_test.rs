@@ -1276,10 +1276,32 @@ async fn area_and_item_doc_business_assertions() {
     .expect("list ok");
     assert_eq!(list.total, 2, "dup add must not grow the list");
 
-    // delete(a) → the link row is soft-deleted (item rows remain), list drops to 1.
-    item_common_fns::do_delete(map, stub_auth(), item_a)
+    // delete(a) → the link row is soft-deleted (item rows remain), returns true;
+    // deleting it a second time or deleting an unknown item_id must return false
+    // (Java ItemCommonService.deleteCommonItem:128-131 `delete(...) == 1`).
+    let del_first = item_common_fns::do_delete(map, stub_auth(), item_a)
         .await
-        .expect("item_common delete");
+        .expect("item_common delete")
+        .data;
+    assert_eq!(del_first, Some(true), "deleting an existing link returns true");
+    let del_again = item_common_fns::do_delete(map, stub_auth(), item_a)
+        .await
+        .expect("item_common delete second time")
+        .data;
+    assert_eq!(
+        del_again,
+        Some(false),
+        "deleting an already soft-deleted link must return false"
+    );
+    let del_missing = item_common_fns::do_delete(map, stub_auth(), 987_654_321)
+        .await
+        .expect("item_common delete missing")
+        .data;
+    assert_eq!(
+        del_missing,
+        Some(false),
+        "deleting a non-existent common item must return false"
+    );
     let list = item_common_fns::do_get_list(
         map,
         stub_auth(),
