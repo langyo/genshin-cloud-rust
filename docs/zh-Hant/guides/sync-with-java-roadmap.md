@@ -25,10 +25,15 @@ Rust 後端的目標是與 Java 參考實現 `genshin-map-cloud` 功能對齊。
 ## 當前狀態
 
 - 全部七個批次主體已落地，五層貫通（實體 → DTO → 業務 → 路由 → 測試）。
-
-業務斷言由 `tests/rust/tests/api_db_test.rs`（真庫，CI `integration` job）覆蓋：
-area 增刪查、`item_doc` BinaryMD5、marker tweak、OAuth 策略/設備/QQ 登錄、JWKS、
-緩存穩定與刷新。（打點審批流已棄用，`punctuate`/`punctuate_audit` 路由與模型已移除。）
+  真庫業務斷言分佈在 `api_db_test.rs`、`write_validation_test.rs`、
+  `write_integrity_db_test.rs`、`redis_cache_db_test.rs`、`user_db_test.rs` 與
+  `oauth_client_db_test.rs`（CI `DB integration` job 攜帶
+  `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 執行，連不上 Postgres / Redis 時直接失敗
+  fail-closed），另加本地全棧含 MinIO 執行的 `res_db_test.rs`：覆蓋 area
+  增刪查與事務化級聯刪除、寫路徑局部更新 / 校驗 / 樂觀鎖、`item_doc` /
+  `marker_doc` / `icon_doc` / `marker_link` 連線圖 / `score`、`item_common`
+  刪除、OAuth 客戶端 / 策略 / 裝置 / QQ 登入、JWKS、快取穩定與刷新。
+  （打點審批流已棄用，`punctuate`/`punctuate_audit` 路由與模型已移除。）
 
 - `SafeEntityTrait` + `impl_safe_operation!` 宏穩定，新域套用模板即可。
 
@@ -238,16 +243,35 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
   輸出，保證自身位元組可重現；不能也不應去對齊一個未定義順序。前端
   `ArchiveSelector` 取 `itemList[0].itemId` 推斷存檔縮圖地區，該取值在
   Java 側本就不穩定，屬於基線缺陷。
-- **`item_doc` / `marker_doc` 的 Java 快取是行程啟動時的快照**。Java 用
-  Caffeine 全量快取分頁，只在顯式重新整理介面被呼叫時重建；實測 Java
-  `item_doc` 共 3,845 筆 / 2 頁，而庫內活資料是 4,115 筆，缺的 270 筆是啟動後
-  寫入的。Rust 按每次建置時讀到的庫內狀態產生（本次為 4,115 筆 / 3 頁），
-  因此**分頁數與筆數在任意時刻都可能與 Java 不同**，這本身不構成實作缺陷；
-  比對檔案內容時必須先對齊兩側的資料快照時點。
+- **Java 的 `item_doc` / `marker_doc` 檔案靜默丟棄 BETA 分組**。Java 把每個
+  `hidden_flag` 分組切頁的入口是 `CacheSplitterEnum.findSplitter(hiddenFlag)`，
+  按**列舉名**匹配分片器：`HiddenFlagEnum` 的取值是
+  `NORMAL/INVISIBLE/BETA/EASTER_EGG`，而 `CacheSplitterEnum` 只宣告了
+  `NORMAL/INVISIBLE/TEST/EASTER_EGG`（`ItemCacheSplitter.splitTest` /
+  `MarkerCacheSplitter.splitTest` 只在位置上對應 flag 2，名稱對不上）。
+  `refreshItemBinaryList` / `refreshMarkerBinaryList` 在 `findSplitter` 返回
+  null 時跳過該組，BETA 分頁因此永遠寫不進 Caffeine、也不出現在 md5 清單裏
+  ——同一份資料實測 Java `item_doc` 只有 3,845 筆，而庫內活資料 4,115 筆，
+  缺的正是 270 筆的 BETA 組。Rust 按 flag id 鍵控分頁並匯出 BETA 分頁
+  （按呼叫者角色的可見性過濾下發：僅 ADMIN 與 MAP_BETA 可見，對應 Java
+  `RoleEnum.userDataLevel` 的同一受眾設計），因此**分頁數與筆數合理地
+  不同**。這是 Java 側未修復的缺陷；比對檔案內容時仍須先對齊兩側的資料
+  快照時點。（本文件早先把這一差距誤歸因爲「Java 快取是行程啓動時的快照」
+  ——不成立：Caffeine 陳舊同樣會讓筆數變少，但缺的分組來自分片器名稱缺口，
+  2026-12-09 已在 Java 原始碼中核實。）
 - **檔案分頁 MD5 不可跨實作重用**。即使欄位順序已按 fastjson2 的字母序輸出，
-  Java `ItemVo.createTime` / `updateTime` 是 `String`（歷史列偶有數字）、
-  GZIP 實作與壓縮等級也不同。Rust 的 MD5 只保證同一實作內穩定；前端快取鍵
-  不得跨後端重用一个檔案 MD5。
+  兩端位元組流仍有三處已知差異：
+
+  - **null 處理不同**。Java 的檔案統一經
+    `JSON.toJSONString(..., JsonUtils.defaultWriteFeatures)` 序列化，該特性集
+    沒有 `WriteNulls`，null 欄位的鍵**整個從 JSON 裏省略**；Rust 的
+    `serialize_compress_md5`（serde）則顯式輸出鍵和 `null`。對 JS 消費方來說
+    唯一的區別在解構預設值上：`undefined`（Java）會取預設值，`null`（Rust）
+    不會。Rust 目前保留顯式 null 形態——這是已知差異，不是一致。
+  - Java `ItemVo.createTime` / `updateTime` 是 `String`（歷史列偶有數字）。
+  - GZIP 實作與壓縮等級也不同。
+
+  Rust 的 MD5 只保證同一實作內穩定；前端快取鍵不得跨後端重用一個檔案 MD5。
 
 > 2026-12-08 的修復把 `marker_doc` 的可見性口徑收斂到與 JSON 端點同一份
 > `valid_marker_ids_query`（補 `marker_item_link` / `item` / `area` 三表軟刪
@@ -368,7 +392,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   尾沿防抖（對齊 Java `DebounceExecutor`）；新增點位不再廣播
   `MarkerLinkageBinaryPurged`；不再廣播 Java 與前端都沒有的
   `IconTagBinaryPurged`——`DELETE /api/cache/iconTag`（`icon` 快取的別名）
-  與本倉庫遺留的 tag / tag_type 寫介面統一改廣播 `IconBinaryPurged`；
+  與本倉庫遺留的 tag / `tag_type` 寫介面統一改廣播 `IconBinaryPurged`；
   `/api/cache/*` 的清除廣播同樣經去抖（Java `CacheController` 也是經
   `CacheService` 的去抖通道發出）。
 - **OAuth token `message`**：`password` 與 `refresh_token` 授權在裝置/IP 策略

@@ -53,12 +53,17 @@ current status.
 ## Current state
 
 - All seven batches are landed end-to-end (entity → DTO → business → route →
-
-test). Business assertions live in `tests/rust/tests/api_db_test.rs`
-(live DB, CI `DB integration` job): area CRUD, `item_doc` BinaryMD5, marker
-tweak, OAuth policy/device/QQ login, JWKS, cache stability and refresh.
-(The punctuate audit is deprecated — its routes and models were removed;
-the `marker_punctuate` staging table remains part of the schema.)
+  test). Real-DB business assertions live across `api_db_test.rs`,
+  `write_validation_test.rs`, `write_integrity_db_test.rs`,
+  `redis_cache_db_test.rs`, `user_db_test.rs`, and `oauth_client_db_test.rs`
+  (run in the CI `DB integration` job with `GCS_TEST_DB=1 GCS_TEST_REDIS=1`,
+  failing closed on Postgres or Redis connection errors), plus `res_db_test.rs`
+  (local compose stack with MinIO): area CRUD and transactional cascade delete,
+  write-path partial updates / validation / optimistic locking, `item_doc` /
+  `marker_doc` / `icon_doc` / `marker_link` graph / `score`, `item_common`
+  delete, OAuth client / policy / device / QQ login, JWKS, and cache stability
+  and refresh. (The punctuate audit is deprecated — its routes and models were
+  removed; the `marker_punctuate` staging table remains part of the schema.)
 
 - The `SafeEntityTrait` + `impl_safe_operation!` macros are stable; new
 
@@ -347,18 +352,44 @@ either of them:
   nor desirable. The frontend `ArchiveSelector` reads
   `itemList[0].itemId` to pick the archive thumbnail area, and that value is
   already unstable on the Java side -- a baseline defect.
-- **The Java archive caches are snapshots taken at process start.** Java keeps
-  every page in Caffeine and only rebuilds on the explicit refresh endpoint.
-  Measured: Java `item_doc` serves 3,845 items across 2 pages while the live
-  table holds 4,115 -- the missing 270 were written after the 2026-12-02 start.
-  Rust rebuilds from whatever the table holds (4,115 items / 3 pages here), so
-  **page counts and item counts may legitimately differ at any instant**. Any
-  archive comparison has to align both sides to the same data snapshot first.
+- **Java's `item_doc` / `marker_doc` archives silently drop the BETA group.**
+  Java splits each `hidden_flag` group into pages through
+  `CacheSplitterEnum.findSplitter(hiddenFlag)`, which matches splitters by
+  **enum name**: `HiddenFlagEnum` has `NORMAL/INVISIBLE/BETA/EASTER_EGG` while
+  `CacheSplitterEnum` only declares `NORMAL/INVISIBLE/TEST/EASTER_EGG`
+  (`ItemCacheSplitter.splitTest` / `MarkerCacheSplitter.splitTest` correspond
+  to flag 2 by position, never by name). `refreshItemBinaryList` /
+  `refreshMarkerBinaryList` skip a group when `findSplitter` returns null, so
+  the BETA pages are never written into Caffeine and never appear in the md5
+  list — measured on identical data, Java `item_doc` serves 3,845 items while
+  the live table holds 4,115 and the 270-item BETA group is missing.
+  Rust keys its pages by flag id and exports the BETA page (visibility is
+  filtered by the caller's role: only ADMIN and MAP_BETA see it, matching the
+  audience Java's `RoleEnum.userDataLevel` design intends), so **page counts
+  and item counts legitimately differ**. This is a Java-side defect left
+  unfixed; archive comparisons still have to align both sides to the same data
+  snapshot first. (An earlier revision of this document misattributed the gap
+  to "Java caches being a process-start snapshot" — wrong: a stale Caffeine
+  cache would also shrink the count, but the missing group is the
+  splitter-name gap, verified in Java source 2026-12-09.)
 - **Archive page MD5 must not be reused across implementations.** Field order
-  now follows fastjson2's alphabetical output, but Java's `ItemVo.createTime`
-  and `updateTime` are `String` (with the occasional numeric legacy row) and
-  the GZIP implementation and level differ as well. A Rust MD5 is only stable
-  within Rust; clients must not share an archive cache key across backends.
+  now follows fastjson2's alphabetical output, but the byte streams still
+  differ in three known ways:
+
+  - **Null handling is different.** Java serializes every archive through
+    `JSON.toJSONString(..., JsonUtils.defaultWriteFeatures)` whose feature set
+    has no `WriteNulls`, so a null field's key is **omitted from the JSON
+    entirely**; Rust's `serialize_compress_md5` (serde) emits the key with an
+    explicit `null`. For a JS consumer the only visible difference is in
+    destructuring defaults: `undefined` (Java) takes the default, `null`
+    (Rust) does not. Rust currently keeps the explicit-null shape; it is a
+    known difference, not parity.
+  - Java's `ItemVo.createTime` / `updateTime` are `String` (with the occasional
+    numeric legacy row).
+  - The GZIP implementation and compression level differ as well.
+
+  A Rust MD5 is only stable within Rust; clients must not share an archive
+  cache key across backends.
 
 > The 2026-12-08 fix collapsed `marker_doc` visibility onto the same
 > `valid_marker_ids_query` the JSON endpoints use (adding the
@@ -515,7 +546,7 @@ have since been closed.)
   trailing-edge 30 s debounce (matching Java `DebounceExecutor`). Marker create
   no longer emits `MarkerLinkageBinaryPurged`; the `IconTagBinaryPurged` event
   (unknown to both Java and the frontend) is gone — `DELETE /api/cache/iconTag`
-  (an alias of the `icon` cache) and this repository's legacy tag / tag_type
+  (an alias of the `icon` cache) and this repository's legacy tag / `tag_type`
   write endpoints now emit `IconBinaryPurged` instead; the `/api/cache/*`
   purge broadcasts go through the same debounce (Java's `CacheController`
   reaches them through `CacheService` too).
