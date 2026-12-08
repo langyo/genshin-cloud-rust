@@ -191,8 +191,9 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 核實並更正，2026-12-02 經確認補實現）。這是對齊套件 `invariant.icon.dangling-ref`
 與 `cross-entity.test.ts` 對應用例上的有意差異，需在前端側登記豁免。
 
-本輪之後仍未閉合的跟進項：地區更新不校驗客戶端 `version`（Java 對過期
-版本返回 `data:false`）。
+~~本輪之後仍未閉合的跟進項：地區更新不校驗客戶端 `version`~~ ——2026-12-09
+閉合：`POST /api/area/update` 現按客戶端 `version` 條件更新，過期返回
+`data:false`（見下方 2026-12-09 波次）。
 
 ### 2026-12-02 全量重放確認的其餘刻意偏差
 
@@ -419,6 +420,205 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   不過濾（對齊 Java `SysUserDao.searchPage`）。
 - **`GET /api/res/get` 與 `PUT /api/res/upload/image`**：統一返回 `ResourceUploadVo`；
   未命中或未提供有效路徑時返回 `{"filePath": "", "fileUrl": ""}`（不再返回 `{}`）。
+
+## 2026-12-09 寫路徑、檔案與積分對齊波次（第一波修復）
+
+對照 Java 原始碼逐端點核實的契約修復，以及 Java 自身行為有誤時的刻意偏差。
+每條寫清端點、Java 怎麼做（類別名 + 方法）、Rust 怎麼做、爲什麼。
+
+### 寫路徑（area / icon / icon_type / item_type / item / item_common）
+
+- **樂觀鎖策略**（`area/update`、`icon/update`、`item_type/update`、
+  `icon_type/update`）：請求攜帶 `version` 時按客戶端版本做條件更新——
+  `area/update` / `icon/update` 版本不符返回 `data:false` 且不寫庫（Java
+  `AreaService.updateArea` / `IconService.updateIcon` 的
+  `updateById(...) == 1`）。**未攜帶** `version` 時 Rust 沿用庫內當前版本
+  做條件更新並自增（Java 的 `OptimisticLockerInnerInterceptor` 在實體
+  version 爲 null 時不校驗也不遞增——只有 `icon/update` 會遇到新實體；其餘
+  端點先查庫再 `copyNotNull`，實際本來就按庫內版本條件更新）。理由：並發
+  寫入不能靜默互相丟更新。
+- **`item_type/update` / `icon_type/update` 攜帶過期 `version`**：Java
+  `ItemTypeService.updateItemType` / `IconTypeService.updateIconType` 忽略
+  `updateById` 影響列數——不寫庫卻返回 `data:true`；Rust 拒寫並返回業務
+  錯誤「数据已更新，请刷新后重试」（HTTP 200 + `errorStatus: 500`；不用
+  403——前端對任何 401/403 都會登出）。
+- **`item_type/update` / `icon_type/update` 未提交 `parentId`**：Java 的
+  `!Objects.equals(entity.getParentId(), dto.getParentId())` 把「缺省」
+  誤判爲變化，會把原父級錯誤地標成末端（`recalculate*IsFinal(parentId,
+  true)`）；Rust 只在顯式提交了不同的 `parentId` 時才聯動新舊父級的
+  `isFinal`。
+- **`item/update/{editSame}`**（Java `ItemService.updateItem`）：
+  - `typeIdList` 缺省或爲 `null`：Java `new HashSet<>(null)` 拋 NPE → 500；
+    Rust 保持現有關聯不動。
+  - `editSame == 1` 且自身物品已與同名集合重合：Java 的 `itemIds` 不去重——
+    返回 `[id, id, …]`、重複寫 history、重複插 `item_type_link`；Rust 按
+    出現順序去重。
+  - 提交了庫裏不存在的 `id`：Java 不報錯（`selectList` 查不到就跳過）但
+    返回值仍含該 id；Rust 同樣不報錯、返回值保留該 id，但類型關聯只對
+    真實存在的物品寫。
+  - `defaultCount`：Java `updateItem` 的 `.set(...)` 列表漏了這個欄位，
+    編輯永不生效；Rust 提交了就更新。
+  - Rust 的 `itemIds` 恰爲 `[自身 id] + 按請求裏新 name 查到的未刪除同名
+    物品`，路由對 `editSame` 做嚴格 `== 1` 判定（Java 是
+    `editSame.equals(1)`，`editSame = 2` 只改自身）。返回 `List<Long>` 的
+    `allItemIds`（與 Java 及前端 `listItemById({ data: ids })` 一致）。
+- **`icon/update` 版本過期**：Java 先改 `icon_type_link` 再發現版本不符
+  返回 `false`——而返回 `false` 不觸發 `@Transactional` 回滾，分類關聯
+  已被改掉；Rust 先比對版本，過期即不改圖標列與分類關聯，返回
+  `data:false`。
+- **`area/update` / `icon/update` 的 `id` 缺省或不存在**：Java `selectOne`
+  返回 null 後 NPE → 500；Rust 返回業務錯誤「地区不存在」/ `Icon not
+  found`。
+- **`DELETE /api/area/{id}` 級聯刪除**：Java 的 `deleteMarkerAndItemInArea`
+  誤把 `areaIdList` 傳給 `deleteBatchIds`（把地區 id 當物品 id 刪）；Rust
+  按物品 id 軟刪，並且整條級聯（子樹地區、物品、點位關聯、獨佔點位、父級
+  `isFinal` 重算）在同一事務裏提交（Java `deleteArea` 有 `@Transactional`；
+  Rust 此前沒有事務）。
+- **`item_type/add`** 新建節點恆爲末端（Java `addItemType.withIsFinal(true)`）；
+  **`item_type/move/-1`** 可把子分類提升爲根分類（Java `moveItemType` 不要求
+  目標存在）。
+- **icon 標籤校驗（對齊修復，非偏差）**：`icon/add` 標籤不做 trim、空白報
+  「图标标签不能为空」、查重包含已軟刪列（Java `getIcon(tagName, true)`）、
+  文案「图标标签 [x]已存在」（無空格）；`icon/update` 查重只看未刪除的
+  其它圖標（`getIcon(tagName, false)`）、文案「图标标签 [x] 已存在」（有
+  空格）；`urlVariants` 缺省落 `{}`（Java
+  `JsonUtils.merge(new HashMap<>(), …)`）。
+- **局部更新語義（對齊 Java，契約更新）**：`icon/update`、
+  `icon_type/update`、`item_type/update`、`item/update` 的業務欄位全部
+  可空——缺省或 `null` 表示保持庫中原值（Java `BeanUtils.copyNotNull` /
+  MyBatis-Plus `NOT_NULL` 策略）。
+- **`item_common/delete/{itemId}`** 返回是否真的刪掉了一列（未刪除的關聯列
+  `rows_affected == 1`）；重複刪除或不存在返回 `data:false`（與 Java
+  `ItemCommonService.deleteCommonItem` 的 `delete(...) == 1` 一致）。
+
+### 二進位檔案與積分
+
+- `item_doc` / `marker_doc` 保留 BETA 分頁：Java 因 `CacheSplitterEnum` 的名稱
+  缺口丟掉該分組（見上文 2026-12-08 節）；Rust 不復刻該缺陷。
+- **`marker_doc` 分頁檔案**：點位按 id 升序；每個點位的 `itemList` 按 itemId
+  升序（Java `getMarkerVoGroups` 顯式 `.sorted(comparingLong(itemId))`）；
+  沒有有效物品關聯的點位不進檔案（Java 同樣過濾 `itemList` 爲空的點位）；
+  `list_markers` 與差異快照的順序語義不變。
+- **`item_doc`**：`typeIdList` 按 typeId 升序；`count` 只累加可被本組 flag
+  覆蓋的桶（Java `getItemVoGroups`）。
+- **`icon_doc`** 輸出 Java `IconVo` 的 11 個欄位（`version` / `id` /
+  `creatorId` / `createTime` / `updaterId` / `updateTime` / `tag` /
+  `typeIdList` / `url` / `urlVariants` / `description`），不再輸出遺留的
+  `name`。
+- **`marker_link` 連線圖**的關係 id 用確定且全域唯一的 `c{seq}`（原先每組從
+  `c0` 重新編號，同組不同 action 的關聯在 `relRefs` 裏互相覆蓋）；Java 每條
+  用隨機 UUID（`AccumulatorCache.newId()` → `IdUtil.fastSimpleUUID()`），
+  Rust 改用確定性計數器，保證同一份資料多次匯出的 md5 穩定。
+- **score**：僅 `scope == "PUNCTUATE"` 時生成 / 查詢；其它 scope 生成不寫庫
+  返回 `ok`、查詢返回空陣列（與 Java `ScoreGenerateService` /
+  `ScoreDataService` 一致）。`score/data` 每列附帶 6 欄位的
+  `SysUserSmallVo`（`username` / `nickname` / `qq` / `phone` / `logo` /
+  `remark`），包含已軟刪用戶（Java `UserAppenderService` /
+  `selectUserWithDelete` 口徑）；用戶不存在時 6 欄位全爲 `null`。
+- **檔案 md5 的口徑**：欄位按 key 字母序序列化、null 鍵顯式輸出（Java
+  省略 null 鍵——見上文 2026-12-08 節）；md5 **只在同一實作內穩定**，
+  不能跨實作當快取鍵。
+
+### 執行與測試
+
+- **`DB_HOST` / `REDIS_HOST` 預設值從 `localhost` 改爲 `127.0.0.1`**：
+  Windows 上 `localhost` 先解析成 `::1`，Docker Desktop 發布的埠常常只
+  監聽 IPv4，連線會掛到逾時而不是回退。MinIO 的預設位址不變（HTTP 客戶端
+  自行在位址族之間回退）。
+- **真庫測試門控**：
+  - `GCS_TEST_DB` 未設定時真庫測試跳過；**設定後連不上 Postgres 直接
+    失敗**（不再靜默算通過）；
+  - 新增 `GCS_TEST_REDIS`：設定後 Redis 缺失 / 不可達 / PING 失敗同樣直接
+    失敗；未設定時降級並列印提示；
+  - `res_db` 需要 MinIO；CI 的 `DB integration` job 不跑它；
+  - CI 的 `DB integration` job 現在帶 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 並
+    顯式設定 `DB_HOST` / `REDIS_HOST`，只跑 `user_db`、`api_db`、
+    `redis_cache_db`、`write_integrity_db`、`write_validation`、
+    `oauth_client_db` 六個二進位目標；
+  - 本地並行跑多個工作區時，每個 runner 必須用獨佔的 `DB_SCHEMA`（這些
+    測試會刪並重建所設定 schema 裏的表）**和獨佔的 Redis 實例**：後端把
+    檔案結果快取在 Redis 的 1 號庫（庫號在 `packages/database/src/lib.rs`
+    裏寫死，沒有環境變數可改），鍵形如 `binmd5:result:{epoch}:…`；不同
+    schema 共用一個 Redis 會互相讀到對方的檔案分頁，造成假失敗或假通過；
+  - Windows 上跑真庫測試同樣要能連上 IPv4 回環位址（預設主機已是
+    `127.0.0.1`；若顯式設定請用 `127.0.0.1` 而不是 `localhost`）。
+
+## 2026-12-09 鑑權與系統域對齊波次
+
+- **公告富文字轉換器 `transformer: "Unity"` 未實裝**：Java 的
+  `H2UnityTransformer`（jsoup 白名單清洗 + 標籤映射的完整管線，
+  `helper/transformer/` 下 20 個檔案）會把 HTML 轉成 Unity 富文字；Rust 在
+  轉換器未知**以及** `Unity` 時都原樣返回內容——「未知轉換器內容不變」與
+  Java `HtmlTransformerEnum.find` 未命中的行爲一致，但 `Unity` 這條路徑
+  兩端輸出不同（Java 返回轉換後文字，Rust 返回原始 HTML）。仍列爲待跟進
+  （見上文 2026-11 信封波次的留待跟進清單）。
+- **公告 `add` 缺 `title`** 寫空字串；Java 插入 NULL，隨後列表按 title 排序
+  （`String.CASE_INSENSITIVE_ORDER`）時 NPE。
+- **`POST /system/archive/save/{slot}`** 對不存在的槽位會建立（Java
+  `saveArchive` 對 null 實體 NPE → 500）。
+- **`restore` 對缺失槽位**報「存档为空，无历史存档」（Java
+  `restoreArchive` 該路徑 NPE → 500）。
+- **`update_safety_strict` 樂觀鎖衝突返回業務錯誤「数据已更新，请刷新后
+  重试」**——Java 側對應行爲是 `data:false`（area / icon update 攜帶過期
+  客戶端版本時）或不寫庫卻返回 `data:true`（`item_type` / `icon_type`）。第一波
+  寫路徑條目裏 Java 本身返回 `data:false` 的場景（area / icon 攜帶客戶端
+  version）保持 Java 口徑；其餘衝突路徑（未攜帶 version、`item_type` /
+  `icon_type` 的全部過期）走該業務錯誤。
+- **公告有效期欄位解析失敗時回落爲 `now`**（Java Jackson 給 400）；既有
+  行爲，登記備查。
+- **閘道配置漂移與公告寫權限**：倉庫裏的 Java `bootstrap.yml` 沒有
+  `/api/notice/**` → MAP_MANAGER 的條目，線上 Nacos 配置有；Rust 按**線上
+  配置**把公告增刪改放行給 MAP_MANAGER（`ExtractManager`）。以線上配置爲
+  準。
+- **訪客門檻（`ExtractMapUser`）**：`/system/role/list`、
+  `/system/user/info/**`、`/system/user/update`、
+  `/system/user/update_password`、`/system/archive/**`、
+  `/api/history/get/**` 現在對 VISITOR（角色 5）與匿名（`client_credentials`）
+  權杖返回空體 403（對齊 Java 閘道 `SecurityFilter` 的 sort 比較）；函式層
+  的 `require_non_anonymous` 保留作縱深防禦。**前端影響**：前端對任何
+  401/403 都會登出——角色 5 的登入用戶存取這些路徑會被登出，Java 行爲
+  相同。
+- **`POST /system/user/info/userList` 收緊到 MAP_MANAGER**：Java 閘道對任何
+  登入用戶開放（返回全體用戶的手機 / QQ / 備註）；Rust 收緊——更安全的
+  有意收緊，在此補登記。
+- **`GET /system/user/info/{id}`**：非本人且角色低於 MAP_MANAGER → 業務
+  錯誤「权限不足，无法查看其他用户信息」（HTTP 200 + `errorStatus: 500`，
+  不是 403、不觸發登出；對齊 Java `SysUserController.getUserInfo`）；用戶
+  不存在 → 「用户不存在」（Java `SysUserDao.getUserNotNull` 文案）；通過
+  校驗後返回完整 12 欄位 `SysUserVo`（含 `version` / `updaterId` /
+  `updateTime` / `qq` / `phone` / `accessPolicy`），控制器層不再做欄位
+  脫敏。
+- **`POST /system/user/update` 改他人資料** → 業務錯誤「权限不足，无法更新
+  其他用户信息」（不再是真實 403）；**`POST /system/user/update_password`
+  改他人密碼** → 「无法更改其他用户的密码！」且**沒有 Admin 例外**（Java
+  同樣沒有例外；管理員改密走 `update_password_by_admin`）。
+- **公告寫語義**（對齊 `NoticeService`）：`add` / `update` 的 `channel`
+  缺省 / null / 空列表都報「公告频道不能为空」（業務錯誤，不是 400）；
+  `update` 是部分更新（缺省或 `null` 的 `title` / `content` / `sortIndex`
+  保持原值，而 `validTimeStart` / `validTimeEnd` 始終顯式寫入、缺省或傳
+  `null` 均清空——Java 唯二顯式 `.set` 的欄）；`update` 寫 `updaterId`
+  爲當前操作者（Java `Notice.updaterId` 帶 `fill = INSERT_UPDATE`）；刪除或
+  更新不存在的公告返回 `data:false` 而不是報錯（Java `1 == mapper 結果`）；
+  列表 `transformer` 是自由字串，未知取值忽略；列表裏公告 `createTime`
+  恆爲 `null`（Java 的 `NoticeDto` 沒有這個欄位）。
+- **`POST /api/history/get/list` 時間過濾按毫秒解析**：
+  `createTimeStart` / `createTimeEnd` 在 Java 是 `java.sql.Timestamp` 欄位
+  （`HistorySearchDto`）——數字按毫秒、字串按 ISO-8601；此前 Rust 按
+  秒解析（傳毫秒區間靜默得到空頁）。超出可表示範圍走內部錯誤（Java 同樣
+  是 SQL datetime 溢位 → 500「请求失败」）。
+- **存檔文案對齊**（Java `SysUserArchiveService`）：`last/{slot}` 與
+  `history/{slot}` 槽位不存在都報「存档不存在」（此前 `last` 返回
+  `data:null`、`history` 報「槽位不存在」）；`PUT /system/archive/{slot}/
+  {name}` 槽位已存在報「槽位下标冲突，请重新选择下标」（Java
+  `createSlotAndSaveArchive`；此前 Rust 是覆蓋寫歷史）；`rename` / `delete`
+  的「槽位不存在」不變。
+- **`POST /system/action_log/list` 的 `extraData` 任意 JSON 回顯**：Java 的
+  `SysActionLog.extraData` 是 `Map<String, Object>`；共用庫裏有 Java 閘道
+  寫入的 `DSP_ISSUE` 列（`{"sign","exp","traceTag"}`），此前 Rust 按強類型
+  解碼會讓含該記錄的整頁列表報錯。
+- **`POST /system/user/info/userList` 排序鍵新增 `updateTime+` /
+  `updateTime-`**（Java `SysUserDao.searchPage` 的 SortConfig 註冊了 id /
+  nickname / createTime / updateTime 四組；此前 Rust 反序列化 400）。
 
 ## 跟進事項
 
