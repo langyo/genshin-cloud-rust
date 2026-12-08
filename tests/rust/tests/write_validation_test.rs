@@ -46,7 +46,8 @@ use _database::models::{
 };
 use _functions::functions::api::{
     area as area_fns, icon as icon_fns, icon_type as icon_type_fns, item as item_fns,
-    marker as marker_fns, marker_link as marker_link_fns, score as score_fns,
+    item_type as item_type_fns, marker as marker_fns, marker_link as marker_link_fns,
+    score as score_fns,
 };
 use _functions::functions::system::{
     device as device_fns, invitation as invitation_fns, user as user_fns,
@@ -60,6 +61,7 @@ use _utils::{
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
         icon::{IconAddRequest, IconUpdateRequest},
         icon_type::IconTypeUpdateRequest,
+        item_type::ItemTypeUpdateData,
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
     },
@@ -327,6 +329,85 @@ async fn icon_type_update_guards_run_before_any_query() {
         .await
         .expect("missing id returns false without DB lookup");
     assert_eq!(resp.data, Some(false));
+}
+
+#[test]
+fn item_type_update_request_follows_jackson_semantics() {
+    let only_name: ItemTypeUpdateData = parse(json!({"id": 10, "name": "renamed"}));
+    assert_eq!(only_name.id, Some(10));
+    assert_eq!(only_name.version, None);
+    assert_eq!(only_name.hidden_flag, None);
+    assert_eq!(only_name.icon_id, None);
+    assert_eq!(only_name.content, None);
+    assert_eq!(only_name.parent_id, None);
+    assert_eq!(only_name.is_final, None);
+    assert_eq!(only_name.sort_index, None);
+
+    let coerced: ItemTypeUpdateData = parse(json!({
+        "id": "10",
+        "version": "3",
+        "hiddenFlag": "1",
+        "iconId": "289",
+        "parentId": "-1",
+        "sortIndex": "5",
+        "isFinal": "true",
+        "unknownField": [1],
+    }));
+    assert_eq!(coerced.id, Some(10));
+    assert_eq!(coerced.version, Some(3));
+    assert_eq!(coerced.hidden_flag, Some(HiddenFlag::Hidden));
+    assert_eq!(coerced.icon_id, Some(289));
+    assert_eq!(coerced.parent_id, Some(-1));
+    assert_eq!(coerced.sort_index, Some(5));
+    assert_eq!(coerced.is_final, Some(true));
+
+    let nulled: ItemTypeUpdateData = parse(json!({
+        "id": 10,
+        "version": null,
+        "hiddenFlag": null,
+        "iconId": null,
+        "content": null,
+        "parentId": null,
+        "isFinal": null,
+        "sortIndex": null,
+    }));
+    assert_eq!(nulled.version, None);
+    assert_eq!(nulled.hidden_flag, None);
+    assert_eq!(nulled.icon_id, None);
+    assert_eq!(nulled.content, None);
+    assert_eq!(nulled.parent_id, None);
+
+    must_be_rejected::<ItemTypeUpdateData>(json!({"id": "abc"}));
+    must_be_rejected::<ItemTypeUpdateData>(json!({"id": 1, "version": "abc"}));
+    must_be_rejected::<ItemTypeUpdateData>(json!({"id": 1, "hiddenFlag": 9}));
+}
+
+#[tokio::test]
+async fn item_type_update_guards_run_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    for body in [json!({"id": 5, "parentId": 5}), json!({})] {
+        let err = item_type_fns::do_update(&map, auth.clone(), parse(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            business_message(err),
+            "物品类型ID不允许与父ID相同，会造成自身父子",
+            "{body}"
+        );
+    }
+    let resp = item_type_fns::do_update(&map, auth.clone(), parse(json!({"parentId": -1})))
+        .await
+        .expect("missing id returns false without DB lookup");
+    assert_eq!(resp.data, Some(false));
+
+    let err = item_type_fns::do_move_to_target(&map, auth, 5, vec![5])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        business_message(err),
+        "物品类型ID不允许与父ID相同，会造成自身父子"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2553,6 +2634,241 @@ async fn icon_type_write_paths_against_db() {
         .unwrap();
     assert_eq!(row.name, final_name);
     assert_eq!(row.version, cur_ver + 1);
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 物品分类新增 / 修改 / 移动（Java `ItemTypeService.addItemType:123-136` /
+/// `updateItemType:151-173` / `moveItemType:189-215`）：
+/// 根分类新增 is_final 恒为 true、部分更新保持 hiddenFlag/iconId/content/parentId、
+/// 客户端过期 version 严格报错、move/-1 将子分类提升为根分类。
+#[tokio::test]
+async fn item_type_write_paths_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_itp_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("itp_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    // 1) add: 新建根分类（parentId = -1，不传 isFinal）→ is_final 恒为 true
+    let root = item_type_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "name": format!("{run}_root"),
+            "parentId": -1,
+        })),
+    )
+    .await
+    .expect("add root item_type")
+    .data
+    .expect("root id");
+    let root_row = item_type_model::Entity::find_safety_by_id(root)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        root_row.is_final,
+        "Java addItemType:128-129 always creates new root with is_final = true"
+    );
+
+    // 2) add child with hiddenFlag=1, iconId=289, content='secret-content', sortIndex=7
+    let child = item_type_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "name": format!("{run}_child"),
+            "parentId": root,
+            "hiddenFlag": 1,
+            "iconId": 289,
+            "content": "secret-content",
+            "sortIndex": 7,
+        })),
+    )
+    .await
+    .expect("add child item_type")
+    .data
+    .expect("child id");
+    let root_after_child = item_type_model::Entity::find_safety_by_id(root)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !root_after_child.is_final,
+        "parent becomes non-leaf after adding child"
+    );
+
+    // 3) update: 仅提交 id + name（不带 hiddenFlag / iconId / content / parentId / isFinal / version）
+    //    必须保持原值，不能把隐藏分类公开或清空 iconId / content
+    let renamed = format!("{run}_child_v2");
+    assert_eq!(
+        item_type_fns::do_update(
+            &map,
+            admin.clone(),
+            parse(json!({"id": child, "name": renamed})),
+        )
+        .await
+        .expect("partial update item_type")
+        .data,
+        Some(true)
+    );
+    let child_row = item_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_row.name, renamed);
+    assert_eq!(
+        child_row.hidden_flag,
+        HiddenFlag::Hidden,
+        "omitted hiddenFlag must not reset to Visible(0)"
+    );
+    assert_eq!(
+        child_row.icon_id, 289,
+        "omitted iconId must not reset to 0"
+    );
+    assert_eq!(
+        child_row.content.as_deref(),
+        Some("secret-content"),
+        "omitted content must not be cleared to NULL"
+    );
+    assert_eq!(child_row.parent_id, root);
+    assert_eq!(child_row.sort_index, 7);
+
+    // 显式 null 等价于缺省
+    assert_eq!(
+        item_type_fns::do_update(
+            &map,
+            admin.clone(),
+            parse(json!({
+                "id": child,
+                "name": renamed,
+                "hiddenFlag": null,
+                "iconId": null,
+                "content": null,
+                "parentId": null,
+                "sortIndex": null,
+                "version": null,
+            })),
+        )
+        .await
+        .expect("partial update with nulls")
+        .data,
+        Some(true)
+    );
+    let child_after_nulls = item_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_after_nulls.hidden_flag, HiddenFlag::Hidden);
+    assert_eq!(child_after_nulls.icon_id, 289);
+    assert_eq!(child_after_nulls.content.as_deref(), Some("secret-content"));
+    let cur_ver = child_after_nulls.version;
+
+    // 4) update: 客户端过期 version → 严格业务错误且不写库；匹配 version → 成功并递增
+    let err = item_type_fns::do_update(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "id": child,
+            "version": 999,
+            "name": format!("{run}_stale"),
+            "parentId": -1,
+        })),
+    )
+    .await
+    .expect_err("stale version must fail strictly");
+    assert_eq!(business_message(err), "数据已更新，请刷新后重试");
+    let still = item_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.name, renamed);
+    assert_eq!(still.parent_id, root);
+    assert_eq!(still.version, cur_ver);
+
+    let v3_name = format!("{run}_child_v3");
+    assert_eq!(
+        item_type_fns::do_update(
+            &map,
+            admin.clone(),
+            parse(json!({"id": child, "version": cur_ver, "name": v3_name})),
+        )
+        .await
+        .expect("matching version update")
+        .data,
+        Some(true)
+    );
+    let after_ok = item_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_ok.name, v3_name);
+    assert_eq!(after_ok.version, cur_ver + 1);
+
+    // 5) move/-1: 把子分类提升为根分类（Java moveItemType:189-215 不要求目标存在）
+    assert_eq!(
+        item_type_fns::do_move_to_target(&map, admin, -1, vec![child])
+            .await
+            .expect("move child to root (-1) must succeed")
+            .data,
+        Some(true)
+    );
+    let moved_child = item_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved_child.parent_id, -1);
+    let root_after_move = item_type_model::Entity::find_safety_by_id(root)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        root_after_move.is_final,
+        "old parent becomes leaf again after child moved to root"
+    );
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }
