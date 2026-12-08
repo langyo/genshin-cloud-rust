@@ -47,6 +47,17 @@ across replicas.
 | Marker link doc | `/api/marker_link_doc` | Single-blob marker-link archives: flat list and adjacency graph (`all_list_bin` / `all_graph_bin`). |
 | Tag doc | `/api/tag_doc` | Single-blob GZIP-compressed tag-archive download (`all_bin`). |
 
+Archive page facts worth knowing when diffing the two backends: the BETA
+(hidden-flag 2) group is exported as its own page for roles that may see it
+(Java's `CacheSplitterEnum` name gap silently drops it); marker pages ascend
+by marker id and each marker's `itemList` ascends by itemId; item pages carry
+`typeIdList` ascending by typeId and a `count` that only sums the buckets the
+group's flag can cover; the icon blob is the 11-field Java `IconVo` shape
+(with `tag`, without the legacy `name`); the linkage graph names its relation
+ids `c1`, `c2`, … deterministically and globally uniquely, so the same data
+always exports the same MD5. Archive MD5s are stable within one implementation
+only — never share them across backends as cache keys.
+
 ## Cache invalidation — admin refresh endpoints
 
 The `cache` domain exposes admin-only `DELETE` endpoints (mirroring the Java
@@ -110,6 +121,22 @@ fixed and never echoes internal decoding details.
 > Deliberate deviation: the Java gateway lets a `Basic` header through on
 > protected paths (`TokenConvertFilter`'s `token.contains("Basic")`); this
 > backend requires a valid bearer on every protected path instead.
+
+Role thresholds mirror the Java gateway `SecurityFilter` sort comparison
+(smaller role ordinal = higher privilege) and the **live Nacos**
+`authorities-filter` configuration:
+
+- **MAP_USER and above (`ExtractMapUser`, role ≤ 4)**: `/system/role/list`,
+  `/system/user/info/**`, `/system/user/update`,
+  `/system/user/update_password`, `/system/archive/**`, `/api/history/get/**`.
+  Both VISITOR (role 5) accounts and anonymous `client_credentials` tokens
+  receive an empty-body 403. Because the frontend logs out on any 401/403, a
+  signed-in role-5 user hitting these paths is logged out — identical to Java.
+- **MAP_MANAGER and above (`ExtractManager`, role ≤ 1)**: base-data writes,
+  notice `add` / `update` / `delete` (following the live Nacos config; the
+  in-repo Java `bootstrap.yml` drifted and omits `/api/notice/**`), and
+  `POST /system/user/info/userList` (deliberately tightened from Java's
+  any-signed-in-user access).
 
 ### Client authentication on `/oauth/token`
 
@@ -370,9 +397,48 @@ Behaviour notes per endpoint:
   answer (all visible areas) instead of the Java 500.
 - `POST /api/area/get/{id}` carries the same `users` map.
 - `POST /api/area/update`: fields the body omits keep their stored value
-  (Java `BeanUtils.copyNotNull`); `version` is optional.
+  (Java `BeanUtils.copyNotNull`); `version` is optional — a request that
+  carries it and no longer matches answers `data:false` without writing
+  (Java `AreaService.updateArea`, `updateById == 1`), while an omitted
+  `version` conditions on the stored one; a missing or unknown `id` answers
+  the business error `地区不存在`.
 - `PUT /api/area/add` copies the public items (`item_area_public`) into the
   new area (Java `createArea`).
+- `DELETE /api/area/{id}` recursively soft-deletes the subtree areas, their
+  items (by item id — Java's `deleteMarkerAndItemInArea` mistakenly passes
+  `areaIdList` to `deleteBatchIds`), marker-item links, exclusive markers, and
+  recalculates the parent's `isFinal` in a single transaction (Java
+  `@Transactional`).
+- `PUT /api/icon/add` validates the tag like Java `IconService.createIcon`:
+  blanks (no trim) answer `图标标签不能为空`, duplicate detection includes
+  soft-deleted rows and answers `图标标签 [x]已存在` (no space); a missing
+  `urlVariants` stores `{}`.
+- `POST /api/icon/update` is a partial update (Java `IconService.updateIcon`):
+  omitted `url` / `description` / `typeIdList` keep their stored values,
+  blanks answer `图标标签不能为空`, duplicate detection looks at other live
+  icons only and answers `图标标签 [x] 已存在` (with a space); a stale client
+  `version` answers `data:false` and touches neither the icon row nor its
+  category links; a missing or unknown `id` answers the business error
+  `Icon not found`.
+- `POST /api/item/update/{editSame}` is a partial update returning the
+  `List<Long>` of affected ids (`allItemIds`, consumed by the frontend as
+  `listItemById({ data: ids })`). `editSame` is compared strictly to `1`
+  (`editSame = 2` edits only the item itself); the id list is the item plus
+  the not-deleted same-name items matching the request's new name, deduplicated;
+  a `typeIdList` that is absent or `null` keeps the existing links (Java NPEs);
+  ids that do not exist stay in the answer but are not written; `defaultCount`
+  is updatable (Java's update statement skips it).
+- `POST /api/item_type/update` / `POST /api/icon_type/update`: all business
+  fields are optional and keep their stored values when omitted; a stale
+  `version` answers the business error `数据已更新，请刷新后重试` (Java
+  silently writes nothing yet answers `data:true`); an omitted `parentId`
+  leaves the old parent and does not relink either parent's `isFinal`.
+  `PUT /api/item_type/add` always creates a leaf (Java `withIsFinal(true)`)
+  and `POST /api/item_type/move/-1` promotes a child type to root.
+- `DELETE /api/item_common/delete/{itemId}` answers `data:true` only when a
+  live link row was soft-deleted (`rows_affected == 1`, Java
+  `ItemCommonService.deleteCommonItem`); a repeat delete or unknown item
+  answers `data:false`.
 - `PUT /api/marker/single`: `markerCreatorId` is always the caller (Java fix
   of 2026-08-13). `POST /api/marker/single`: an omitted `markerTitle` /
   `position` / `hiddenFlag` / `picture` / `pictureCreatorId` keeps the
@@ -419,9 +485,61 @@ Behaviour notes per endpoint:
   edited. It defaults `roleId` to VISITOR, `remark` to `""` and
   `accessPolicy` to `[]`; `DELETE /system/invitation/{id}` is idempotent
   (`data:true`).
+- `PUT /api/notice/add` / `POST /api/notice/update` reject an absent, null or
+  empty `channel` with the Java text `公告频道不能为空`
+  (`NoticeService.createNotice` / `updateNotice` — a business error, not a
+  400); `add` stores an empty string when `title` is omitted (Java inserts
+  NULL and later NPEs on title sort). `POST /api/notice/update` is a partial
+  update: omitted or `null` `title` / `content` / `sortIndex` keep their
+  stored values, while `validTimeStart` / `validTimeEnd` are always written
+  explicitly (omitted or `null` clears them, matching Java's `.set`; an
+  unparseable non-null value falls back to `now`), and `updaterId` is stamped
+  with the caller (Java `Notice.updaterId`, `fill = INSERT_UPDATE`).
+  Updating or deleting a missing notice answers `data:false` instead of an
+  error (Java `1 == mapper result`). The list's `transformer` is a free
+  string — unknown values are ignored like Java's `HtmlTransformerEnum.find`
+  miss (`Unity` conversion itself is not implemented; content passes through
+  unchanged), and the list's `createTime` is always `null` (Java's
+  `NoticeDto` has no such field).
+- `POST /api/history/get/list` parses `createTimeStart` / `createTimeEnd` as
+  `java.sql.Timestamp` values: numbers are epoch milliseconds (numeric
+  strings accepted), strings ISO-8601. Values beyond the representable range
+  fail as an internal error like Java's SQL datetime overflow (500
+  `请求失败`).
+- Archive slots (`/system/archive/*`) answer Java
+  `SysUserArchiveService`'s texts: `last/{slot}` and `history/{slot}` on a
+  missing slot both answer `存档不存在`; `PUT /system/archive/{slot}/{name}`
+  on an occupied slot answers `槽位下标冲突，请重新选择下标`
+  (`createSlotAndSaveArchive` — no overwrite); `rename` / `delete` keep
+  `槽位不存在`; `POST /system/archive/save/{slot}` creates a missing slot
+  (Java NPEs) and `restore` on a missing slot answers
+  `存档为空，无历史存档` (Java NPEs).
+- `POST /system/action_log/list` echoes `extraData` as an arbitrary JSON
+  object (Java `SysActionLog.extraData` is a `Map<String, Object>`), so
+  gateway-written `DSP_ISSUE` rows (`{"sign","exp","traceTag"}`) in a shared
+  database no longer break the page.
+- `GET /system/user/info/{id}`: reading another user with a role below
+  MAP_MANAGER answers the business error `权限不足，无法查看其他用户信息`
+  (HTTP 200 + `errorStatus: 500`, no logout — Java
+  `SysUserController.getUserInfo`); a missing user answers `用户不存在`;
+  authorized callers receive the full 12-field `SysUserVo`.
+- `POST /system/user/update` on another user's profile answers the business
+  error `权限不足，无法更新其他用户信息`; `POST
+  /system/user/update_password` for another user answers
+  `无法更改其他用户的密码！` with no admin bypass (admins use
+  `update_password_by_admin`).
+- `POST /system/user/info/userList` is map-manager-only (the Java gateway
+  opens it to any signed-in user); its sort keys now include
+  `updateTime+` / `updateTime-` (Java `SysUserDao.searchPage`).
 - `POST /api/score/data` and `POST /api/score/generate`: the requested range
   is aligned to +08:00 calendar days (start of the first day through
-  23:59:59 of the last one, Java `calculateSpan`).
+  23:59:59 of the last one, Java `calculateSpan`). Both endpoints act only
+  when `scope == "PUNCTUATE"` — any other scope makes generate answer `ok`
+  without writing and data answer an empty array (Java
+  `ScoreGenerateService` / `ScoreDataService`). Every `data` row carries the
+  six-field `user` object (`username` / `nickname` / `qq` / `phone` / `logo`
+  / `remark`, all nullable), looked up including soft-deleted users (Java
+  `selectUserWithDelete`); a missing user yields all six fields `null`.
 
 ## Response envelope
 
