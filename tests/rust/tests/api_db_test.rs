@@ -4,12 +4,16 @@
 //! Also covers the OAuth session chain end-to-end: login issuance (token_type/
 //! jti payload contract + Java userId/userRoles response fields), refresh
 //! rotation (GETDEL replay protection), anonymous client-credentials tokens,
-//! and revocation (do_kick_out). Redis-semantic assertions are gated on a
-//! reachable Redis (`oauth_redis_conn`) — CI's `integration` job provisions
-//! only Postgres, so they self-skip there and the soft-degradation branches
-//! (DB-fallback parse, non-rotating refresh, no-op kick) are asserted instead.
+//! and revocation (do_kick_out). Redis-semantic assertions are gated through
+//! `oauth_redis_conn`: CI's `DB integration` job provisions Postgres + Redis
+//! and sets `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1`, so missing/unreachable
+//! Redis fails closed there. When `GCS_TEST_REDIS` is unset and Redis is
+//! unreachable, `oauth_redis_conn` logs a skip notice and falls back to the
+//! soft-degradation branches (DB-fallback parse, non-rotating refresh, no-op
+//! kick).
 //!
-//! Same `GCS_TEST_DB` gate as `user_db_test`. Upgrades the e2e smoke checks
+//! Same `GCS_TEST_DB` gate as `user_db_test` (fail-closed when set, skips when
+//! unset). Upgrades the e2e smoke checks
 //! (which treated 401/403 as "route exists ✓") into real data assertions:
 //! seeds rows and verifies the business-layer functions return them. Exercises
 //! the `SafeEntityTrait` query path and the BinaryMD5 pipeline end-to-end.
@@ -251,23 +255,50 @@ fn stub_anonymous_auth() -> AuthInfo {
     auth
 }
 
-/// Try to obtain a live Redis connection for the OAuth session assertions.
+/// Obtain a live Redis connection for the OAuth session assertions.
 ///
-/// Returns `None` when Redis is unreachable — CI's `integration` job only
-/// provisions Postgres (`test.yml`), so the Redis-semantic assertions (key
-/// layout, rotation, revocation) self-skip there, mirroring
-/// `redis_cache_db_test::redis`. A PING probe is needed because
-/// `get_multiplexed_async_connection` hands back a lazily-connected
-/// multiplexer: `redis_conn` is `Some` as long as the URL parses, even with
-/// no server behind it.
+/// When `GCS_TEST_REDIS` is set (as in CI's `DB integration` job, which
+/// provisions Postgres + Redis), a missing or unreachable Redis panics
+/// (fail-closed) so Redis-semantic assertions cannot silently degrade. When
+/// `GCS_TEST_REDIS` is unset, logs a notice and returns `None` so local runs
+/// without Redis can still exercise the degraded branches. A PING probe is
+/// needed because `get_multiplexed_async_connection` hands back a
+/// lazily-connected multiplexer: `redis_conn` is `Some` as long as the URL
+/// parses, even with no server behind it.
 async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
     let map = map().await?;
-    let client = map.redis_conn.as_ref()?;
-    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-    redis::cmd("PING")
-        .query_async::<String>(&mut conn)
-        .await
-        .ok()?;
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let client = match map.redis_conn.as_ref() {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis client is not configured (redis_conn is None)")
+        },
+        None => {
+            eprintln!(
+                "skipped: Redis is not configured (set GCS_TEST_REDIS=1 with a reachable Redis to require it)"
+            );
+            return None;
+        },
+    };
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+        },
+        Err(e) => {
+            eprintln!(
+                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
+            );
+            return None;
+        },
+    };
+    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
+        if require_redis {
+            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
+        }
+        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
+        return None;
+    }
     Some(conn)
 }
 

@@ -1,10 +1,10 @@
 //! Redis second-level BinaryMD5 cache test (PLAN.md M4 / F10).
 //!
-//! Same `GCS_TEST_DB` gate as the other DB tests; additionally requires a
-//! reachable Redis (the self-held connection map's `redis_conn` must be `Some` — i.e.
-//! `REDIS_HOST`/`REDIS_PORT` set and the instance up, e.g. via
-//! `tests/docker/docker-compose.e2e.yml`). Skips when either is missing —
-//! CI's `integration` job only provisions Postgres.
+//! Gated on `GCS_TEST_DB` (Postgres required / fail-closed when set; skips when
+//! unset) and `GCS_TEST_REDIS` (Redis required / fail-closed when set; degrades
+//! with an `eprintln!` notice when unset and Redis is unreachable). CI's
+//! `DB integration` job provisions Postgres + Redis and sets both
+//! `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1`.
 //!
 //! Verifies the marker-doc result flows through Redis: a compute stores a
 //! versioned `binmd5:result:{epoch}:marker:result` key, `invalidate_all`
@@ -48,16 +48,50 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     Some(arc)
 }
 
-/// Skip when Postgres+Redis are not configured (mirrors `api_db_test::map`).
 /// 返回自持映射与一条活 Redis 连接。
+///
+/// `GCS_TEST_REDIS` 已设置时 Redis 缺失或不可达（连接 / PING 失败）直接 panic
+/// （fail-closed）；未设置时打印跳过说明并降级跳过。A PING probe is required
+/// because `redis_conn` is `Some` whenever the URL parses, even without a live
+/// server behind it.
 async fn redis() -> Option<(
     &'static DatabaseConnectionMap,
     redis::aio::MultiplexedConnection,
 )> {
     let map = map().await?;
-    let client = map.redis_conn.as_ref()?;
-    let c = client.get_multiplexed_async_connection().await.ok()?;
-    Some((map, c))
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let client = match map.redis_conn.as_ref() {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis client is not configured (redis_conn is None)")
+        },
+        None => {
+            eprintln!(
+                "skipped: Redis is not configured (set GCS_TEST_REDIS=1 with a reachable Redis to require it)"
+            );
+            return None;
+        },
+    };
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+        },
+        Err(e) => {
+            eprintln!(
+                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
+            );
+            return None;
+        },
+    };
+    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
+        if require_redis {
+            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
+        }
+        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
+        return None;
+    }
+    Some((map, conn))
 }
 
 fn stub_auth() -> AuthInfo {
