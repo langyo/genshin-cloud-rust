@@ -839,13 +839,15 @@ mod tests {
             sql.contains(r#"INNER JOIN "area""#),
             "area 必须参与过滤（否则 area 已删的点位泄漏）: {sql}"
         );
-        // marker / item / area 三张表过滤软删；marker_item_link 刻意不过滤
-        // （Java `valid_id_list` CTE 原样如此——关联行即使已软删，只要它指向
-        // 一个未删可见的 item，该点位仍算 valid）。
+        // marker / marker_item_link / item / area 四张表全部过滤软删。
+        // `marker_item_link` 的谓词在 Java XML 里字面缺席，但 `BaseEntity.delFlag`
+        // 带 `@TableLogic`，MyBatis-Plus 会给所有 mapper 查询自动追加
+        // `del_flag = false`；漏掉它会多导出「只有已删关联」的点位
+        // （实测 102,122 vs Java 的 101,920）。
         assert_eq!(
             sql.matches(r#"."del_flag" = "#).count(),
-            3,
-            "marker / item / area 三表过滤软删，marker_item_link 与 Java 一致不过滤: {sql}"
+            4,
+            "marker / marker_item_link / item / area 四表都要过滤软删: {sql}"
         );
         assert!(
             sql.contains(r#"ORDER BY "marker"."id" ASC"#),
@@ -1127,8 +1129,8 @@ mod tests {
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].linkage_id, None);
     }
-    /// 点位分组的覆盖规则：itemList 逐项累积，覆盖顺序敏感。
-    /// Java `getMarkerVoGroups` 内层循环的等价实现。
+    /// 点位分组的覆盖规则：itemList 逐项累积，顺序敏感。
+    /// 等价于 Java `getMarkerVoGroups` 内层循环。
     #[test]
     fn effective_marker_flag_follows_java_accumulation() {
         use _utils::models::marker::MarkerItemLinkVo;
@@ -1138,29 +1140,29 @@ mod tests {
             count: 1,
             icon_id: 0,
         };
-        // item 7 → flag 1、area 100；item 8 → flag 0、area 200
+        // item 7 → flag 1、area 100（最终地区 flag=1）
+        // item 8 → flag 0、area 200（最终地区 flag=0）
         let mut item_flags = std::collections::HashMap::new();
         item_flags.insert(7i64, (1i32, 100i64));
         item_flags.insert(8i64, (0i32, 200i64));
-        // area 100 flag=0（父 200 flag=0）；area 200 flag=0
-        let mut final_flag = std::collections::HashMap::new();
-        final_flag.insert(100i64, 0i32);
-        final_flag.insert(200i64, 0i32);
-        let mut parent_flag = std::collections::HashMap::new();
-        parent_flag.insert(100i64, 0i32);
-        let area_flags = super::super::item_doc::AreaFlagMaps::for_test(final_flag, parent_flag);
+        // (id, parent_id, flag, is_final)
+        let area_flags = super::super::item_doc::AreaFlagMaps::for_test(
+            [(100i64, 1i32), (200i64, 0i32)].into_iter().collect(),
+            std::collections::HashMap::new(),
+            [(100i64, -1i64), (200i64, -1i64)].into_iter().collect(),
+        );
 
         // 无关联 → 保持自身 flag
         assert_eq!(
             super::effective_marker_flag(2, &[], &item_flags, &area_flags),
             2
         );
-        // 只有 item 7（flag 1，可覆盖 {0,1,2}）：2 -> 1；area 100 flag 0 覆盖不了 1
+        // item 7 flag=1 可覆盖 2 → 1；area 100 flag=1 覆盖不了 1（掩码含 1，仍为 1）
         assert_eq!(
             super::effective_marker_flag(2, &[link(7)], &item_flags, &area_flags),
             1
         );
-        // 只有 item 8（flag 0）：0 覆盖不了 2 → 仍 2；area 200 flag 0 也覆盖不了 2
+        // item 8 flag=0 覆盖不了 2 → 2；area 200 flag=0 也覆盖不了 2 → 2
         assert_eq!(
             super::effective_marker_flag(2, &[link(8)], &item_flags, &area_flags),
             2

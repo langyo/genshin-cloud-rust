@@ -143,62 +143,89 @@ async fn item_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
     .await
 }
 
-/// `item.area_id` → (最终地区 flag, 父地区 flag)。只取未删地区（Java
-/// `areaMapper.selectList(eq(del_flag, false))`），父地区通过 `parent_id`
-/// 查同一张表。`marker_doc` 的 marker 分组也复用本结构。
+/// 地区 flag 映射，供 item / marker 的 hidden_flag 覆盖使用。
+///
+/// 严格对齐 Java `getItemVoGroups` / `getMarkerVoGroups` 的两张表：
+/// - **最终地区表**只收 `is_final = true` 的地区（Java `areaFinalFlagMap`）；
+/// - **非最终地区表**只收 `is_final = false` 的地区（Java
+///   `areaNonFinalFlagMap`），用于「一级（父）地区」那一级覆盖。
+///
+/// 注意 Java 的两级覆盖并不是「父地区」而是「is_final 与否」：一级地区在
+/// 该 schema 里正是 `is_final = false` 的那些。用 `parent_id` 反查会把
+/// 「父地区恰好是最终地区」这种数据算进来，与 Java 不一致。
 pub(crate) struct AreaFlagMaps {
-    /// area_id → 该地区自身 flag（`is_final` 与否都记，取 flag 用）
+    /// area_id → 该地区自身 flag（只看 `is_final = true` 的地区）
     final_flag: std::collections::HashMap<i64, i32>,
-    /// area_id → 父地区 flag（父地区不存在 / 已删时为 None）
-    parent_flag: std::collections::HashMap<i64, i32>,
+    /// area_id → 该地区自身 flag（只看 `is_final = false` 的地区）
+    non_final_flag: std::collections::HashMap<i64, i32>,
+    /// area_id → 父地区 id（Java `areaParentMap`，全量未删地区）
+    parent_of: std::collections::HashMap<i64, i64>,
 }
 
 impl AreaFlagMaps {
-    /// 测试用构造器：直接给出两级 flag 映射，不经过数据库。
+    /// 测试用构造器。
     #[cfg(test)]
     pub(crate) fn for_test(
         final_flag: std::collections::HashMap<i64, i32>,
-        parent_flag: std::collections::HashMap<i64, i32>,
+        non_final_flag: std::collections::HashMap<i64, i32>,
+        parent_of: std::collections::HashMap<i64, i64>,
     ) -> Self {
         Self {
             final_flag,
-            parent_flag,
+            non_final_flag,
+            parent_of,
         }
     }
 
-    /// 按覆盖规则得出实体生效 flag（两级：先最终地区、再父地区）。
+    /// 按 Java 的两步覆盖规则得出实体生效 flag：
+    /// 1. 实体的 `area_id` 若是一个**最终地区**，其 flag 可覆盖；
+    /// 2. 该最终地区的父地区若是一个**非最终地区**，其 flag 再覆盖一次。
+    ///
+    /// 与 `getItemVoGroups` 的两段
+    /// `areaFinalFlagMap` / `areaNonFinalFlagMap` 判断一一对应。
     pub(crate) fn effective_flag(&self, entity_flag: i32, area_id: i64) -> i32 {
-        let final_flag = self.final_flag.get(&area_id).copied();
-        let parent_flag = self.parent_flag.get(&area_id).copied();
-        _utils::types::effective_hidden_flag(entity_flag, final_flag, parent_flag)
+        let mut flag = entity_flag;
+        if let Some(area_flag) = self.final_flag.get(&area_id).copied()
+            && _utils::types::hidden_flag_can_override(area_flag, flag)
+        {
+            flag = area_flag;
+        }
+        if let Some(parent_id) = self.parent_of.get(&area_id).copied()
+            && let Some(area_flag) = self.non_final_flag.get(&parent_id).copied()
+            && _utils::types::hidden_flag_can_override(area_flag, flag)
+        {
+            flag = area_flag;
+        }
+        flag
     }
 }
 
 pub(crate) async fn area_flag_maps(db: &sea_orm::DatabaseConnection) -> Result<AreaFlagMaps> {
     use _database::models::area::area as area_model;
-    let rows: Vec<(i64, i64, i32)> = area_model::Entity::find_safety()
+    let rows: Vec<(i64, i64, i32, bool)> = area_model::Entity::find_safety()
         .select_only()
         .column(area_model::Column::Id)
         .column(area_model::Column::ParentId)
         .column(area_model::Column::HiddenFlag)
-        .into_tuple::<(i64, i64, i32)>()
+        .column(area_model::Column::IsFinal)
+        .into_tuple::<(i64, i64, i32, bool)>()
         .all(db)
         .await?;
     let mut final_flag = std::collections::HashMap::new();
-    let mut parent_by_parent_id = std::collections::HashMap::new();
-    for (id, parent_id, flag) in &rows {
-        final_flag.insert(*id, *flag);
-        parent_by_parent_id.insert(*id, (*parent_id, *flag));
-    }
-    let mut parent_flag = std::collections::HashMap::new();
-    for (id, parent_id, _) in &rows {
-        if let Some((_, flag)) = parent_by_parent_id.get(parent_id) {
-            parent_flag.insert(*id, *flag);
+    let mut non_final_flag = std::collections::HashMap::new();
+    let mut parent_of = std::collections::HashMap::new();
+    for (id, parent_id, flag, is_final) in &rows {
+        if *is_final {
+            final_flag.insert(*id, *flag);
+        } else {
+            non_final_flag.insert(*id, *flag);
         }
+        parent_of.insert(*id, *parent_id);
     }
     Ok(AreaFlagMaps {
         final_flag,
-        parent_flag,
+        non_final_flag,
+        parent_of,
     })
 }
 
@@ -275,47 +302,56 @@ pub(crate) async fn marker_count_split(db: &sea_orm::DatabaseConnection) -> Resu
 mod tests {
     use super::{AreaFlagMaps, ItemCountSplit, serialize_compress_md5};
 
-    fn area_maps(rows: &[(i64, i64, i32)]) -> AreaFlagMaps {
-        // 直接用 effective_flag 的输入形态构造：final = 自身 flag，
-        // parent = 父地区 flag。
+    fn area_maps(rows: &[(i64, i64, i32, bool)]) -> AreaFlagMaps {
+        // rows: (id, parent_id, hidden_flag, is_final)
         let mut final_flag = std::collections::HashMap::new();
-        let mut by_id = std::collections::HashMap::new();
-        for (id, parent, flag) in rows {
-            final_flag.insert(*id, *flag);
-            by_id.insert(*id, (*parent, *flag));
-        }
-        let mut parent_flag = std::collections::HashMap::new();
-        for (id, parent, _) in rows {
-            if let Some((_, flag)) = by_id.get(parent) {
-                parent_flag.insert(*id, *flag);
+        let mut non_final_flag = std::collections::HashMap::new();
+        let mut parent_of = std::collections::HashMap::new();
+        for (id, parent, flag, is_final) in rows {
+            if *is_final {
+                final_flag.insert(*id, *flag);
+            } else {
+                non_final_flag.insert(*id, *flag);
             }
+            parent_of.insert(*id, *parent);
         }
-        AreaFlagMaps {
-            final_flag,
-            parent_flag,
-        }
+        AreaFlagMaps::for_test(final_flag, non_final_flag, parent_of)
     }
 
     /// 物品分组键必须是 area 覆盖后的 flag，否则 1/2 类物品无法并入 0/3 组
     /// （实测 Java item_doc 2 页、Rust 4 页的直接原因）。
     #[test]
     fn item_grouping_uses_area_override() {
-        // area 100 是最终地区 flag=0，父 200 flag=0
-        let maps = area_maps(&[(100, 200, 0), (200, -1, 0)]);
-        // 物品自身 flag=1，但 area 100 flag=0 覆盖不了 1 → 保持 1
-        assert_eq!(maps.effective_flag(1, 100), 1);
-        // area 200 flag=1 可覆盖物品 0 → 1
-        let maps = area_maps(&[(100, 200, 1), (200, -1, 0)]);
+        // (id, parent_id, flag, is_final)
+        // area 100 是最终地区 flag=1，父 200 是非最终地区 flag=0
+        let maps = area_maps(&[(100, 200, 1, true), (200, -1, 0, false)]);
+        // 物品 flag=0 被最终地区 flag=1 覆盖（掩码 1|2|4 含 0）→ 1
         assert_eq!(maps.effective_flag(0, 100), 1);
-        // 物品 2 被 area 1 覆盖 → 1
+        // 物品 flag=2 也被 area 1 覆盖 → 1
         assert_eq!(maps.effective_flag(2, 100), 1);
+        // 物品 flag=3 不被 area 1 覆盖（掩码不含 3）→ 保持 3
+        assert_eq!(maps.effective_flag(3, 100), 3);
+
+        // 最终地区 flag=3、父地区 flag=2：物品 0 → 3 → 2（两步都命中）
+        let maps = area_maps(&[(100, 200, 3, true), (200, -1, 2, false)]);
+        assert_eq!(maps.effective_flag(0, 100), 2);
+
+        // 关键反例：物品 flag=2、所属 area flag=0 且该 area 是最终地区。
+        // NORMAL 的掩码只有 {0}，覆盖不了 2 → 必须保持 2，不能并进 0 组。
+        let maps = area_maps(&[(100, 200, 0, true), (200, -1, 0, false)]);
+        assert_eq!(maps.effective_flag(2, 100), 2);
     }
 
-    /// 父地区参与覆盖：最终地区 flag=3（可覆盖 0）→3，父地区 flag=2
-    /// （可覆盖 3）→2，与 Java 两段连续判断一致。
+    /// 父地区只在它是非最终地区时才参与第二级覆盖（Java
+    /// `areaNonFinalFlagMap`）。若父地区本身是最终地区，则不应被当作一级地区。
     #[test]
-    fn item_grouping_applies_parent_area_as_second_step() {
-        let maps = area_maps(&[(100, 200, 3), (200, -1, 2)]);
+    fn parent_step_only_uses_non_final_areas() {
+        // 父 200 是最终地区（is_final=true）→ 不进 non_final 表 → 不参与第二级
+        let maps = area_maps(&[(100, 200, 3, true), (200, -1, 2, true)]);
+        assert_eq!(maps.effective_flag(0, 100), 3);
+
+        // 父 200 是非最终地区 → 参与第二级，2 可覆盖 3 → 2
+        let maps = area_maps(&[(100, 200, 3, true), (200, -1, 2, false)]);
         assert_eq!(maps.effective_flag(0, 100), 2);
     }
 

@@ -113,33 +113,6 @@ pub fn hidden_flag_can_override(area_flag: i32, entity_flag: i32) -> bool {
     hidden_flag_override_mask(area_flag) & (1 << entity_flag) != 0
 }
 
-/// 按 area 覆盖规则算出一个实体的**生效** flag：先看二级（最终）地区，
-/// 再看一级（父）地区，任一命中即采用该地区的 flag。对应 Java
-/// `getItemVoGroups` / `getMarkerVoGroups` 里两段连续的
-/// `linkedAreaCanOverrideFlag.contains(flag)` 判断。
-///
-/// `entity_flag` 是实体自身 flag；`final_area_flag` 是 `item.area_id` 所指
-/// 地区（`is_final = true`）的 flag；`parent_area_flag` 是它的父地区 flag。
-/// 地区 flag 为 `None`（地区不存在 / 已删 / 不在允许集合）时该级不参与覆盖。
-pub fn effective_hidden_flag(
-    entity_flag: i32,
-    final_area_flag: Option<i32>,
-    parent_area_flag: Option<i32>,
-) -> i32 {
-    let mut flag = entity_flag;
-    if let Some(area_flag) = final_area_flag
-        && hidden_flag_can_override(area_flag, flag)
-    {
-        flag = area_flag;
-    }
-    if let Some(area_flag) = parent_area_flag
-        && hidden_flag_can_override(area_flag, flag)
-    {
-        flag = area_flag;
-    }
-    flag
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Default, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "i32", db_type = "Integer")]
 pub enum HistoryEditType {
@@ -278,10 +251,7 @@ pub enum ScopeStatType {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        allowed_hidden_flags, effective_hidden_flag, hidden_flag_can_override,
-        hidden_flag_override_mask,
-    };
+    use super::{allowed_hidden_flags, hidden_flag_can_override, hidden_flag_override_mask};
     use crate::types::system::SystemUserRole;
 
     /// Java RoleEnum.userDataLevel 的可见集合（回归防线上限）：
@@ -345,24 +315,5 @@ mod tests {
         // 越界 entity 一律拒绝。
         assert!(!hidden_flag_can_override(2, 4));
         assert!(!hidden_flag_can_override(2, -1));
-    }
-
-    /// 两级地区的覆盖顺序：先最终地区、再父地区，先命中的生效。
-    #[test]
-    fn effective_flag_applies_final_area_then_parent() {
-        // 无地区 → 自身 flag 原样返回
-        assert_eq!(effective_hidden_flag(0, None, None), 0);
-        // 自身 0、最终地区 1（INVISIBLE 掩码 1|2|4 → 覆盖 {0,1,2}）→ 1
-        assert_eq!(effective_hidden_flag(0, Some(1), None), 1);
-        // 自身 2 同样被 area 1 覆盖（掩码含位 2）→ 1
-        assert_eq!(effective_hidden_flag(2, Some(1), None), 1);
-        // 自身 2、最终地区 1 命中（→1），父地区 3（掩码 1|8 → {0,3}，不含 1）不再改
-        assert_eq!(effective_hidden_flag(2, Some(1), Some(3)), 1);
-        // 自身 0 → 最终地区 3（可覆盖 0）→ 3；父地区 2 又可覆盖 3 → 2
-        assert_eq!(effective_hidden_flag(0, Some(3), Some(2)), 2);
-        // 自身 3、最终地区 1（不含 3）→ 3；父地区 2（含 3）→ 2
-        assert_eq!(effective_hidden_flag(3, Some(1), Some(2)), 2);
-        // 全部不命中 → 保持
-        assert_eq!(effective_hidden_flag(3, Some(0), Some(1)), 3);
     }
 }
