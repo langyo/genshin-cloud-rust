@@ -14,14 +14,58 @@ pub enum HistorySort {
     UpdateTimeDesc,
 }
 
+/// Java `java.sql.Timestamp` 的查询参数口径（`HistorySearchVo.createTimeStart` /
+/// `createTimeEnd` 的字段类型是 `Timestamp`，Jackson 数字按**毫秒**解析、字符串
+/// 按 ISO-8601 / 常见格式解析）。毫秒数以 `f64` 保留小数毫秒；超出可表示范围
+/// 的值不在反序列化期报错（Java 侧是 SQL 执行期的 datetime 溢出 → 500），交给
+/// 业务层换算时统一收敛为内部错误。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryTimestampMs(pub f64);
+
+impl<'de> Deserialize<'de> for HistoryTimestampMs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .map(Self)
+                .ok_or_else(|| serde::de::Error::custom("timestamp must be a finite number")),
+            serde_json::Value::String(s) => {
+                // 纯数字字符串：Jackson `StdDateFormat` 同样按毫秒解析
+                if let Ok(ms) = s.trim().parse::<f64>() {
+                    return Ok(Self(ms));
+                }
+                // ISO-8601 / 常见日期时间格式（Jackson StdDateFormat 的子集）
+                chrono::DateTime::parse_from_rfc3339(&s)
+                    .map(|dt| Self(dt.timestamp_millis() as f64))
+                    .or_else(|_| {
+                        chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f")
+                            .map(|dt| Self(dt.and_utc().timestamp_millis() as f64))
+                    })
+                    .or_else(|_| {
+                        chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.f")
+                            .map(|dt| Self(dt.and_utc().timestamp_millis() as f64))
+                    })
+                    .map_err(|_| serde::de::Error::custom(format!("unparseable timestamp: {s}")))
+            },
+            _ => Err(serde::de::Error::custom(
+                "timestamp must be a number (ms) or an ISO-8601 string",
+            )),
+        }
+    }
+}
+
 /// 历史记录分页查询请求
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListRequest {
-    /// 创建时间结束时间
-    pub create_time_end: Option<f64>,
-    /// 创建时间开始时间
-    pub create_time_start: Option<f64>,
+    /// 创建时间结束时间（毫秒数字或 ISO-8601 字符串）
+    pub create_time_end: Option<HistoryTimestampMs>,
+    /// 创建时间开始时间（毫秒数字或 ISO-8601 字符串）
+    pub create_time_start: Option<HistoryTimestampMs>,
     /// 创建人 ID
     pub creator_id: Option<i64>,
     /// 编辑类型
