@@ -25,7 +25,9 @@ use _utils::{
 ///   23:59:59.000（Java `toFirstSecondOfDay` / `toLastSecondOfDay`）。
 ///
 /// 返回 `(span_start, span_end, scope, span)`，时间为 UTC；scope 缺省按
-/// 空串查询（不会命中任何行，与 Java 未知 scope 返回空一致）。
+/// 空串处理——调用方对齐 Java `ScoreGenerateService` / `ScoreDataService`：
+/// 仅 `scope == "PUNCTUATE"` 时读写库，其它取值直接返回（generate 不写库、
+/// data 返回空列表）。
 fn resolve_score_span(
     start_time: Option<f64>,
     end_time: Option<f64>,
@@ -71,6 +73,11 @@ pub async fn do_generate_score(
     // 解析时间范围（Java calculateSpan/DAY：对齐到 Asia/Shanghai 日界）。
     let (span_start, span_end, scope, span_name) =
         resolve_score_span(start_time, end_time, scope, span)?;
+    // Java `ScoreGenerateService.java:36-37`：仅当 scope == "PUNCTUATE" 时生成，
+    // 缺省或其它 scope 直接返回，不清空也不写库。
+    if scope != "PUNCTUATE" {
+        return Ok(CommonResponse::new(Ok("ok".to_string())));
+    }
     let now = Utc::now().naive_utc();
 
     // Java `generateScore` 的 `clearData` + `saveData` 虽然不是同一事务（与 Java
@@ -431,6 +438,12 @@ pub async fn do_get_score_data(
     let db = &db.pg_conn;
 
     let (start, end, scope, span_name) = resolve_score_span(start_time, end_time, scope, span)?;
+    // Java `ScoreDataService.java:34-35`：仅 scope == "PUNCTUATE" 时查库，其它直接返回空列表。
+    if scope != "PUNCTUATE" {
+        return Ok(CommonResponse::new(Ok(
+            serde_json::Value::Array(Vec::new()),
+        )));
+    }
 
     let stats = score_stat_model::Entity::find_safety()
         .filter(score_stat_model::Column::Scope.eq(&scope))
@@ -484,23 +497,28 @@ pub async fn do_get_score_data(
         }
     }
 
-    // 批量查询用户基础信息（前端按 user.nickname/username 展示）
+    // 批量查询用户基础信息（Java `UserAppenderService` / `selectUserWithDelete`：
+    // 含已软删用户，输出 6 字段 `SysUserSmallVo`，未命中时 6 字段全 null）
     let user_ids: Vec<i64> = groups.keys().copied().collect();
-    let mut user_infos: std::collections::HashMap<i64, serde_json::Value> =
+    let mut user_infos: std::collections::HashMap<i64, _utils::models::SysUserSmallVo> =
         std::collections::HashMap::new();
     if !user_ids.is_empty() {
         use sea_orm::{ColumnTrait, QueryFilter};
-        let users = sys_user_model::Entity::find_safety()
+        let users = sys_user_model::Entity::find()
             .filter(sys_user_model::Column::Id.is_in(&user_ids))
             .all(db)
             .await?;
         for u in users {
             user_infos.insert(
                 u.id,
-                serde_json::json!({
-                    "username": u.username,
-                    "nickname": u.nickname,
-                }),
+                _utils::models::SysUserSmallVo {
+                    username: Some(u.username),
+                    nickname: u.nickname,
+                    qq: u.qq,
+                    phone: u.phone,
+                    logo: u.logo,
+                    remark: u.remark,
+                },
             );
         }
     }
@@ -508,10 +526,10 @@ pub async fn do_get_score_data(
     let list: Vec<serde_json::Value> = groups
         .into_iter()
         .map(|(uid, (fields, chars))| {
+            let user_vo = user_infos.get(&uid).cloned().unwrap_or_default();
             serde_json::json!({
                 "userId": uid,
-                // 必须为对象：前端解构 `user.nickname` 时 null/undefined 会抛 TypeError
-                "user": user_infos.get(&uid).cloned().unwrap_or_else(|| serde_json::json!({})),
+                "user": user_vo,
                 "scope": scope,
                 "span": span_name,
                 "data": { "chars": chars, "fields": fields },
