@@ -489,7 +489,10 @@ pub async fn do_delete(
         // 软删本层地区
         area_model::Entity::update_many()
             .col_expr(area_model::Column::DelFlag, Expr::value(true))
-            .col_expr(area_model::Column::UpdaterId, Expr::value(Some(auth.info.id)))
+            .col_expr(
+                area_model::Column::UpdaterId,
+                Expr::value(Some(auth.info.id)),
+            )
             .col_expr(area_model::Column::UpdateTime, Expr::value(Some(now)))
             .filter(area_model::Column::DelFlag.eq(false))
             .filter(area_model::Column::Id.is_in(&now_ids))
@@ -537,7 +540,10 @@ async fn delete_marker_and_item_in_area<C: sea_orm::ConnectionTrait + Send + Syn
     // 软删物品
     item_model::Entity::update_many()
         .col_expr(item_model::Column::DelFlag, Expr::value(true))
-        .col_expr(item_model::Column::UpdaterId, Expr::value(Some(operator_id)))
+        .col_expr(
+            item_model::Column::UpdaterId,
+            Expr::value(Some(operator_id)),
+        )
         .col_expr(item_model::Column::UpdateTime, Expr::value(Some(now)))
         .filter(item_model::Column::DelFlag.eq(false))
         .filter(item_model::Column::Id.is_in(&item_ids))

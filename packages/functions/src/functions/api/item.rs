@@ -180,21 +180,29 @@ pub async fn do_update(
             continue;
         }
 
-        // 3) 历史记录（Java saveHistoryItem:210）：在变更类型关联与物品字段之前记录旧状态
+        // 3) 历史记录（Java saveHistoryItem:210）：在变更类型关联与物品字段之前记录旧状态；
+        //    仅查询本次涉及物品的关联行，避免批量更新时反复全表扫描 item_type_link。
+        let existing_ids: Vec<i64> = existing_items.iter().map(|it| it.id).collect();
+        let mut type_map: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        for l in link_model::Entity::find_safety()
+            .filter(link_model::Column::ItemId.is_in(existing_ids.clone()))
+            .all(&txn)
+            .await?
         {
-            let type_map = type_id_map(&txn).await?;
-            for it in &existing_items {
-                let content = item_history_content(it, &type_map);
-                super::history::record(
-                    &txn,
-                    _utils::types::HistoryOperationType::Item,
-                    _utils::types::HistoryEditType::Modified,
-                    it.id,
-                    content,
-                    Some(auth.info.id),
-                )
-                .await?;
-            }
+            type_map.entry(l.item_id).or_default().push(l.type_id);
+        }
+        for it in &existing_items {
+            let content = item_history_content(it, &type_map);
+            super::history::record(
+                &txn,
+                _utils::types::HistoryOperationType::Item,
+                _utils::types::HistoryEditType::Modified,
+                it.id,
+                content,
+                Some(auth.info.id),
+            )
+            .await?;
         }
 
         // 4) 类型关联刷新（Java ItemService.updateItem:212-255）：
@@ -202,21 +210,13 @@ pub async fn do_update(
         //    显式提交时对比自身旧集合，有变化则软删 itemIds 旧关联，editSame == 1 给所有
         //    存在项重建，否则仅给自身重建。
         if let Some(ref new_type_list) = p.type_id_list {
-            let old_type_ids: std::collections::HashSet<i64> = if let Some(self_id) = p.id {
-                link_model::Entity::find_safety()
-                    .filter(link_model::Column::ItemId.eq(self_id))
-                    .all(&txn)
-                    .await?
-                    .into_iter()
-                    .map(|l| l.type_id)
-                    .collect()
-            } else {
-                std::collections::HashSet::new()
-            };
+            let old_type_ids: std::collections::HashSet<i64> =
+                p.id.and_then(|self_id| type_map.get(&self_id))
+                    .map(|ids| ids.iter().copied().collect())
+                    .unwrap_or_default();
             let new_type_ids: std::collections::HashSet<i64> =
                 new_type_list.iter().copied().collect();
             if old_type_ids != new_type_ids {
-                let existing_ids: Vec<i64> = existing_items.iter().map(|it| it.id).collect();
                 let now = chrono::Utc::now().naive_utc();
                 link_model::Entity::update_many()
                     .col_expr(

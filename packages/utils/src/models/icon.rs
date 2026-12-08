@@ -8,11 +8,7 @@ use crate::models::{Pagination, marker::jackson};
 pub struct IconBaseRequest {
     /// 图标标签（Java `IconVo.tag` 可空，由函数层按 `StrUtil.isBlank` 校验；
     /// 旧前端用 `name`，serde alias 兼容历史调用方）。
-    #[serde(
-        default,
-        alias = "name",
-        deserialize_with = "jackson::optional_string"
-    )]
+    #[serde(default, alias = "name", deserialize_with = "jackson::optional_string")]
     pub tag: Option<String>,
     /// 图标 URL（Java `IconVo.url` 可空：新增缺省落空串，更新缺省保持原值）
     #[serde(default, deserialize_with = "jackson::optional_string")]

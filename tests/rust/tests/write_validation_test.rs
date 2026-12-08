@@ -37,7 +37,9 @@ use _database::models::{
     area::item_area_public as iap_model,
     common::history as history_model,
     icon::{icon as icon_model, icon_type as icon_type_model, icon_type_link as itl_model},
-    item::{item as item_model, item_type as item_type_model, item_type_link as item_type_link_model},
+    item::{
+        item as item_model, item_type as item_type_model, item_type_link as item_type_link_model,
+    },
     marker::marker as marker_model,
     marker::marker_item_link as mil_model,
     marker::marker_linkage as linkage_model,
@@ -1354,7 +1356,11 @@ async fn area_marker_link_write_paths_against_db() {
     )
     .await
     .expect("stale area update returns R{data:false}");
-    assert_eq!(stale_resp.data, Some(false), "stale version must return false");
+    assert_eq!(
+        stale_resp.data,
+        Some(false),
+        "stale version must return false"
+    );
     let after_stale = area_fns::do_get(&map, admin.clone(), root)
         .await
         .expect("area get after stale update")
@@ -2686,7 +2692,10 @@ async fn icon_type_write_paths_against_db() {
         .await
         .unwrap()
         .unwrap();
-    assert!(parent_row.is_final, "stale update must not flip parent is_final");
+    assert!(
+        parent_row.is_final,
+        "stale update must not flip parent is_final"
+    );
 
     // 4) 携带匹配 version → 成功并递增 version
     let final_name = format!("{run}_child_v3");
@@ -2831,10 +2840,7 @@ async fn item_type_write_paths_against_db() {
         HiddenFlag::Hidden,
         "omitted hiddenFlag must not reset to Visible(0)"
     );
-    assert_eq!(
-        child_row.icon_id, 289,
-        "omitted iconId must not reset to 0"
-    );
+    assert_eq!(child_row.icon_id, 289, "omitted iconId must not reset to 0");
     assert_eq!(
         child_row.content.as_deref(),
         Some("secret-content"),
@@ -3107,7 +3113,10 @@ async fn item_update_write_paths_against_db() {
     assert_eq!(vo_a.sort_index, 9);
     assert_eq!(vo_a.special_flag, Some(3));
     assert_eq!(vo_a.type_id_list, vec![t1]);
-    assert_eq!(vo_a.version, 2, "item update uses DB version and bumps by 1");
+    assert_eq!(
+        vo_a.version, 2,
+        "item update uses DB version and bumps by 1"
+    );
 
     // 显式 null 等价于缺省，同样不清空字段与类型关联
     let ret = item_fns::do_update(
@@ -3215,8 +3224,14 @@ async fn item_update_write_paths_against_db() {
     .data
     .expect("id list");
     assert_eq!(ret, vec![item_a, item_b]);
-    assert_eq!(sorted(load_item(item_a).await.type_id_list), sorted(vec![t1, t2]));
-    assert_eq!(sorted(load_item(item_b).await.type_id_list), sorted(vec![t1, t2]));
+    assert_eq!(
+        sorted(load_item(item_a).await.type_id_list),
+        sorted(vec![t1, t2])
+    );
+    assert_eq!(
+        sorted(load_item(item_b).await.type_id_list),
+        sorted(vec![t1, t2])
+    );
 
     // 5) editSame == 2（非 1）→ 仅编辑自身，不联动同名物品（Java `editSame.equals(1)`）
     let ret = item_fns::do_update(
@@ -3234,7 +3249,10 @@ async fn item_update_write_paths_against_db() {
     .data
     .expect("id list");
     assert_eq!(ret, vec![item_c]);
-    assert_eq!(load_item(item_c).await.default_content.as_deref(), Some("only-c"));
+    assert_eq!(
+        load_item(item_c).await.default_content.as_deref(),
+        Some("only-c")
+    );
     assert_eq!(
         load_item(item_a).await.default_content.as_deref(),
         Some("synced-desc"),

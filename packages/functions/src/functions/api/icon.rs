@@ -344,12 +344,12 @@ pub async fn do_update(
     if tag.trim().is_empty() {
         return Err(DomainError::Business("图标标签不能为空".into()).into());
     }
-    if let Some(existing) = icon_model::Entity::find_safety()
-        .filter(icon_model::Column::Tag.eq(tag.clone()))
-        .one(&db.pg_conn)
-        .await?
-        && Some(existing.id) != payload.id
-    {
+    let mut dup_query =
+        icon_model::Entity::find_safety().filter(icon_model::Column::Tag.eq(tag.clone()));
+    if let Some(id) = payload.id {
+        dup_query = dup_query.filter(icon_model::Column::Id.ne(id));
+    }
+    if dup_query.one(&db.pg_conn).await?.is_some() {
         return Err(DomainError::Business(format!("图标标签 [{tag}] 已存在")).into());
     }
 

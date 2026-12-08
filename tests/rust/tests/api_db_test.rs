@@ -1283,7 +1283,11 @@ async fn area_and_item_doc_business_assertions() {
         .await
         .expect("item_common delete")
         .data;
-    assert_eq!(del_first, Some(true), "deleting an existing link returns true");
+    assert_eq!(
+        del_first,
+        Some(true),
+        "deleting an existing link returns true"
+    );
     let del_again = item_common_fns::do_delete(map, stub_auth(), item_a)
         .await
         .expect("item_common delete second time")
