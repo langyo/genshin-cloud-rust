@@ -977,6 +977,16 @@ async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
     ] {
         db.execute_unprepared(&ddl).await?;
     }
+    // 其他 DB 套件（api_db）会重建 marker 表并以显式 id 播种而不推进序列，
+    // 紧接其后跑本套件的自增插入会撞 marker_pkey；这里把序列对齐到 max(id) + 1。
+    db.execute_unprepared(&format!(
+        r#"SELECT setval(
+            pg_get_serial_sequence('"{schema}"."marker"', 'id'),
+            COALESCE((SELECT MAX(id) FROM "{schema}"."marker"), 0) + 1,
+            false
+        ) WHERE pg_get_serial_sequence('"{schema}"."marker"', 'id') IS NOT NULL"#
+    ))
+    .await?;
     Ok(())
 }
 
