@@ -264,7 +264,7 @@ fn notice_channel_array_wire() {
     let vo = NoticeVO {
         version: 0,
         id: 6,
-        create_time: 0.0,
+        create_time: None,
         update_time: None,
         creator_id: None,
         updater_id: None,
@@ -584,7 +584,10 @@ fn notice_valid_time_parse() {
         req_iso.valid_time_start.as_ref().expect("some").is_string(),
         "ISO string stays a JSON string"
     );
-    assert_eq!(req_iso.sort_index, 0, "missing sortIndex defaults to 0");
+    assert_eq!(
+        req_iso.sort_index, None,
+        "missing sortIndex deserializes as None; do_add_notice defaults it to 0"
+    );
 
     // Both forms denote the same instant through the documented parse logic.
     let now = chrono::Utc::now().naive_utc();

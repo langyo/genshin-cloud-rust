@@ -155,8 +155,8 @@ async fn user_db_round_trip() {
     let vo = user_fns::do_get_info(map, stub_auth(), id)
         .await
         .expect("do_get_info reads the seeded user");
-    assert_eq!(vo.username, "db_test_user");
-    assert_eq!(vo.role_id, SystemUserRole::MapUser);
+    assert_eq!(vo.user.username, "db_test_user");
+    assert_eq!(vo.user.role_id, SystemUserRole::MapUser);
 
     // ── do_update_password: wrong old password must fail ──────────────────────
     // 新密码满足最小长度策略（≥8 字符），确保失败来自旧密码校验而非密码策略
@@ -285,7 +285,6 @@ async fn user_db_round_trip() {
         .await
         .expect("get last")
         .data
-        .expect("payload")
         .expect("latest entry");
     assert_eq!(last.history_index, 1);
     assert_eq!(
@@ -345,7 +344,6 @@ async fn user_db_round_trip() {
         .await
         .expect("get last with dirty rows")
         .data
-        .expect("payload")
         .expect("entry from winner row");
     assert_eq!(dirty_last.archive, "\"dirty winner\"");
 

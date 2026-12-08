@@ -164,3 +164,23 @@ path = "tests/write_validation_test.rs"
 [[test]]
 name = "oauth_client_db"
 path = "tests/oauth_client_db_test.rs"
+
+# Route-level role-gate oneshot test (wave-1 authz fixes): named-role tokens
+# (MAP_MANAGER / MAP_USER / VISITOR) plus the anonymous client-credentials
+# identity against the Java gateway matrix — the MAP_USER group paths
+# (/system/role/list, /system/user/info|update|update_password,
+# /system/archive/**, /api/history/get/list) and the notice write paths at
+# MAP_MANAGER. The auth middleware's global DB_CONN mock is preloaded with one
+# sys_user row per named-token request; no live database.
+[[test]]
+name = "auth_gate"
+path = "tests/auth_gate_test.rs"
+
+# DB-backed system-domain contract tests (wave-1 authz/system fixes): action_log
+# extra_data of any JSON shape, user/info authorization + full VO, history
+# time filters in milliseconds, the notice write contract (channel gate /
+# partial update / updater_id / missing-row deletes), and archive slot
+# messages. Same GCS_TEST_DB gate as user_db; skips without a database.
+[[test]]
+name = "system_contract_db"
+path = "tests/system_contract_db_test.rs"
