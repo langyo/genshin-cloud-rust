@@ -109,9 +109,10 @@ jobs:
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
       # Loopback-reachable via the service port mappings above; same values
-      # as docker-compose.e2e.yml (also the backend's defaults, spelled out
-      # here so the redis wiring is visible).
-      REDIS_HOST: localhost
+      # as docker-compose.e2e.yml and the backend's defaults, spelled out
+      # here so the Postgres and Redis wiring is visible.
+      DB_HOST: 127.0.0.1
+      REDIS_HOST: 127.0.0.1
       REDIS_PORT: "6379"
 
     steps:
@@ -172,10 +173,11 @@ jobs:
           --health-retries 10
 
     env:
+      DB_HOST: 127.0.0.1
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
-      REDIS_HOST: localhost
+      REDIS_HOST: 127.0.0.1
       REDIS_PORT: "6379"
       JWT_SECRET: ci-e2e-throwaway-secret-not-a-real-credential-0123456789
       PORT: "8101"
