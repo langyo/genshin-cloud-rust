@@ -116,6 +116,14 @@ pub struct NoticeUpdateRequest {
     pub valid_time_end: Option<serde_json::Value>,
     /// 有效期：接受毫秒数字或 ISO 字符串；显式传 null 清空（Java `.set` 直写）
     pub valid_time_start: Option<serde_json::Value>,
+    /// 乐观锁版本：携带时作为更新条件，过期返回 `data:false`（Java
+    /// `OptimisticLockerInnerInterceptor` 把请求里的 version 拼进 WHERE）；
+    /// 缺省时不比较。
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_i64"
+    )]
+    pub version: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

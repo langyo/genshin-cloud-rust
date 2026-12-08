@@ -67,6 +67,15 @@ pub async fn do_update_notice(
     let Some(n) = n else {
         return Ok(CommonResponse::new(Ok(false)));
     };
+    // 乐观锁：Java `OptimisticLockerInnerInterceptor` 把请求里的 version 作为
+    // WHERE 条件——前端回传整个 NoticeVo（含 version），过期版本命中 0 行，
+    // `1 == update` 不成立 → data:false。请求不带 version 时 Java 不比较，Rust
+    // 同样不比较（随后按库内版本条件更新并递增，见 update_safety_strict）。
+    if let Some(version) = payload.version
+        && version != n.version
+    {
+        return Ok(CommonResponse::new(Ok(false)));
+    }
     let mut am: notice_model::ActiveModel = n.into();
 
     // 审计字段：Java Notice.updaterId 带 fill = INSERT_UPDATE，

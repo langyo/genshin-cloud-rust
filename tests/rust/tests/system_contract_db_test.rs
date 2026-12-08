@@ -631,6 +631,7 @@ async fn notice_contract_follows_java_service() {
         title: None,
         valid_time_end: None,
         valid_time_start: None,
+        version: None,
     };
     notice_fns::do_update_notice(map, updater_auth.clone(), partial)
         .await
@@ -663,6 +664,63 @@ async fn notice_contract_follows_java_service() {
     assert_eq!(row.valid_time_start, None, "validTimeStart cleared by null");
     assert_eq!(row.valid_time_end, None, "validTimeEnd cleared by null");
 
+    // 3b. 乐观锁：请求里的 version 是 Java `OptimisticLockerInnerInterceptor`
+    //     的 WHERE 条件（前端回传整个 NoticeVo）。过期版本 → data:false 且行不变；
+    //     匹配的版本 → true 并递增；不带 version 不比较（Java 同样不比较）。
+    let stored_version = row.version;
+    let with_version = |version: Option<i64>| NoticeUpdateRequest {
+        channel: Some(vec![NoticeChannel::ClientApp]),
+        content: None,
+        id,
+        sort_index: None,
+        title: Some("stale write".into()),
+        valid_time_end: None,
+        valid_time_start: None,
+        version,
+    };
+    let stale = notice_fns::do_update_notice(
+        map,
+        updater_auth.clone(),
+        with_version(Some(stored_version + 5)),
+    )
+    .await
+    .expect("stale update answers instead of failing");
+    assert_eq!(stale.data, Some(false), "a stale version updates nothing");
+    let row_after = notice_model::Entity::find_safety_by_id(id)
+        .one(db)
+        .await
+        .expect("fetch row")
+        .expect("row exists");
+    assert_eq!(row_after.title, "原标题", "stale write must not land");
+    assert_eq!(
+        row_after.version, stored_version,
+        "stale write must not bump"
+    );
+
+    let fresh = notice_fns::do_update_notice(
+        map,
+        updater_auth.clone(),
+        with_version(Some(stored_version)),
+    )
+    .await
+    .expect("matching version updates");
+    assert_eq!(fresh.data, Some(true));
+    let row_after = notice_model::Entity::find_safety_by_id(id)
+        .one(db)
+        .await
+        .expect("fetch row")
+        .expect("row exists");
+    assert_eq!(row_after.title, "stale write", "matching version writes");
+    assert_eq!(row_after.version, stored_version + 1, "version bumps once");
+
+    // 还原标题，后面的断言沿用「原标题」
+    let mut restore = with_version(None);
+    restore.title = Some("原标题".into());
+    let restored = notice_fns::do_update_notice(map, updater_auth.clone(), restore)
+        .await
+        .expect("update without a version");
+    assert_eq!(restored.data, Some(true), "no version means no comparison");
+
     // 4. update 的 channel 门槛：缺省 / 空列表同样报「公告频道不能为空」
     for channel in [None, Some(vec![])] {
         let payload = NoticeUpdateRequest {
@@ -673,6 +731,7 @@ async fn notice_contract_follows_java_service() {
             title: None,
             valid_time_end: None,
             valid_time_start: None,
+            version: None,
         };
         let err = notice_fns::do_update_notice(map, auth.clone(), payload)
             .await
@@ -689,6 +748,7 @@ async fn notice_contract_follows_java_service() {
         title: None,
         valid_time_end: None,
         valid_time_start: None,
+        version: None,
     };
     let deleted = notice_fns::do_update_notice(map, auth.clone(), payload)
         .await
