@@ -15,12 +15,12 @@ pub enum HistorySort {
 }
 
 /// Java `java.sql.Timestamp` 的查询参数口径（`HistorySearchVo.createTimeStart` /
-/// `createTimeEnd` 的字段类型是 `Timestamp`，Jackson 数字按**毫秒**解析、字符串
-/// 按 ISO-8601 / 常见格式解析）。毫秒数以 `f64` 保留小数毫秒；超出可表示范围
-/// 的值不在反序列化期报错（Java 侧是 SQL 执行期的 datetime 溢出 → 500），交给
-/// 业务层换算时统一收敛为内部错误。
+/// `createTimeEnd` 的字段类型是 `Timestamp`）。Jackson `StdDeserializer._parseDate`
+/// 只接受三种形态：整数与全数字字符串按**毫秒**解析（必须落在 int64 内），
+/// 其余字符串按 ISO-8601 / 常见日期时间格式解析。浮点数、带小数点或指数的
+/// 数字字符串、超出 int64 的数字都在反序列化期拒绝（HTTP 400），与 Jackson 一致。
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HistoryTimestampMs(pub f64);
+pub struct HistoryTimestampMs(pub i64);
 
 impl<'de> Deserialize<'de> for HistoryTimestampMs {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -29,33 +29,52 @@ impl<'de> Deserialize<'de> for HistoryTimestampMs {
     {
         let value = serde_json::Value::deserialize(deserializer)?;
         match value {
-            serde_json::Value::Number(n) => n
-                .as_f64()
-                .map(Self)
-                .ok_or_else(|| serde::de::Error::custom("timestamp must be a finite number")),
+            // JSON 浮点（含 `1e3` 这类带指数的写法）与超出 int64 的整数都走这里
+            serde_json::Value::Number(n) => n.as_i64().map(Self).ok_or_else(|| {
+                serde::de::Error::custom("timestamp must be an integer number of milliseconds")
+            }),
             serde_json::Value::String(s) => {
-                // 纯数字字符串：Jackson `StdDateFormat` 同样按毫秒解析
-                if let Ok(ms) = s.trim().parse::<f64>() {
-                    return Ok(Self(ms));
+                // 全数字字符串（可带负号）：Jackson `StdDateFormat` 同样按毫秒解析
+                let digits = s.strip_prefix('-').unwrap_or(&s);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return s.parse::<i64>().map(Self).map_err(|_| {
+                        serde::de::Error::custom(format!("timestamp out of range: {s}"))
+                    });
                 }
                 // ISO-8601 / 常见日期时间格式（Jackson StdDateFormat 的子集）
-                chrono::DateTime::parse_from_rfc3339(&s)
-                    .map(|dt| Self(dt.timestamp_millis() as f64))
-                    .or_else(|_| {
-                        chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f")
-                            .map(|dt| Self(dt.and_utc().timestamp_millis() as f64))
-                    })
-                    .or_else(|_| {
-                        chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.f")
-                            .map(|dt| Self(dt.and_utc().timestamp_millis() as f64))
-                    })
-                    .map_err(|_| serde::de::Error::custom(format!("unparseable timestamp: {s}")))
+                parse_datetime_string(&s)
+                    .map(Self)
+                    .ok_or_else(|| serde::de::Error::custom(format!("unparseable timestamp: {s}")))
             },
             _ => Err(serde::de::Error::custom(
                 "timestamp must be a number (ms) or an ISO-8601 string",
             )),
         }
     }
+}
+
+/// 日期时间字符串 → 毫秒：RFC 3339（带时区）、无时区的 ISO-8601 与空格分隔
+/// 形态按 UTC、纯日期按当日 UTC 零点（Jackson `StdDateFormat` 同样接受纯日期）。
+fn parse_datetime_string(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()
+                .map(|dt| dt.and_utc().timestamp_millis())
+        })
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                .ok()
+                .map(|dt| dt.and_utc().timestamp_millis())
+        })
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc().timestamp_millis())
+        })
 }
 
 /// 历史记录分页查询请求

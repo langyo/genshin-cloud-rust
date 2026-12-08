@@ -55,12 +55,11 @@ pub(crate) async fn record<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
-/// 毫秒时间戳（含小数毫秒）→ UTC naive 时间。超出 chrono 可表示范围（约
-/// ±26 万年）的值报内部错误：Java 同样无法把这种 Timestamp 写进 SQL
-///（Postgres datetime 溢出 → 500「请求失败」），不做成 400。
-fn history_timestamp_to_naive(ms: f64) -> Result<chrono::NaiveDateTime> {
-    let micros = (ms * 1000.0).round();
-    chrono::DateTime::from_timestamp_micros(micros as i64)
+/// 毫秒时间戳 → UTC naive 时间。超出 chrono 可表示范围（约 ±26 万年）的值
+/// 报内部错误：Java 同样无法把这种 Timestamp 写进 SQL（Postgres datetime
+/// 溢出 → 500「请求失败」），不做成 400。
+fn history_timestamp_to_naive(ms: i64) -> Result<chrono::NaiveDateTime> {
+    chrono::DateTime::from_timestamp_millis(ms)
         .map(|dt| dt.naive_utc())
         .ok_or_else(|| anyhow!("createTime filter timestamp out of range: {ms}"))
 }

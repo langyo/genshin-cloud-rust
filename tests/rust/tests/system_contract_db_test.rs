@@ -474,8 +474,8 @@ async fn history_list_time_filters_are_milliseconds() {
         map,
         auth(uid, SystemUserRole::MapUser),
         request(
-            Some(HistoryTimestampMs(1_700_000_000_000.0)),
-            Some(HistoryTimestampMs(1_900_000_000_000.0)),
+            Some(HistoryTimestampMs(1_700_000_000_000)),
+            Some(HistoryTimestampMs(1_900_000_000_000)),
         ),
     )
     .await
@@ -487,49 +487,85 @@ async fn history_list_time_filters_are_milliseconds() {
         map,
         auth(uid, SystemUserRole::MapUser),
         request(
-            Some(HistoryTimestampMs(1_700_000_000_000.0)),
-            Some(HistoryTimestampMs(1_700_003_600_000.0)),
+            Some(HistoryTimestampMs(1_700_000_000_000)),
+            Some(HistoryTimestampMs(1_700_003_600_000)),
         ),
     )
     .await
     .expect("ms-range query 2");
     assert_eq!(resp.data.as_ref().expect("payload").total, 2);
 
-    // 超出 chrono 表示范围的值：Java 侧是 SQL datetime 溢出 → 500「请求失败」，
-    // Rust 同样以内部错误收敛（而非 400 反序列化失败）
+    // 超出 chrono / Postgres 表示范围但在 int64 内的值：Java 侧是 SQL datetime
+    // 溢出 → 500「请求失败」，Rust 同样以内部错误收敛（反序列化期不拦）
     let err = history_fns::do_get_list(
         map,
         auth(uid, SystemUserRole::MapUser),
-        request(Some(HistoryTimestampMs(1e20)), None),
+        request(Some(HistoryTimestampMs(i64::MAX)), None),
     )
     .await
     .expect_err("out-of-range timestamp must fail like Java's SQL overflow");
     assert!(err.to_string().contains("out of range"), "{err}");
 }
 
-/// `HistoryTimestampMs` 的反序列化口径：数字毫秒（含小数毫秒）/ ISO-8601 字符串。
+/// `HistoryTimestampMs` 的反序列化口径（Jackson `StdDeserializer._parseDate`）：
+/// 整数毫秒、全数字字符串、ISO-8601 / 常见日期时间字符串；浮点数、带小数点或
+/// 指数的数字字符串、超出 int64 的数字都是反序列化期 400。
 #[test]
 fn history_timestamp_deserializes_ms_numbers_and_iso_strings() {
-    let ms: HistoryTimestampMs =
-        serde_json::from_value(serde_json::json!(1_700_000_000_000i64)).expect("plain ms number");
-    assert_eq!(ms.0, 1_700_000_000_000.0);
+    let ok = |value: serde_json::Value| -> i64 {
+        serde_json::from_value::<HistoryTimestampMs>(value)
+            .expect("accepted timestamp")
+            .0
+    };
+    assert_eq!(
+        ok(serde_json::json!(1_700_000_000_000i64)),
+        1_700_000_000_000
+    );
+    assert_eq!(ok(serde_json::json!("1700000000000")), 1_700_000_000_000);
+    assert_eq!(ok(serde_json::json!("-1000")), -1000);
+    assert_eq!(
+        ok(serde_json::json!("2023-11-14T22:13:20Z")),
+        1_700_000_000_000
+    );
+    assert_eq!(
+        ok(serde_json::json!("2023-11-15T06:13:20+08:00")),
+        1_700_000_000_000
+    );
+    assert_eq!(
+        ok(serde_json::json!("2023-11-14T22:13:20")),
+        1_700_000_000_000,
+        "no zone means UTC"
+    );
+    assert_eq!(
+        ok(serde_json::json!("2023-11-14 22:13:20")),
+        1_700_000_000_000
+    );
+    assert_eq!(
+        ok(serde_json::json!("2023-11-14")),
+        1_699_920_000_000,
+        "date only means midnight UTC"
+    );
 
-    let frac: HistoryTimestampMs = serde_json::from_value(serde_json::json!(1_700_000_000_000.5))
-        .expect("fractional ms number");
-    assert!((frac.0 - 1_700_000_000_000.5).abs() < 1e-6);
-
-    let iso: HistoryTimestampMs =
-        serde_json::from_value(serde_json::json!("2023-11-14T22:13:20Z")).expect("ISO-8601 string");
-    assert_eq!(iso.0, 1_700_000_000_000.0);
-
-    let numeric_string: HistoryTimestampMs =
-        serde_json::from_value(serde_json::json!("1700000000000")).expect("numeric string");
-    assert_eq!(numeric_string.0, 1_700_000_000_000.0);
-
-    let bad = serde_json::from_value::<HistoryTimestampMs>(serde_json::json!("not-a-date"));
-    assert!(bad.is_err(), "unparseable strings are a Jackson-style 400");
-    let bad = serde_json::from_value::<HistoryTimestampMs>(serde_json::json!(true));
-    assert!(bad.is_err(), "non-number non-string is rejected");
+    // Jackson：VALUE_NUMBER_FLOAT 与超 long 的整数都在反序列化期 400
+    for rejected in [
+        serde_json::json!(1_700_000_000_000.5),
+        serde_json::json!(1_700_000_000_000.0),
+        serde_json::json!(1e3),
+        serde_json::json!(1e20),
+        serde_json::json!(u64::MAX),
+        serde_json::json!("1700000000000.5"),
+        serde_json::json!("1e20"),
+        serde_json::json!(" 1700000000000"),
+        serde_json::json!("99999999999999999999"),
+        serde_json::json!("not-a-date"),
+        serde_json::json!(true),
+        serde_json::json!([1_700_000_000_000i64]),
+    ] {
+        assert!(
+            serde_json::from_value::<HistoryTimestampMs>(rejected.clone()).is_err(),
+            "{rejected} must be rejected like Jackson (400)"
+        );
+    }
 }
 
 /// ── 公告契约：频道门槛 / 部分更新 / updater_id / 删除缺行 / 列表字段 ────────
