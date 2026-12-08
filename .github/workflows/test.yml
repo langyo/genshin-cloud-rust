@@ -134,7 +134,7 @@ jobs:
           key: ubuntu-cargo-sources-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run DB-backed tests
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --no-fail-fast
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --no-fail-fast
 
   # Live-API python regression (tests/python): provisions Postgres + Redis +
   # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the
@@ -263,11 +263,10 @@ jobs:
         if: failure()
         run: tail -n 400 server.log
 
-  # Commit-message linting lives in commit-msg.yml (standalone workflow).
-  # It used to be inlined here as a job with the required-check context name
-  # "Commit Message Lint / Lint commit messages"; commit-msg.yml's job carries
-  # that exact name (GitHub registers check runs under the job name alone),
-  # so branch protection stays green with only the standalone workflow.
+  # Commit-message and PR-title linting live in commit-msg-lint.yml and
+  # pr-title-check.yml. Both have been `workflow_dispatch`-only since
+  # 2026-11-06 and are not required checks; the same linter runs locally via
+  # `celestia-devtools commit-msg-lint check`.
 
   secrets-scan:
     name: Secrets Scan

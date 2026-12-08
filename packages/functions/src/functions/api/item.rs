@@ -381,9 +381,13 @@ pub async fn do_get_list(
         // bits" (filter (special_flag & param) != 0).
         let sf = (sf as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         if sf == 0 {
-            query = query.filter(item_model::Column::SpecialFlag.eq(0));
+            query = query.filter(item_model::Column::SpecialFlag.eq(0i32));
         } else {
-            query = query.filter(Expr::col(item_model::Column::SpecialFlag).bit_and(sf).ne(0));
+            query = query.filter(
+                Expr::col(item_model::Column::SpecialFlag)
+                    .bit_and(sf)
+                    .ne(0i32),
+            );
         }
     }
     // 类型过滤同 Java `ItemMapper.selectPageItem`：

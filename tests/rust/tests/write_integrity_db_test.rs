@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Schema,
+    ColumnTrait, ConnectOptions, ConnectionTrait, Database, EntityTrait, PaginatorTrait,
+    QueryFilter, Schema,
     sea_query::TableCreateStatement,
 };
 use tokio::sync::OnceCell;
@@ -75,6 +76,41 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
         })
         .await;
     Some(arc)
+}
+
+/// Single-connection pool over the same database and schema as [`map`].
+/// Every statement runs on one physical connection, so the driver's
+/// statement cache carries over from call to call — the state a pooled
+/// production connection accumulates over its lifetime.
+async fn pinned_map() -> Option<DatabaseConnectionMap> {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        return None;
+    }
+    let db_port = std::env::var("DB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(5432);
+    let url = format!(
+        "postgres://{}:{}@{}:{}/{}",
+        std::env::var("DB_USERNAME").unwrap_or("genshin_map".into()),
+        std::env::var("DB_PASSWORD").unwrap_or_default(),
+        std::env::var("DB_HOST").unwrap_or("127.0.0.1".into()),
+        db_port,
+        std::env::var("DB_DATABASE").unwrap_or("genshin_map".into()),
+    );
+    let mut opt = ConnectOptions::new(url);
+    opt.max_connections(1)
+        .min_connections(1)
+        .sqlx_logging(false)
+        .set_schema_search_path(_database::default_schema());
+    let pg_conn = Database::connect(opt)
+        .await
+        .expect("GCS_TEST_DB is set, but the pinned pool failed to connect");
+    Some(DatabaseConnectionMap {
+        pg_conn,
+        redis_conn: None,
+        minio_conn: None,
+    })
 }
 
 /// Minimal admin AuthInfo (all hidden flags visible) for calling business
@@ -564,6 +600,81 @@ async fn write_integrity_round_trip() {
         raw.update_time, stamped_row.update_time,
         "rejected write must not touch the row"
     );
+
+    // ── (b3) one SQL text, one integer width ───────────────────────────────
+    // sqlx keys its prepared-statement cache by SQL text and, on a cache hit,
+    // never re-checks the parameter types. The root-list count and the
+    // update's child count are the *same* statement
+    // (`... WHERE "del_flag" = $1 AND "parent_id" = $2`), so both call sites
+    // have to bind `parent_id` with the same width. A bare `-1` literal is
+    // `Int` (int4) while ids are `BigInt` (int8): whichever runs first on a
+    // connection fixes the statement, and every later call with the other
+    // width fails on that connection ("incorrect binary data format in bind
+    // parameter 2" / "insufficient data left in message") until the pool
+    // recycles it. Both orders are pinned here on fresh connections.
+    let list_req = || serde_json::from_value(serde_json::json!({})).expect("list request");
+    let rename_req = |id: i64, round: usize| {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": format!("shared-child-{round}"),
+        }))
+        .expect("update request")
+    };
+    for update_first in [false, true] {
+        recreate_icon_type_tables(db)
+            .await
+            .expect("recreate icon type tables");
+        let pinned = pinned_map().await.expect("pinned single-connection pool");
+        let auth = stub_auth();
+        let root = icon_type_fns::do_add(
+            &pinned,
+            auth.clone(),
+            serde_json::from_value(serde_json::json!({"name": "shared-root", "parentId": -1}))
+                .expect("add request"),
+        )
+        .await
+        .expect("add root icon_type");
+        let child = icon_type_fns::do_add(
+            &pinned,
+            auth.clone(),
+            serde_json::from_value(serde_json::json!({"name": "shared-child", "parentId": root}))
+                .expect("add request"),
+        )
+        .await
+        .expect("add child icon_type");
+        for round in 0..3 {
+            let list = || async {
+                icon_type_fns::do_list(&pinned, auth.clone(), list_req())
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("update_first={update_first} round {round}: root list must not depend on earlier statements on its connection: {err}")
+                    })
+                    .data
+                    .expect("list data")
+                    .total
+            };
+            let update = || async {
+                icon_type_fns::do_update(&pinned, auth.clone(), rename_req(child, round))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("update_first={update_first} round {round}: update must not depend on earlier statements on its connection: {err}")
+                    })
+                    .data
+            };
+            let (total, updated) = if update_first {
+                let updated = update().await;
+                let total = list().await;
+                (total, updated)
+            } else {
+                let total = list().await;
+                let updated = update().await;
+                (total, updated)
+            };
+            assert_eq!(total, 1, "exactly one root icon_type");
+            assert_eq!(updated, Some(true));
+        }
+    }
+
     // ── (c) do_link: link → remove → re-link (delete + restore) ────────────
     recreate_link_tables(db)
         .await

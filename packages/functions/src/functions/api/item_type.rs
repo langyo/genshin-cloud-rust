@@ -270,9 +270,12 @@ pub async fn do_get_list(
                 size: Ord::min(payload.page.size.unwrap_or(10), 200) as i64,
             })));
         }
+        // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
+        // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
+        // 会让同一连接上后到的调用一直失败。
         query = query.filter(
             sea_orm::Condition::any()
-                .add(item_type_model::Column::ParentId.eq(-1))
+                .add(item_type_model::Column::ParentId.eq(-1i64))
                 .add(
                     Expr::col(item_type_model::Column::ParentId)
                         .equals(item_type_model::Column::Id),
@@ -284,7 +287,7 @@ pub async fn do_get_list(
         if type_list.contains(&-1) {
             query = query.filter(
                 sea_orm::Condition::any()
-                    .add(item_type_model::Column::ParentId.eq(-1))
+                    .add(item_type_model::Column::ParentId.eq(-1i64))
                     .add(
                         Expr::col(item_type_model::Column::ParentId)
                             .equals(item_type_model::Column::Id),

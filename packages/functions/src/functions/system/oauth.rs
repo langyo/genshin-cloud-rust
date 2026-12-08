@@ -84,7 +84,7 @@ async fn check_access_policy(
             AccessPolicyItemEnum::IpBlockDisallowIp => {
                 let blocked = models::system::sys_user_device::Entity::find_safety()
                     .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0))
+                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
                     .filter(
                         models::system::sys_user_device::Column::Ipv4.eq(Some(ip.ip().to_string())),
                     )
@@ -102,7 +102,7 @@ async fn check_access_policy(
             AccessPolicyItemEnum::DevBlockDisallowDevice => {
                 let blocked = models::system::sys_user_device::Entity::find_safety()
                     .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0))
+                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
                     .filter(models::system::sys_user_device::Column::DeviceId.eq(user_agent))
                     .one(db)
                     .await

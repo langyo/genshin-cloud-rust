@@ -145,14 +145,17 @@ pub async fn do_list(
     let db = &db.pg_conn;
     let mut query = icon_type_model::Entity::find_safety();
     match payload.type_id_list {
-        // Java：null → Collections.singletonList(-1L)（根分类）；不回退全量
+        // Java：null → Collections.singletonList(-1L)（根分类）；不回退全量。
+        // 字面量必须带 i64 后缀：它与修改 / 删除路径的 `ParentId.eq(<i64 id>)`
+        // 是同一句 SQL，而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数
+        // 类型——宽度不同，同一连接上后到的那种调用会一直失败。
         None => {
-            query = query.filter(icon_type_model::Column::ParentId.eq(-1));
+            query = query.filter(icon_type_model::Column::ParentId.eq(-1i64));
         },
         Some(ids) => {
             let parents: Vec<i64> = ids.into_iter().filter(|&t| t > 0).collect();
             if parents.is_empty() {
-                query = query.filter(icon_type_model::Column::ParentId.eq(-1));
+                query = query.filter(icon_type_model::Column::ParentId.eq(-1i64));
             } else {
                 query = query.filter(icon_type_model::Column::ParentId.is_in(parents));
             }

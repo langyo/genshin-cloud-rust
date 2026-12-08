@@ -43,6 +43,11 @@ rustls = { workspace = true }
 # （mock feature 只开代码门，无新增传递依赖；与上方 [dependencies] 的
 # sea-orm 在测试目标上合并特性）。
 sea-orm = { workspace = true, features = ["mock"] }
+# Source guard: walks the workspace AST to require every integer compared with
+# an entity column to carry the column's width (both already in the lock
+# through the sea-orm macros; no new crate).
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 tokio-test = "^0.4"
 # ServiceExt::oneshot — drives the assembled Router in http_layer without a
 # real listener (same 0.5 line the workspace already locks via axum).
@@ -126,6 +131,14 @@ path = "tests/redis_cache_db_test.rs"
 [[test]]
 name = "write_integrity_db"
 path = "tests/write_integrity_db_test.rs"
+
+# Source guard, no DB: sqlx caches prepared statements by SQL text and never
+# re-checks the bound types on a cache hit, so two call sites behind the same
+# SQL text must bind the same integer width. Every column comparison with an
+# integer literal is required to spell the column's Rust type (`-1i64`).
+[[test]]
+name = "source_guard"
+path = "tests/source_guard_test.rs"
 
 # HTTP-layer oneshot test — the first router-level test. Drives the Router
 # assembled by `_router::routes::router()` directly via
