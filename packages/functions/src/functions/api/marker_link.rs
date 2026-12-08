@@ -558,10 +558,12 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
     }
 
     // 2-3. 聚合 + 行为分组（Java accumulateGraphData + groupGraphData）
+    // 全响应共享递增序号，避免同组不同 action 的 relationId 碰撞互相覆盖；
+    // 不用随机 UUID，以保证 `/api/marker_link_doc/all_graph_bin` 的 MD5 确定可复现。
     let mut grouped: Vec<(String, String, Vec<AccCache>)> = Vec::new();
+    let mut seq: u64 = 0;
     for ((group_id, action), list) in &search {
         let mut caches: Vec<AccCache> = Vec::new();
-        let mut seq: u64 = 0;
         for vo in list {
             let link_ref = (vo.from_id, vo.to_id, vo.id);
             let cache = match action.as_str() {
@@ -1051,6 +1053,56 @@ mod tests {
         assert_eq!(rel.get("type").unwrap(), "RELATED");
         let group = rel.get("group").unwrap().as_array().unwrap();
         assert_eq!(group.len(), 2);
+    }
+
+    /// 同一关联组内存在多种 linkAction 时，每个 relation 必须拿到全响应唯一的 id，
+    /// 不能按 (group, action) 重置序号导致 relRefs 互相覆盖塌缩成 c1。
+    #[test]
+    fn graph_same_group_multiple_actions_have_distinct_relation_ids() {
+        let vos = vec![
+            vo("g", 1, 100, 200, MarkerLinkageLinkAction::Trigger),
+            vo("g", 2, 100, 300, MarkerLinkageLinkAction::Related),
+            vo("g", 3, 100, 400, MarkerLinkageLinkAction::Directed),
+            vo("g2", 4, 500, 600, MarkerLinkageLinkAction::Trigger),
+        ];
+        let graphs = build_linkage_graph(&vos);
+        let g = &graphs["g"];
+        let rel_refs = g.get("relRefs").unwrap().as_object().unwrap();
+        assert_eq!(
+            rel_refs.len(),
+            3,
+            "three distinct actions must produce 3 relRefs"
+        );
+
+        let mut types: Vec<&str> = rel_refs
+            .values()
+            .filter_map(|v| v.get("type").and_then(|t| t.as_str()))
+            .collect();
+        types.sort_unstable();
+        assert_eq!(types, vec!["DIRECTED", "RELATED", "TRIGGER"]);
+
+        let rels_100: Vec<&str> = g["relations"]["100"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(rels_100.len(), 3);
+        let unique_100: std::collections::HashSet<&str> = rels_100.iter().copied().collect();
+        assert_eq!(
+            unique_100.len(),
+            3,
+            "marker 100 must reference 3 distinct relation ids"
+        );
+
+        // 跨组也不应复用相同 relationId
+        let g2_refs = graphs["g2"].get("relRefs").unwrap().as_object().unwrap();
+        for k in g2_refs.keys() {
+            assert!(
+                !rel_refs.contains_key(k),
+                "relation id {k} collided across groups"
+            );
+        }
     }
 
     #[test]
