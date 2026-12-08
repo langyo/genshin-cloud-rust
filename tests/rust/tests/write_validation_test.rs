@@ -48,8 +48,8 @@ use _database::models::{
 };
 use _functions::functions::api::{
     area as area_fns, icon as icon_fns, icon_type as icon_type_fns, item as item_fns,
-    item_type as item_type_fns, marker as marker_fns, marker_link as marker_link_fns,
-    score as score_fns,
+    item_common as item_common_fns, item_type as item_type_fns, marker as marker_fns,
+    marker_link as marker_link_fns, score as score_fns,
 };
 use _functions::functions::system::{
     device as device_fns, invitation as invitation_fns, user as user_fns,
@@ -3287,6 +3287,111 @@ async fn item_update_write_paths_against_db() {
     .data
     .expect("id list");
     assert_eq!(ret, vec![ghost_id]);
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 公用物品删除（Java `ItemCommonService.deleteCommonItem:128-131`）：
+/// 首次删除存在的关联返回 `true` 并写入 `updater_id`；重复删除已软删记录或删除不存在的
+/// `itemId` 均返回 `false`，且不触碰 `item` 主表。
+#[tokio::test]
+async fn item_common_delete_write_path_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_icm_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("icm_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    let area_id = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_area"), "code": format!("CSTREAM_ICM_{run}")}),
+    )
+    .await;
+    let item_id = item_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"areaId": area_id, "name": format!("{run}_item")})),
+    )
+    .await
+    .expect("add item")
+    .data
+    .expect("item id");
+
+    assert_eq!(
+        item_common_fns::do_add(&map, admin.clone(), vec![item_id])
+            .await
+            .expect("mark item common")
+            .data,
+        Some(true)
+    );
+    assert_eq!(
+        item_common_fns::do_delete(&map, admin.clone(), item_id)
+            .await
+            .expect("delete existing common item")
+            .data,
+        Some(true),
+        "first delete of live item_area_public link must return true"
+    );
+    assert_eq!(
+        item_common_fns::do_delete(&map, admin.clone(), item_id)
+            .await
+            .expect("repeat delete of soft-deleted common item")
+            .data,
+        Some(false),
+        "repeat delete of already soft-deleted link must return false"
+    );
+    assert_eq!(
+        item_common_fns::do_delete(&map, admin, 987_654_321)
+            .await
+            .expect("delete unknown common item")
+            .data,
+        Some(false),
+        "deleting non-existent item_id must return false"
+    );
+    assert!(
+        item_model::Entity::find_safety_by_id(item_id)
+            .one(&db)
+            .await
+            .expect("check item row")
+            .is_some(),
+        "deleting common link must not soft-delete the item row"
+    );
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }
