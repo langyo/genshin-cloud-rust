@@ -123,11 +123,14 @@ ci: fmt-check clippy check test
 
 # ── dev ──────────────────────────────────────────────────────────────────────
 
-# Start the Rust backend only (reads .env for DB/host config).
-run *ARGS:
-    cargo run --bin _router -- {{ARGS}}
+# Scoped to `run` rather than global `set dotenv-load` so `just test` / `just ci`
+# stay isolated from local `.env` overrides.
 
-# Dev mode: start Rust backend + Vue3 frontend together.
+# Start the Rust backend only (loads root .env when present; shell env takes precedence).
+run *ARGS:
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} -c "import os, pathlib, subprocess, sys; p = pathlib.Path('.env'); env = dict(os.environ); q = (chr(34), chr(39)); [env.setdefault(k, v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in q else v) for raw in (p.read_text(encoding='utf-8').splitlines() if p.is_file() else []) if raw.strip() and not raw.lstrip().startswith('#') and '=' in raw for k, v in [(raw.split('=', 1)[0].strip().removeprefix('export ').strip(), raw.split('=', 1)[1].strip())] if k]; raise SystemExit(subprocess.call(['cargo', 'run', '--bin', '_router', '--', *sys.argv[1:]], env=env))" {{ARGS}}
+
+# Dev mode: start Rust backend + Vue3 frontend together (loads root .env via scripts/e2e).
 #   just dev              # start both, block in foreground (Ctrl-C to stop)
 #   just dev daemon       # start both, return immediately (use `just dev stop`)
 #   just dev mock         # start → Shirabe browser e2e tests → stop
