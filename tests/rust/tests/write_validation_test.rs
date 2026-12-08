@@ -59,6 +59,7 @@ use _utils::{
         AreaListResponse, CommonResponse, MarkerVO, SysUserVO,
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
         icon::{IconAddRequest, IconUpdateRequest},
+        icon_type::IconTypeUpdateRequest,
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
     },
@@ -271,6 +272,61 @@ async fn icon_blank_tag_guard_runs_before_any_query() {
             .unwrap_err();
         assert_eq!(business_message(err), "图标标签不能为空", "update {body}");
     }
+}
+
+#[test]
+fn icon_type_update_request_follows_jackson_semantics() {
+    let only_name: IconTypeUpdateRequest = parse(json!({"id": 5, "name": "renamed"}));
+    assert_eq!(only_name.id, Some(5));
+    assert_eq!(only_name.version, None);
+    assert_eq!(only_name.base.name.as_deref(), Some("renamed"));
+    assert_eq!(only_name.base.parent_id, None);
+    assert_eq!(only_name.base.is_final, None);
+
+    let coerced: IconTypeUpdateRequest = parse(json!({
+        "id": "5",
+        "version": "2",
+        "parentId": "-1",
+        "isFinal": "false",
+        "unknownField": 1,
+    }));
+    assert_eq!(coerced.id, Some(5));
+    assert_eq!(coerced.version, Some(2));
+    assert_eq!(coerced.base.name, None);
+    assert_eq!(coerced.base.parent_id, Some(-1));
+    assert_eq!(coerced.base.is_final, Some(false));
+
+    let nulled: IconTypeUpdateRequest =
+        parse(json!({"id": 5, "version": null, "name": null, "parentId": null, "isFinal": null}));
+    assert_eq!(nulled.id, Some(5));
+    assert_eq!(nulled.version, None);
+    assert_eq!(nulled.base.name, None);
+    assert_eq!(nulled.base.parent_id, None);
+    assert_eq!(nulled.base.is_final, None);
+
+    must_be_rejected::<IconTypeUpdateRequest>(json!({"id": "abc"}));
+    must_be_rejected::<IconTypeUpdateRequest>(json!({"id": 1, "version": "abc"}));
+    must_be_rejected::<IconTypeUpdateRequest>(json!({"id": 1, "parentId": {}}));
+}
+
+#[tokio::test]
+async fn icon_type_update_guards_run_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    for body in [json!({"id": 5, "parentId": 5}), json!({})] {
+        let err = icon_type_fns::do_update(&map, auth.clone(), parse(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            business_message(err),
+            "图标类型ID不允许与父ID相同，会造成自身父子",
+            "{body}"
+        );
+    }
+    let resp = icon_type_fns::do_update(&map, auth, parse(json!({"parentId": -1})))
+        .await
+        .expect("missing id returns false without DB lookup");
+    assert_eq!(resp.data, Some(false));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2323,6 +2379,180 @@ async fn icon_write_paths_against_db() {
         .unwrap();
     assert_eq!(final_vo.tag, deleted_tag);
     assert_eq!(final_vo.version, cur_ver + 1);
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 图标分类修改（Java `IconTypeService.updateIconType:111-137` +
+/// `MybatisPlusMetaObjectHandler.updateFill`）：缺省 name/parentId/version 可解析且
+/// 保持原值、自动填充 updater_id、客户端过期 version 拒写并返回严格业务错误。
+#[tokio::test]
+async fn icon_type_write_paths_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_ict_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let seed_u = |suffix: &str| {
+        let db = db.clone();
+        let uname = format!("{run}_{suffix}");
+        async move {
+            sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+                version: Set(1),
+                id: NotSet,
+                create_time: Set(now),
+                update_time: Set(Some(now)),
+                creator_id: Set(None),
+                updater_id: Set(None),
+                del_flag: Set(false),
+                username: Set(uname),
+                password: Set("{noop}test".into()),
+                nickname: Set(Some("ict_test".into())),
+                qq: Set(None),
+                phone: Set(None),
+                logo: Set(None),
+                role_id: Set(SystemUserRole::Admin),
+                access_policy: Set(None),
+                remark: Set(None),
+            })
+            .exec(&db)
+            .await
+            .expect("seed user")
+            .last_insert_id
+        }
+    };
+    let creator_id = seed_u("creator").await;
+    let updater_id = seed_u("updater").await;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let creator = stub_auth(creator_id, SystemUserRole::Admin);
+    let updater = stub_auth(updater_id, SystemUserRole::Admin);
+
+    let parent = icon_type_fns::do_add(
+        &map,
+        creator.clone(),
+        parse(json!({"name": format!("{run}_parent"), "parentId": -1})),
+    )
+    .await
+    .expect("add parent icon_type");
+    let child = icon_type_fns::do_add(
+        &map,
+        creator.clone(),
+        parse(json!({"name": format!("{run}_child"), "parentId": parent})),
+    )
+    .await
+    .expect("add child icon_type");
+
+    // 1) 仅提交 id + name（缺 parentId / version / isFinal）→ 保持 parentId、写 updater_id
+    let renamed = format!("{run}_child_v2");
+    let resp = icon_type_fns::do_update(
+        &map,
+        updater.clone(),
+        parse(json!({"id": child, "name": renamed})),
+    )
+    .await
+    .expect("partial update name only");
+    assert_eq!(resp.data, Some(true));
+    let row = icon_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name, renamed);
+    assert_eq!(row.parent_id, parent, "omitted parentId must stay intact");
+    assert_eq!(
+        row.updater_id,
+        Some(updater_id),
+        "update must record current operator as updater_id"
+    );
+    assert_eq!(row.version, 2);
+    let parent_row = icon_type_model::Entity::find_safety_by_id(parent)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!parent_row.is_final, "parent still has child");
+
+    // 2) 仅提交 id + parentId（缺 name / version）→ 保持 name、旧父级重算为末端
+    let resp = icon_type_fns::do_update(
+        &map,
+        updater.clone(),
+        parse(json!({"id": child, "parentId": -1})),
+    )
+    .await
+    .expect("partial update parentId only");
+    assert_eq!(resp.data, Some(true));
+    let row = icon_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name, renamed, "omitted name must stay intact");
+    assert_eq!(row.parent_id, -1);
+    let cur_ver = row.version;
+    let parent_row = icon_type_model::Entity::find_safety_by_id(parent)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parent_row.is_final, "old parent becomes leaf again");
+
+    // 3) 携带过期 version → 严格业务错误「数据已更新，请刷新后重试」，行与父级均不被改写
+    let err = icon_type_fns::do_update(
+        &map,
+        updater.clone(),
+        parse(json!({
+            "id": child,
+            "version": 999,
+            "name": format!("{run}_stale"),
+            "parentId": parent,
+        })),
+    )
+    .await
+    .expect_err("stale version must fail strictly");
+    assert_eq!(business_message(err), "数据已更新，请刷新后重试");
+    let row = icon_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name, renamed);
+    assert_eq!(row.parent_id, -1);
+    assert_eq!(row.version, cur_ver);
+    let parent_row = icon_type_model::Entity::find_safety_by_id(parent)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parent_row.is_final, "stale update must not flip parent is_final");
+
+    // 4) 携带匹配 version → 成功并递增 version
+    let final_name = format!("{run}_child_v3");
+    let resp = icon_type_fns::do_update(
+        &map,
+        updater,
+        parse(json!({"id": child, "version": cur_ver, "name": final_name})),
+    )
+    .await
+    .expect("matching version update");
+    assert_eq!(resp.data, Some(true));
+    let row = icon_type_model::Entity::find_safety_by_id(child)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name, final_name);
+    assert_eq!(row.version, cur_ver + 1);
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }

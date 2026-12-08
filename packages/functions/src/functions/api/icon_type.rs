@@ -19,8 +19,8 @@ use _utils::{
     },
 };
 
-/// Java `IconTypeService` 同文案：禁止自身父子。
-fn check_id_parent(id: i64, parent_id: i64) -> Result<()> {
+/// Java `IconTypeService` 同文案：禁止自身父子（含 `Objects.equals(null, null)`）。
+fn check_id_parent(id: Option<i64>, parent_id: Option<i64>) -> Result<()> {
     if id == parent_id {
         return Err(
             DomainError::Business("图标类型ID不允许与父ID相同，会造成自身父子".into()).into(),
@@ -53,7 +53,7 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
     parent_id: i64,
     before_modify: bool,
 ) {
-    if parent_id == 0 {
+    if parent_id <= 0 {
         return;
     }
     let count = icon_type_model::Entity::find_safety()
@@ -69,7 +69,7 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
     set_parent_is_final(db, parent_id, target).await;
 }
 
-// 更新图标类型（Java updateIconType：自环校验 + 父级 isFinal 联动 + 自身重算）
+// 更新图标类型（Java IconTypeService.updateIconType:111-137：自环校验 + 父级 isFinal 联动 + 自身重算）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -79,7 +79,11 @@ pub async fn do_update(
     let pg = &db.pg_conn;
     check_id_parent(payload.id, payload.base.parent_id)?;
 
-    let Some(item) = icon_type_model::Entity::find_safety_by_id(payload.id)
+    let Some(id) = payload.id else {
+        // Java：id 为空且与 parentId 不等时 selectOne 返回 null → data:false
+        return Ok(CommonResponse::new(Ok(false)));
+    };
+    let Some(item) = icon_type_model::Entity::find_safety_by_id(id)
         .one(pg)
         .await?
     else {
@@ -87,22 +91,42 @@ pub async fn do_update(
         return Ok(CommonResponse::new(Ok(false)));
     };
 
+    // 乐观锁（Java IconTypeService.updateIconType:133-136 忽略 updateById 影响行数
+    // 静默返回 true；本实现保留严格业务错误「数据已更新，请刷新后重试」，避免静默丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+
     // Java `updateIconType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
     // 提交或回滚。
     let txn = pg.begin().await?;
-    // 父级变化时联动新旧父级的末端标志
-    if item.parent_id != payload.base.parent_id {
-        set_parent_is_final(&txn, payload.base.parent_id, false).await;
+    // 父级显式变更时联动新旧父级的末端标志（parentId 缺省时保持原父级不动）
+    if let Some(new_parent_id) = payload.base.parent_id
+        && item.parent_id != new_parent_id
+    {
+        set_parent_is_final(&txn, new_parent_id, false).await;
         recalc_parent_is_final(&txn, item.parent_id, true).await;
     }
 
     let mut am: icon_type_model::ActiveModel = item.into();
-    am.name = Set(payload.base.name);
-    am.parent_id = Set(payload.base.parent_id);
+    // 审计字段（Java MybatisPlusMetaObjectHandler.updateFill）：修改时设置 update 组
+    am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
+    // Java BeanUtils.copyNotNull：缺省 / null 的 name 与 parentId 保持库中原值
+    if let Some(name) = payload.base.name {
+        am.name = Set(name);
+    }
+    if let Some(parent_id) = payload.base.parent_id {
+        am.parent_id = Set(parent_id);
+    }
     // Java updateIconTypeIsFinal(iconType)：请求中的 isFinal 会被重算覆盖 ——
     // 无子级才是末端
     let children = icon_type_model::Entity::find_safety()
-        .filter(icon_type_model::Column::ParentId.eq(payload.id))
+        .filter(icon_type_model::Column::ParentId.eq(id))
         .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
@@ -253,6 +277,7 @@ pub async fn do_add(
     let pg = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
 
+    let parent_id = payload.parent_id.unwrap_or(-1);
     let active = icon_type_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -263,8 +288,8 @@ pub async fn do_add(
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
 
-        name: Set(payload.name),
-        parent_id: Set(payload.parent_id),
+        name: Set(payload.name.unwrap_or_default()),
+        parent_id: Set(parent_id),
         // Java withIsFinal(true)：新增节点无子级，必为末端
         is_final: Set(true),
     };
@@ -273,7 +298,7 @@ pub async fn do_add(
     let txn = pg.begin().await?;
     let res = active.insert(&txn).await?;
     // 父级不再是末端
-    set_parent_is_final(&txn, payload.parent_id, false).await;
+    set_parent_is_final(&txn, parent_id, false).await;
     txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(res.id)
