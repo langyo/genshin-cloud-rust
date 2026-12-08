@@ -334,6 +334,29 @@ async fn icon_type_update_guards_run_before_any_query() {
     assert_eq!(resp.data, Some(false));
 }
 
+/// Java `IconTypeService.addIconType:82-85`：新增时 `id` 为 null，`parentId` 缺省
+/// （或显式 null）时 `Objects.equals(null, null)` 成立，报自环错误。缺省
+/// `parentId` 不能静默建出一个无名根分类（前端恒传 `parentId: parent?.id ?? -1`）。
+#[tokio::test]
+async fn icon_type_add_without_parent_id_is_rejected_before_any_query() {
+    let map = mock_map();
+    let auth = stub_auth(1, SystemUserRole::Admin);
+    for body in [
+        json!({"name": "orphan"}),
+        json!({"name": "orphan", "parentId": null}),
+        json!({}),
+    ] {
+        let err = icon_type_fns::do_add(&map, auth.clone(), parse(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            business_message(err),
+            "图标类型ID不允许与父ID相同，会造成自身父子",
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn item_type_update_request_follows_jackson_semantics() {
     let only_name: ItemTypeUpdateData = parse(json!({"id": 10, "name": "renamed"}));

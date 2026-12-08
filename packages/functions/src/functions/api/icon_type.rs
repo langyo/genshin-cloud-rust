@@ -277,6 +277,9 @@ pub async fn do_add(
     let pg = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
 
+    // Java `IconTypeService.addIconType:82-85`：新增时 id 为 null，`parentId` 也缺省
+    // 时 `Objects.equals(null, null)` 成立，报自环错误——不会静默建出一个根分类。
+    check_id_parent(None, payload.parent_id)?;
     let parent_id = payload.parent_id.unwrap_or(-1);
     let active = icon_type_model::ActiveModel {
         version: Set(1),
