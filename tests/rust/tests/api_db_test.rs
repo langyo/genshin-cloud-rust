@@ -2113,6 +2113,413 @@ async fn area_and_item_doc_business_assertions() {
         0x0a, 0x04, 0x08, 0x02, 0x10, 0x06, // m6 {v:2, id:6}
     ]);
     assert_eq!(&*rebuilt, expected_rebuilt.as_slice(), "rebuilt bytes");
+
+    // ── S3: marker_doc / item_doc / icon_doc / score 对齐 Java 断言 ──────────
+    recreate_tables_fklless(
+        db,
+        &[
+            "area",
+            "item",
+            "item_type_link",
+            "marker",
+            "marker_item_link",
+            "marker_linkage",
+            "icon",
+            "icon_type_link",
+            "score_stat",
+            "sys_user",
+        ],
+        &[
+            ddl_without_foreign_keys(area_model::Entity),
+            ddl_without_foreign_keys(item_model::Entity),
+            ddl_without_foreign_keys(item_type_link_model::Entity),
+            ddl_without_foreign_keys(marker_model::Entity),
+            ddl_without_foreign_keys(mil_model::Entity),
+            ddl_without_foreign_keys(linkage_model::Entity),
+            ddl_without_foreign_keys(icon_model::Entity),
+            ddl_without_foreign_keys(itl_model::Entity),
+            ddl_without_foreign_keys(score_stat_model::Entity),
+            ddl_without_foreign_keys(sys_user_model::Entity),
+        ],
+    )
+    .await
+    .expect("recreate tables for S3 archive/score assertions");
+    binary_doc::invalidate_doc_cache(map).await;
+
+    // 1. marker_doc + item_doc 夹具：
+    //    - area 10: NORMAL 最终地区
+    //    - item 100, 200: NORMAL 未删；item 300: 彩蛋已软删
+    //    - marker 1: 无有效物品关联（必须排除）
+    //    - marker 2: 关联 item 100(未删) + item 300(已软删彩蛋) → 必须留在 NORMAL 页
+    //    - marker 3: 先关联 item 200 再关联 item 100 → itemList 必须按 itemId 升序 [100, 200]
+    //    - marker 4: Hidden 点位关联 item 100 (count=7) → item 100 的 NORMAL 组 count 必须只计 NORMAL 桶 (=2)
+    let area_am = area_model::ActiveModel {
+        id: Set(10),
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        name: Set("S3Area".into()),
+        code: Set(None),
+        content: Set(None),
+        icon_id: Set(0),
+        parent_id: Set(-1),
+        is_final: Set(true),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+        special_flag: Set(0),
+    };
+    area_model::Entity::insert(area_am)
+        .exec(db)
+        .await
+        .expect("seed s3 area");
+
+    for (id, flag, del_flag) in [
+        (100i64, HiddenFlag::Visible, false),
+        (200i64, HiddenFlag::Visible, false),
+        (300i64, HiddenFlag::Suprise, true),
+    ] {
+        let am = item_model::ActiveModel {
+            id: Set(id),
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(del_flag),
+            name: Set(format!("S3Item{id}")),
+            area_id: Set(10),
+            default_refresh_time: Set(0),
+            default_content: Set(None),
+            default_count: Set(1),
+            icon_id: Set(1),
+            icon_style_type: Set(IconStyleType::Default),
+            hidden_flag: Set(flag),
+            sort_index: Set(0),
+            special_flag: Set(Some(0)),
+        };
+        item_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed s3 item");
+    }
+
+    // item 100 的 typeIdList 按乱序插入 (50, 10)，期望档案输出 [10, 50]
+    for type_id in [50i64, 10i64] {
+        let am = item_type_link_model::ActiveModel {
+            id: NotSet,
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(false),
+            item_id: Set(100),
+            type_id: Set(type_id),
+        };
+        item_type_link_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed item_type_link");
+    }
+
+    seed_snapshot_marker(db, now, 1, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m1 (no items)");
+    seed_snapshot_marker(db, now, 2, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m2 (soft-deleted egg item)");
+    seed_snapshot_marker(db, now, 3, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m3 (unsorted items)");
+    seed_snapshot_marker(db, now, 4, 1, HiddenFlag::Hidden)
+        .await
+        .expect("seed m4 (hidden marker for item count)");
+
+    // m2 -> item 100 (active) & item 300 (soft-deleted EasterEgg)
+    seed_snapshot_mil(db, now, 100, 2, false)
+        .await
+        .expect("mil m2->100");
+    seed_snapshot_mil(db, now, 300, 2, false)
+        .await
+        .expect("mil m2->300");
+    // m3 -> item 200 first, then item 100 (reverse itemId order)
+    seed_snapshot_mil(db, now, 200, 3, false)
+        .await
+        .expect("mil m3->200");
+    seed_snapshot_mil(db, now, 100, 3, false)
+        .await
+        .expect("mil m3->100");
+    // m4 (Hidden) -> item 100 with count=7
+    let mil_m4 = mil_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        item_id: Set(100),
+        marker_id: Set(4),
+        count: Set(7),
+    };
+    mil_model::Entity::insert(mil_m4)
+        .exec(db)
+        .await
+        .expect("mil m4->100");
+
+    // 验证 marker_doc 分页档案
+    let marker_md5s = marker_doc_fns::do_list_page_bin_md5(map, stub_auth(), serde_json::json!({}))
+        .await
+        .expect("marker_doc md5 list")
+        .data
+        .expect("marker_doc md5 data");
+    // 只有 NORMAL (m2, m3) 与 Hidden (m4) 两页，不能出现 EasterEgg 页
+    assert_eq!(marker_md5s.len(), 2, "expected NORMAL + Hidden pages only");
+    let normal_bin = marker_doc_fns::do_list_page_bin(map, stub_auth(), marker_md5s[0].md5.clone())
+        .await
+        .expect("marker_doc normal bin");
+    let mut normal_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&normal_bin[..]),
+        &mut normal_json,
+    )
+    .expect("gunzip marker_doc");
+    let normal_markers: Vec<serde_json::Value> =
+        serde_json::from_str(&normal_json).expect("parse marker_doc json");
+    let normal_ids: Vec<i64> = normal_markers
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    // m1（无关联）被排除，m2（关联已软删彩蛋物品）留在 NORMAL 页，按 id 升序
+    assert_eq!(normal_ids, vec![2, 3]);
+    let m3_item_ids: Vec<i64> = normal_markers[1]["itemList"]
+        .as_array()
+        .expect("m3 itemList")
+        .iter()
+        .filter_map(|it| it["itemId"].as_i64())
+        .collect();
+    assert_eq!(
+        m3_item_ids,
+        vec![100, 200],
+        "marker_doc itemList must be sorted by itemId asc"
+    );
+
+    // 验证 item_doc 档案
+    let item_md5s = item_doc::do_list_page_bin_md5(map, stub_auth(), serde_json::json!({}))
+        .await
+        .expect("item_doc md5 list")
+        .data
+        .expect("item_doc md5 data");
+    assert_eq!(item_md5s.len(), 1, "only NORMAL item group exists");
+    let item_bin = item_doc::do_list_page_bin(map, stub_auth(), item_md5s[0].md5.clone())
+        .await
+        .expect("item_doc normal bin");
+    let mut item_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&item_bin[..]),
+        &mut item_json,
+    )
+    .expect("gunzip item_doc");
+    let item_vos: Vec<serde_json::Value> =
+        serde_json::from_str(&item_json).expect("parse item_doc json");
+    let item100 = item_vos
+        .iter()
+        .find(|v| v["id"].as_i64() == Some(100))
+        .expect("item 100 in item_doc");
+    assert_eq!(
+        item100["count"].as_i64(),
+        Some(2),
+        "NORMAL item count must only sum NORMAL bucket (2), not Hidden (7)"
+    );
+    let type_ids: Vec<i64> = item100["typeIdList"]
+        .as_array()
+        .expect("typeIdList")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert_eq!(
+        type_ids,
+        vec![10, 50],
+        "item_doc typeIdList must be sorted asc"
+    );
+
+    // 2. icon_doc 11 字段 schema 断言
+    let icon_am = icon_model::ActiveModel {
+        id: Set(501),
+        version: Set(2),
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(Some(1)),
+        updater_id: Set(Some(2)),
+        del_flag: Set(false),
+        tag: Set("S3IconTag".into()),
+        description: Set("S3IconDesc".into()),
+        url: Set("https://example.com/s3.png".into()),
+        url_variants: Set(Some(
+            serde_json::json!({"1x": "https://example.com/s3.png"}),
+        )),
+    };
+    icon_model::Entity::insert(icon_am)
+        .exec(db)
+        .await
+        .expect("seed s3 icon");
+    let icon_bin = icon_doc::do_all_bin(map, stub_auth())
+        .await
+        .expect("icon_doc all_bin");
+    let mut icon_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&icon_bin[..]),
+        &mut icon_json,
+    )
+    .expect("gunzip icon_doc");
+    let icon_vos: Vec<serde_json::Value> =
+        serde_json::from_str(&icon_json).expect("parse icon_doc json");
+    assert_eq!(icon_vos.len(), 1);
+    let icon_obj = icon_vos[0].as_object().expect("icon object");
+    assert!(icon_obj.get("name").is_none(), "must not emit legacy name");
+    assert_eq!(
+        icon_obj.get("tag").and_then(|v| v.as_str()),
+        Some("S3IconTag")
+    );
+    assert_eq!(
+        icon_obj.len(),
+        11,
+        "IconDocVo must have 11 Java IconVo fields"
+    );
+
+    // 3. score scope 校验 + 6 字段 SysUserSmallVo（含已软删用户）断言
+    let day_ms = now.and_utc().timestamp_millis() as f64;
+    score_fns::do_generate_score(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("UNKNOWN_SCOPE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("generate with unknown scope should be no-op");
+    let stat_rows = score_stat_model::Entity::find_safety()
+        .all(db)
+        .await
+        .expect("query score_stat");
+    assert!(
+        stat_rows.is_empty(),
+        "unknown scope must not write any score_stat rows"
+    );
+
+    // 写入活跃用户 (901) 与已软删用户 (902)
+    for (uid, uname, del_flag, qq, remark) in [
+        (901i64, "active_u", false, "111", "active_remark"),
+        (902i64, "deleted_u", true, "222", "deleted_remark"),
+    ] {
+        let am = sys_user_model::ActiveModel {
+            id: Set(uid),
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(del_flag),
+            username: Set(uname.into()),
+            password: Set("test-password".into()),
+            nickname: Set(Some(format!("nick_{uname}"))),
+            qq: Set(Some(qq.into())),
+            phone: Set(Some("13800000000".into())),
+            logo: Set(Some("https://example.com/a.png".into())),
+            role_id: Set(SystemUserRole::MapUser),
+            remark: Set(Some(remark.into())),
+            access_policy: Set(None),
+        };
+        sys_user_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed score user");
+    }
+
+    // 写入 3 条 score_stat（活跃用户 901、已软删用户 902、不存在用户 999）
+    let span_start = now - chrono::Duration::hours(1);
+    let span_end = now + chrono::Duration::hours(1);
+    for uid in [901i64, 902i64, 999i64] {
+        let am = score_stat_model::ActiveModel {
+            id: NotSet,
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(Some(1)),
+            updater_id: Set(None),
+            del_flag: Set(false),
+            scope: Set("PUNCTUATE".into()),
+            span: Set("DAY".into()),
+            span_start_time: Set(span_start),
+            span_end_time: Set(span_end),
+            user_id: Set(Some(uid)),
+            content: Set(Some(serde_json::json!({
+                "fields": {"markerTitle": 1},
+                "chars": {"markerTitle": 3}
+            }))),
+        };
+        score_stat_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed score_stat");
+    }
+
+    // 未知 scope 查询直接返回空数组
+    let unknown_data = score_fns::do_get_score_data(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("UNKNOWN_SCOPE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score data unknown scope")
+    .data
+    .expect("score data payload");
+    assert_eq!(unknown_data.as_array().unwrap().len(), 0);
+
+    // PUNCTUATE 查询：返回 3 行，每行 user 为 6 字段 SysUserSmallVo
+    let score_data = score_fns::do_get_score_data(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score data punctuate")
+    .data
+    .expect("score data payload");
+    let rows = score_data.as_array().expect("score rows array");
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let u = row["user"].as_object().expect("user object");
+        assert_eq!(u.len(), 6, "SysUserSmallVo must have 6 fields");
+        for k in ["username", "nickname", "qq", "phone", "logo", "remark"] {
+            assert!(u.contains_key(k), "missing key {k} in score user");
+        }
+    }
+    let row_902 = rows
+        .iter()
+        .find(|r| r["userId"].as_i64() == Some(902))
+        .expect("row for soft-deleted user 902");
+    assert_eq!(
+        row_902["user"]["username"].as_str(),
+        Some("deleted_u"),
+        "soft-deleted user must still be resolved"
+    );
+    assert_eq!(row_902["user"]["remark"].as_str(), Some("deleted_remark"));
+    let row_999 = rows
+        .iter()
+        .find(|r| r["userId"].as_i64() == Some(999))
+        .expect("row for missing user 999");
+    assert!(row_999["user"]["username"].is_null());
 }
 
 // ────────────────────────────────────────────────────────────────────────────
