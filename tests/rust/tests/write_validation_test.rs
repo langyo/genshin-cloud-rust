@@ -61,6 +61,7 @@ use _utils::{
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
         icon::{IconAddRequest, IconUpdateRequest},
         icon_type::IconTypeUpdateRequest,
+        item::ItemUpdateData,
         item_type::ItemTypeUpdateData,
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
@@ -408,6 +409,76 @@ async fn item_type_update_guards_run_before_any_query() {
         business_message(err),
         "物品类型ID不允许与父ID相同，会造成自身父子"
     );
+}
+
+#[test]
+fn item_update_request_follows_jackson_semantics() {
+    let only_name: ItemUpdateData = parse(json!({"id": 10, "name": "only-name"}));
+    assert_eq!(only_name.id, Some(10));
+    assert_eq!(only_name.name.as_deref(), Some("only-name"));
+    assert_eq!(only_name.version, None);
+    assert_eq!(only_name.area_id, None);
+    assert_eq!(only_name.hidden_flag, None);
+    assert_eq!(only_name.icon_id, None);
+    assert_eq!(only_name.icon_style_type, None);
+    assert_eq!(only_name.default_refresh_time, None);
+    assert_eq!(only_name.default_content, None);
+    assert_eq!(only_name.default_count, None);
+    assert_eq!(only_name.sort_index, None);
+    assert_eq!(only_name.special_flag, None);
+    assert_eq!(only_name.type_id_list, None);
+
+    let coerced: ItemUpdateData = parse(json!({
+        "id": "10",
+        "version": "999",
+        "areaId": "4",
+        "hiddenFlag": "1",
+        "iconId": "289",
+        "iconStyleType": "3",
+        "defaultRefreshTime": "43200000",
+        "defaultCount": "2",
+        "sortIndex": "8",
+        "specialFlag": "3",
+        "typeIdList": ["5", null, 6],
+        "unknownField": true,
+    }));
+    assert_eq!(coerced.id, Some(10));
+    assert_eq!(coerced.version, Some(999));
+    assert_eq!(coerced.area_id, Some(4));
+    assert_eq!(coerced.hidden_flag, Some(HiddenFlag::Hidden));
+    assert_eq!(coerced.icon_id, Some(289));
+    assert_eq!(coerced.icon_style_type, Some(IconStyleType::Oculus));
+    assert_eq!(coerced.default_refresh_time, Some(43_200_000));
+    assert_eq!(coerced.default_count, Some(2));
+    assert_eq!(coerced.sort_index, Some(8));
+    assert_eq!(coerced.special_flag, Some(3));
+    assert_eq!(coerced.type_id_list, Some(vec![5, 6]));
+
+    let nulled: ItemUpdateData = parse(json!({
+        "id": 10,
+        "hiddenFlag": null,
+        "iconId": null,
+        "iconStyleType": null,
+        "defaultRefreshTime": null,
+        "defaultContent": null,
+        "specialFlag": null,
+        "typeIdList": null,
+    }));
+    assert_eq!(nulled.hidden_flag, None);
+    assert_eq!(nulled.icon_id, None);
+    assert_eq!(nulled.icon_style_type, None);
+    assert_eq!(nulled.default_refresh_time, None);
+    assert_eq!(nulled.default_content, None);
+    assert_eq!(nulled.special_flag, None);
+    assert_eq!(nulled.type_id_list, None);
+
+    let empty_types: ItemUpdateData = parse(json!({"id": 10, "typeIdList": []}));
+    assert_eq!(empty_types.type_id_list, Some(vec![]));
+
+    must_be_rejected::<ItemUpdateData>(json!({"id": "abc"}));
+    must_be_rejected::<ItemUpdateData>(json!({"id": 1, "hiddenFlag": 9}));
+    must_be_rejected::<ItemUpdateData>(json!({"id": 1, "iconStyleType": 9}));
+    must_be_rejected::<ItemUpdateData>(json!({"id": 1, "typeIdList": ["abc"]}));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2869,6 +2940,325 @@ async fn item_type_write_paths_against_db() {
         root_after_move.is_final,
         "old parent becomes leaf again after child moved to root"
     );
+
+    cleanup(&db).await.expect("cleanup cstream rows");
+}
+
+/// 物品批量修改（Java `ItemService.updateItem:189-283`）：
+/// 部分更新保留未提交字段与 typeIdList、客户端 version 被忽略（按库内版本递增）、
+/// editSame == 1 同时更新自身与新名同名物品并覆盖 history 与类型关联、
+/// editSame == 2 仅更新自身、未知 id 不报错且原样返回 `[id]`、返回值是 `Vec<i64>`。
+#[tokio::test]
+async fn item_update_write_paths_against_db() {
+    let Some(db) = test_db().await else {
+        return;
+    };
+    let _serial = DB_TEST_SERIAL.lock().await;
+    ensure_tables(&db).await.expect("ensure tables");
+    cleanup(&db).await.expect("cleanup leftovers");
+
+    let run = format!(
+        "cstream_itu_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let now = chrono::Utc::now().naive_utc();
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(run.clone()),
+        password: Set("{noop}test".into()),
+        nickname: Set(Some("itu_test".into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let map = DatabaseConnectionMap {
+        pg_conn: db.clone(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+    let admin = stub_auth(user_id, SystemUserRole::Admin);
+
+    let area_id = add_area(
+        &map,
+        &admin,
+        json!({"parentId": -1, "name": format!("{run}_area"), "code": format!("CSTREAM_ITU_{run}")}),
+    )
+    .await;
+    let t1 = item_type_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"name": format!("{run}_t1"), "parentId": -1})),
+    )
+    .await
+    .expect("add t1")
+    .data
+    .expect("t1 id");
+    let t2 = item_type_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({"name": format!("{run}_t2"), "parentId": -1})),
+    )
+    .await
+    .expect("add t2")
+    .data
+    .expect("t2 id");
+
+    let item_a = item_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "areaId": area_id,
+            "name": format!("{run}_orig"),
+            "hiddenFlag": 1,
+            "iconId": 289,
+            "iconStyleType": 3,
+            "defaultRefreshTime": 43_200_000,
+            "defaultContent": "keep-content",
+            "defaultCount": 4,
+            "sortIndex": 9,
+            "specialFlag": 3,
+            "typeIdList": [t1],
+        })),
+    )
+    .await
+    .expect("add item_a")
+    .data
+    .expect("item_a id");
+    let shared_name = format!("{run}_shared");
+    let item_b = item_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "areaId": area_id,
+            "name": shared_name,
+            "hiddenFlag": 1,
+            "defaultContent": "b-orig",
+            "typeIdList": [t1],
+        })),
+    )
+    .await
+    .expect("add item_b")
+    .data
+    .expect("item_b id");
+    let item_c = item_fns::do_add(
+        &map,
+        admin.clone(),
+        parse(json!({
+            "areaId": area_id,
+            "name": format!("{run}_other"),
+            "defaultContent": "c-orig",
+            "typeIdList": [t1],
+        })),
+    )
+    .await
+    .expect("add item_c")
+    .data
+    .expect("item_c id");
+
+    let load_item = |id: i64| {
+        let map = map.clone();
+        let admin = admin.clone();
+        async move {
+            item_fns::do_get_list_by_id(&map, admin, vec![id])
+                .await
+                .expect("load item")
+                .data
+                .expect("items")
+                .remove(0)
+        }
+    };
+
+    // 1) 部分更新只提交 id + name（外加过期 version=999，验证 item 按库内版本递增）：
+    //    所有未提交字段与 typeIdList 必须保持原值，返回 [item_a]。
+    let renamed_a = format!("{run}_a_v2");
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        0,
+        parse(json!([{"id": item_a, "name": renamed_a, "version": 999}])),
+    )
+    .await
+    .expect("partial item update")
+    .data
+    .expect("returned id list");
+    assert_eq!(ret, vec![item_a]);
+    let vo_a = load_item(item_a).await;
+    assert_eq!(vo_a.name, renamed_a);
+    assert_eq!(vo_a.area_id, area_id);
+    assert_eq!(vo_a.hidden_flag, HiddenFlag::Hidden);
+    assert_eq!(vo_a.icon_id, 289);
+    assert_eq!(vo_a.icon_style_type, IconStyleType::Oculus);
+    assert_eq!(vo_a.default_refresh_time, 43_200_000);
+    assert_eq!(vo_a.default_content.as_deref(), Some("keep-content"));
+    assert_eq!(vo_a.default_count, 4);
+    assert_eq!(vo_a.sort_index, 9);
+    assert_eq!(vo_a.special_flag, Some(3));
+    assert_eq!(vo_a.type_id_list, vec![t1]);
+    assert_eq!(vo_a.version, 2, "item update uses DB version and bumps by 1");
+
+    // 显式 null 等价于缺省，同样不清空字段与类型关联
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        0,
+        parse(json!([{
+            "id": item_a,
+            "name": renamed_a,
+            "hiddenFlag": null,
+            "iconId": null,
+            "defaultRefreshTime": null,
+            "defaultContent": null,
+            "specialFlag": null,
+            "typeIdList": null,
+        }])),
+    )
+    .await
+    .expect("partial item update with nulls")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![item_a]);
+    let vo_a = load_item(item_a).await;
+    assert_eq!(vo_a.hidden_flag, HiddenFlag::Hidden);
+    assert_eq!(vo_a.icon_id, 289);
+    assert_eq!(vo_a.default_refresh_time, 43_200_000);
+    assert_eq!(vo_a.default_content.as_deref(), Some("keep-content"));
+    assert_eq!(vo_a.special_flag, Some(3));
+    assert_eq!(vo_a.type_id_list, vec![t1]);
+
+    // 2) editSame == 1 且新名字在库里查不到同名物品 → 仍必须更新自身并返回 [item_a]
+    let brand_new = format!("{run}_brand_new");
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        1,
+        parse(json!([{"id": item_a, "name": brand_new}])),
+    )
+    .await
+    .expect("editSame=1 with unique new name")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![item_a]);
+    assert_eq!(load_item(item_a).await.name, brand_new);
+
+    // 3) editSame == 1 且新名字命中 item_b → 同时更新 item_a 与 item_b 的字段、类型关联与 history
+    let hist_before = history_model::Entity::find()
+        .filter(history_model::Column::TId.eq(item_b))
+        .count(&db)
+        .await
+        .expect("count item_b history before");
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        1,
+        parse(json!([{
+            "id": item_a,
+            "name": shared_name,
+            "defaultContent": "synced-desc",
+            "typeIdList": [t2],
+        }])),
+    )
+    .await
+    .expect("editSame=1 syncing item_a and item_b")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![item_a, item_b]);
+    let vo_a = load_item(item_a).await;
+    let vo_b = load_item(item_b).await;
+    assert_eq!(vo_a.name, shared_name);
+    assert_eq!(vo_a.default_content.as_deref(), Some("synced-desc"));
+    assert_eq!(vo_a.type_id_list, vec![t2]);
+    assert_eq!(vo_b.name, shared_name);
+    assert_eq!(vo_b.default_content.as_deref(), Some("synced-desc"));
+    assert_eq!(vo_b.type_id_list, vec![t2]);
+    assert_eq!(
+        vo_b.hidden_flag,
+        HiddenFlag::Hidden,
+        "same-name target also keeps omitted fields"
+    );
+    let hist_after = history_model::Entity::find()
+        .filter(history_model::Column::TId.eq(item_b))
+        .count(&db)
+        .await
+        .expect("count item_b history after");
+    assert_eq!(
+        hist_after,
+        hist_before + 1,
+        "history must be recorded for same-name items too"
+    );
+
+    // 4) editSame == 1 且自身已与 item_b 同名 → 返回去重后的 [item_a, item_b] 且不插重复关联
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        1,
+        parse(json!([{
+            "id": item_a,
+            "name": shared_name,
+            "typeIdList": [t1, t2],
+        }])),
+    )
+    .await
+    .expect("editSame=1 when self already shares name")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![item_a, item_b]);
+    assert_eq!(sorted(load_item(item_a).await.type_id_list), sorted(vec![t1, t2]));
+    assert_eq!(sorted(load_item(item_b).await.type_id_list), sorted(vec![t1, t2]));
+
+    // 5) editSame == 2（非 1）→ 仅编辑自身，不联动同名物品（Java `editSame.equals(1)`）
+    let ret = item_fns::do_update(
+        &map,
+        admin.clone(),
+        2,
+        parse(json!([{
+            "id": item_c,
+            "name": shared_name,
+            "defaultContent": "only-c",
+        }])),
+    )
+    .await
+    .expect("editSame=2 edits self only")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![item_c]);
+    assert_eq!(load_item(item_c).await.default_content.as_deref(), Some("only-c"));
+    assert_eq!(
+        load_item(item_a).await.default_content.as_deref(),
+        Some("synced-desc"),
+        "editSame=2 must not touch same-name item_a"
+    );
+    assert_eq!(
+        load_item(item_b).await.default_content.as_deref(),
+        Some("synced-desc"),
+        "editSame=2 must not touch same-name item_b"
+    );
+
+    // 6) 未知 id 不报错，返回 [id]（Java updateItem:205-207 + 258-282）
+    let ghost_id = 987_654_321i64;
+    let ret = item_fns::do_update(
+        &map,
+        admin,
+        0,
+        parse(json!([{"id": ghost_id, "name": "ghost"}])),
+    )
+    .await
+    .expect("unknown id must not error")
+    .data
+    .expect("id list");
+    assert_eq!(ret, vec![ghost_id]);
 
     cleanup(&db).await.expect("cleanup cstream rows");
 }
