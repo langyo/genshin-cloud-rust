@@ -54,21 +54,31 @@ pub async fn do_update_notice(
     payload: NoticeUpdateRequest,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
+    // Java NoticeService.updateNotice（NoticeService.java:176-178）：channel 为
+    // null / 空列表都在落库前报「公告频道不能为空」（Business，HTTP 200）。
+    let channel = require_notice_channel(&payload.channel)?;
     let db = &db.pg_conn;
 
     let n = notice_model::Entity::find_safety_by_id(payload.id)
         .one(db)
         .await?;
-    let n = n.ok_or_else(|| DomainError::Business("Notice not found".into()))?;
+    // Java `updateNotice` 以 `1 == noticeMapper.update(...)` 判定：目标 id 不
+    // 存在 → 0 行 → 返回 false（error:false, data:false），不报错。
+    let Some(n) = n else {
+        return Ok(CommonResponse::new(Ok(false)));
+    };
     let mut am: notice_model::ActiveModel = n.into();
 
+    // 审计字段：Java Notice.updaterId 带 fill = INSERT_UPDATE，
+    // updateFill（MybatisPlusMetaObjectHandler.updateFill）按请求头 userId 回填
+    // —— Rust 对齐为写当前操作者（update_time 由 before_save 钩子刷新）。
+    am.updater_id = Set(Some(auth.info.id));
+
     let now = Utc::now().naive_utc();
-    // NoticeUpdateRequest 包含具体字段：全量写回（含频道/排序/有效期）
-    am.title = Set(payload.title);
-    am.content = Set(Some(payload.content));
+    // 部分更新语义（Java FieldStrategy.NOT_NULL）：请求缺省 / null 的字段不进
+    // SET 子句，保持库中原值；频道已在上面按 Java 文案强制非空。
     am.channel = Set(ChannelWrapper(
-        payload
-            .channel
+        channel
             .iter()
             .map(|c| {
                 serde_json::to_string(c)
@@ -78,13 +88,34 @@ pub async fn do_update_notice(
             })
             .collect(),
     ));
-    am.sort_index = Set(payload.sort_index.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+    if let Some(title) = payload.title {
+        am.title = Set(title);
+    }
+    if let Some(content) = payload.content {
+        am.content = Set(Some(content));
+    }
+    if let Some(sort_index) = payload.sort_index {
+        am.sort_index = Set(sort_index.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+    }
+    // validTimeStart / validTimeEnd 是 Java updateNotice 里唯二显式 `.set` 的列：
+    // 传 null 清空，传值写值（NoticeService.java:180-188）。
     am.valid_time_start = Set(parse_valid_time(payload.valid_time_start.as_ref(), now));
     am.valid_time_end = Set(parse_valid_time(payload.valid_time_end.as_ref(), now));
 
     notice_model::Entity::update_safety_strict(am, db).await?;
     super::super::ws::ws_broadcast("NoticeUpdated", serde_json::json!(payload.id));
     Ok(CommonResponse::new(Ok(true)))
+}
+
+/// Java `NoticeService` 的频道门槛：null 与空列表等价（`CollUtil.isEmpty`），
+/// 都按同一文案拒绝。
+fn require_notice_channel(
+    channel: &Option<Vec<NoticeChannel>>,
+) -> std::result::Result<&Vec<NoticeChannel>, DomainError> {
+    channel
+        .as_ref()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| DomainError::Business("公告频道不能为空".into()))
 }
 
 /// Java `NoticeService.listNotice` 的排序键（`PgsqlUtils.SortConfig` 的条目）。
@@ -266,6 +297,11 @@ pub async fn do_get_notice_list(
     let user_ids: std::collections::HashSet<i64> =
         items.iter().filter_map(|n| n.updater_id).collect();
 
+    // 数据转换器（Java NoticeService.listNotice:127-144）：`transformer` 是
+    // 自由字符串，`HtmlTransformerEnum.find` 查不到（未知取值）时内容原样返回；
+    // `"Unity"` 的 HTML → Unity 富文本管线（jsoup 白名单清洗 + 标签映射 +
+    // ruby/color/size 扩展，14 个 Java 文件）未实装 —— 未命中转换器时 Java 与
+    // Rust 的输出一致（content 原文），不在此复刻。
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
         // map channel wrapper (Vec<String>) to NoticeChannel enum where possible
@@ -291,7 +327,10 @@ pub async fn do_get_notice_list(
         arr.push(NoticeVO {
             version: it.version,
             id: it.id,
-            create_time: it.create_time.and_utc().timestamp_millis() as f64,
+            // Java 实测：`NoticeSearchDto → NoticeVo` 的 `getVo()` 经 `NoticeDto`
+            // 拷贝，而 DTO 没有 createTime / creatorId 字段，列表里两者恒为 null
+            //（库里 create_time 仍有值，只是不下发）。
+            create_time: None,
             update_time: it
                 .update_time
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
@@ -330,7 +369,11 @@ pub async fn do_delete_notice(
     auth.require_non_anonymous()?;
     let db = &db.pg_conn;
     let n = notice_model::Entity::find_safety_by_id(id).one(db).await?;
-    let n = n.ok_or_else(|| DomainError::Business("Notice not found".into()))?;
+    // Java deleteNotice（NoticeService.java:198-201）：`deleteById` 命中 0 行
+    // → 返回 false（error:false, data:false），不报错。
+    let Some(n) = n else {
+        return Ok(CommonResponse::new(Ok(false)));
+    };
     let mut am: notice_model::ActiveModel = n.into();
     am.del_flag = Set(true);
     notice_model::Entity::delete_safety(am)?.exec(db).await?;
@@ -344,6 +387,9 @@ pub async fn do_add_notice(
     payload: NoticeAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
+    // Java NoticeService.createNotice（NoticeService.java:160-162）：channel 为
+    // null / 空列表都在插入前报「公告频道不能为空」。
+    let channel = require_notice_channel(&payload.channel)?;
     let now = Utc::now().naive_utc();
     let active = notice_model::ActiveModel {
         version: Set(1),
@@ -355,11 +401,10 @@ pub async fn do_add_notice(
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
 
-        title: Set(payload.title),
-        content: Set(Some(payload.content)),
+        title: Set(payload.title.unwrap_or_default()),
+        content: Set(payload.content),
         channel: Set(ChannelWrapper(
-            payload
-                .channel
+            channel
                 .iter()
                 .map(|c| {
                     serde_json::to_string(c)
@@ -369,7 +414,10 @@ pub async fn do_add_notice(
                 })
                 .collect(),
         )),
-        sort_index: Set(payload.sort_index.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        sort_index: Set(payload
+            .sort_index
+            .unwrap_or(0)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32),
         valid_time_start: Set(parse_valid_time(payload.valid_time_start.as_ref(), now)),
         valid_time_end: Set(parse_valid_time(payload.valid_time_end.as_ref(), now)),
     };

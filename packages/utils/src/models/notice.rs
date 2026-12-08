@@ -55,23 +55,20 @@ pub enum NoticeSort {
     ValidTypeDesc,
 }
 
-/// 转换器名称枚举
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum NoticeTransformer {
-    Unity,
-}
-
 use crate::models::wrapper::Pagination;
 
-/// 公告添加请求
+/// 公告添加请求（Java `NoticeVo` 字段全部可空，Jackson 缺省 ≡ null）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeAddRequest {
-    pub channel: Vec<NoticeChannel>,
-    pub content: String,
+    /// 频道：缺省 / null / 空列表都由业务层按 Java 文案「公告频道不能为空」拒绝
+    ///（Java `NoticeService.createNotice` 的 `CollUtil.isEmpty` 校验），而非
+    /// 反序列化 400。
+    pub channel: Option<Vec<NoticeChannel>>,
+    pub content: Option<String>,
     #[serde(default)]
-    pub sort_index: i64,
-    pub title: String,
+    pub sort_index: Option<i64>,
+    pub title: Option<String>,
     /// 有效期：接受毫秒数字或 ISO 字符串（前端 el-date-picker 默认序列化为 ISO 字符串）
     pub valid_time_end: Option<serde_json::Value>,
     /// 有效期：接受毫秒数字或 ISO 字符串（前端 el-date-picker 默认序列化为 ISO 字符串）
@@ -91,23 +88,33 @@ pub struct NoticeListRequest {
     pub get_valid: Option<bool>,
     pub sort: Option<Vec<NoticeSort>>,
     pub title: Option<String>,
-    pub transformer: Option<NoticeTransformer>,
+    /// 数据转换器（Java `NoticeSearchDto.transformer` 是自由字符串）：未知取值
+    /// 原样忽略（Java `HtmlTransformerEnum.find` 返回 null 时内容不变），
+    /// `"Unity"` 的 HTML → Unity 富文本转换未实装（见 do_get_notice_list 注释）。
+    pub transformer: Option<String>,
     #[serde(flatten)]
     pub page: Pagination,
 }
 
-/// 公告更新请求
+/// 公告更新请求：**部分更新语义**（Java `NoticeVo` 字段全部可空，
+/// `NoticeService.updateNotice` 经 `FieldStrategy.NOT_NULL` 跳过 null 字段，
+/// 仅 `validTimeStart` / `validTimeEnd` 显式 `.set`，传 null 可清空）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeUpdateRequest {
-    pub channel: Vec<NoticeChannel>,
-    pub content: String,
+    /// 频道：唯一强制字段 —— 缺省 / null / 空列表都按 Java 文案
+    /// 「公告频道不能为空」拒绝（`NoticeService.updateNotice` 开头校验）。
+    pub channel: Option<Vec<NoticeChannel>>,
+    /// 内容（缺省保持库中原值）
+    pub content: Option<String>,
     pub id: i64,
-    pub sort_index: i64,
-    pub title: String,
-    /// 有效期：接受毫秒数字或 ISO 字符串（前端 el-date-picker 默认序列化为 ISO 字符串）
+    /// 排序（缺省保持库中原值）
+    pub sort_index: Option<i64>,
+    /// 标题（缺省保持库中原值）
+    pub title: Option<String>,
+    /// 有效期：接受毫秒数字或 ISO 字符串；显式传 null 清空（Java `.set` 直写）
     pub valid_time_end: Option<serde_json::Value>,
-    /// 有效期：接受毫秒数字或 ISO 字符串（前端 el-date-picker 默认序列化为 ISO 字符串）
+    /// 有效期：接受毫秒数字或 ISO 字符串；显式传 null 清空（Java `.set` 直写）
     pub valid_time_start: Option<serde_json::Value>,
 }
 
@@ -116,7 +123,9 @@ pub struct NoticeUpdateRequest {
 pub struct NoticeVO {
     pub version: i64,
     pub id: i64,
-    pub create_time: f64,
+    /// Java `NoticeSearchDto → NoticeVo` 经 `NoticeDto` 拷贝，而 DTO 没有
+    /// createTime 字段，列表里该字段恒为 null（键存在，值 null）。
+    pub create_time: Option<f64>,
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
