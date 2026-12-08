@@ -100,10 +100,15 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
             .column(marker_model::Column::HiddenFlag)
             .column(marker_model::Column::Extra)
             .filter(marker_model::Column::DelFlag.eq(false))
+            .order_by_asc(marker_model::Column::Id)
             .all(db)
             .await?;
         let ids: Vec<i64> = markers.iter().map(|m| m.id).collect();
-        let item_map = super::marker::marker_item_map(db, &ids).await?;
+        let mut item_map = super::marker::marker_item_map(db, &ids).await?;
+        // Java `MarkerDaoImpl.getMarkerVoGroups:327`: 每个点位的 itemList 显式按 itemId 升序
+        for links in item_map.values_mut() {
+            links.sort_by_key(|l| l.item_id);
+        }
         let linkage_map = super::marker::marker_linkage_map(db, &ids).await?;
         let area_flags = super::item_doc::area_flag_maps(db).await?;
         let item_area = item_area_map(db).await?;
@@ -113,6 +118,10 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
         let mut groups: BTreeMap<i32, Vec<&marker_model::Model>> = BTreeMap::new();
         for m in &markers {
             let links = item_map.get(&m.id).map(Vec::as_slice).unwrap_or_default();
+            // Java `MarkerDaoImpl.getMarkerVoGroups:333`: 排除没有任何有效物品关联的点位
+            if links.is_empty() {
+                continue;
+            }
             let flag = effective_marker_flag(m.hidden_flag as i32, links, &item_area, &area_flags);
             groups.entry(flag).or_default().push(m);
         }
@@ -328,13 +337,13 @@ fn effective_marker_flag(
 }
 
 /// `item_id → (item.hidden_flag, item.area_id)`：marker 分组的覆盖规则需要
-/// 每个关联物品自身的 flag 与所属地区（Java `getMarkerVoGroups` 里
-/// `itemMap.getOrDefault(itemLink.getItemId(), new Item())` 的用途）。
+/// 每个关联物品自身的 flag 与所属地区（Java `generateMarkerItemInfo:196-198`
+/// 只取未删除物品 `eq(Item::getDelFlag, false)`）。
 async fn item_area_map(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<std::collections::HashMap<i64, (i32, i64)>> {
     use _database::models::item::item as item_model;
-    Ok(item_model::Entity::find()
+    Ok(item_model::Entity::find_safety()
         .select_only()
         .column(item_model::Column::Id)
         .column(item_model::Column::HiddenFlag)
