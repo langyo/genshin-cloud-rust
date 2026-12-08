@@ -7,7 +7,7 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::middlewares::{ExtractAdmin, ExtractAuthInfo, ExtractIP, ExtractManager};
+use crate::middlewares::{ExtractAdmin, ExtractIP, ExtractManager, ExtractMapUser};
 use _functions::functions::system::user::*;
 use _utils::{
     models::{Pagination, marker::jackson},
@@ -189,24 +189,31 @@ pub async fn register_qq(
 
 /// 获取用户信息
 /// GET /user/info/{userId}
+/// Java 网关把 /system/user/info/** 划给 MAP_USER 及以上（bootstrap.yml），
+/// VISITOR / 匿名令牌空体 403（`ExtractMapUser`）；业务层的越权拒绝在
+/// `do_get_info` 内按 Java 文案返回（HTTP 200 + errorStatus 500）。
 #[tracing::instrument(skip(db, auth))]
 pub async fn get_info(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(user_id): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    Ok(Json(_utils::models::wrapper::CommonResponse::new(
-        do_get_info(db.as_ref(), auth, user_id).await,
-    ))
-    .into_response())
+    // 业务错误（越权 / 用户不存在）走 internal_error：HTTP 200 +
+    // errorStatus:500 + Java 文案（此前漏挂映射，errorStatus 落回 200）。
+    let vo = do_get_info(db.as_ref(), auth, user_id)
+        .await
+        .map_err(crate::routes::internal_error)?;
+    Ok(Json(_utils::models::wrapper::CommonResponse::new(Ok(vo))).into_response())
 }
 
 /// 更新用户信息
 /// POST /user/update
+/// Java 网关把本路径划给 MAP_USER 及以上（bootstrap.yml），VISITOR / 匿名
+/// 令牌空体 403（`ExtractMapUser`）；非本人且非 Admin 的越权拒绝在函数层。
 #[tracing::instrument(skip(db, auth))]
 pub async fn update(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Json(payload): Json<UserUpdateParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     let uid = payload
@@ -234,10 +241,12 @@ pub async fn update(
 
 /// 更新用户密码
 /// POST /user/update_password
+/// Java 网关把本路径划给 MAP_USER 及以上（bootstrap.yml），VISITOR / 匿名
+/// 令牌空体 403（`ExtractMapUser`）。
 #[tracing::instrument(skip(db, auth, payload))]
 pub async fn update_password(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Json(payload): Json<UserUpdatePasswordParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     let new_pw = payload.new_password.or(payload.password);
