@@ -56,7 +56,8 @@ fn resolve_score_span(
 ///    `chars.markerTitle/content += Levenshtein(前值, 后值)`；
 /// 5. 记账归属「前一条记录的创建者 × 该时刻的 Asia/Shanghai 日桶」；
 /// 6. 每个 (贡献者, 日桶) 写一行 score_stat，content = {fields, chars}
-///    （Java `ScoreDataPunctuateVo` 形态，读路径直接合并）。
+///    （Java `ScoreDataPunctuateVo` 形态，读路径直接合并）；`user_id` 是贡献者，
+///    `creator_id` / `updater_id` 是触发生成的操作者（Java `getScoreData`）。
 ///
 /// 入参对应 Java `ScoreParamsVo`：时间范围 / 颗粒度缺省按 Java 文案拒绝。
 pub async fn do_generate_score(
@@ -314,7 +315,10 @@ pub async fn do_generate_score(
         }
     }
 
-    // 6. 写入 score_stat（每个 (贡献者, 日桶) 一行，content = {fields, chars}）
+    // 6. 写入 score_stat（每个 (贡献者, 日桶) 一行，content = {fields, chars}）。
+    //    审计字段记**生成者**（Java `getScoreData` 的 operatorId + 自动填充），
+    //    `user_id` 才是贡献者：贡献者的 creator 为空时归到 0，不能把 0 写进带
+    //    外键的 creator_id（`fk-score_stat-creator_id`），否则整次生成失败。
     for ((user_id, bucket_start), (fields, chars)) in score {
         let bucket_end = bucket_start + chrono::Duration::seconds(86_399);
         let am = score_stat_model::ActiveModel {
@@ -322,8 +326,8 @@ pub async fn do_generate_score(
             id: sea_orm::ActiveValue::NotSet,
             create_time: Set(now),
             update_time: Set(Some(now)),
-            creator_id: Set(Some(user_id)),
-            updater_id: Set(Some(user_id)),
+            creator_id: Set(Some(auth.info.id)),
+            updater_id: Set(Some(auth.info.id)),
             del_flag: Set(false),
             scope: Set(scope.clone()),
             span: Set(span_name.clone()),

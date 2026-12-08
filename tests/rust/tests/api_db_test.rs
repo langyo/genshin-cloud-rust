@@ -2304,18 +2304,20 @@ async fn area_and_item_doc_business_assertions() {
             .expect("seed item_type_link");
     }
 
-    seed_snapshot_marker(db, now, 1, 1, HiddenFlag::Visible)
-        .await
-        .expect("seed m1 (no items)");
-    seed_snapshot_marker(db, now, 2, 1, HiddenFlag::Visible)
-        .await
-        .expect("seed m2 (soft-deleted egg item)");
-    seed_snapshot_marker(db, now, 3, 1, HiddenFlag::Visible)
-        .await
-        .expect("seed m3 (unsorted items)");
+    // 按 id 倒序插入：没有 ORDER BY 的全表扫描通常按物理顺序返回，夹具若按
+    // 1..4 的顺序写入，档案顺序断言分不出「排过序」和「碰巧按插入序」。
     seed_snapshot_marker(db, now, 4, 1, HiddenFlag::Hidden)
         .await
         .expect("seed m4 (hidden marker for item count)");
+    seed_snapshot_marker(db, now, 3, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m3 (unsorted items)");
+    seed_snapshot_marker(db, now, 2, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m2 (soft-deleted egg item)");
+    seed_snapshot_marker(db, now, 1, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m1 (no items)");
 
     // m2 -> item 100 (active) & item 300 (soft-deleted EasterEgg)
     seed_snapshot_mil(db, now, 100, 2, false)
@@ -2479,6 +2481,63 @@ async fn area_and_item_doc_business_assertions() {
         .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
         .unwrap()
         .timestamp_millis() as f64;
+    // 桶边界与 Java 一致：该日的 00:00:00 与 23:59:59（+08:00），存为 UTC。
+    let span_start = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 0, 0, 0)
+        .unwrap()
+        .naive_utc();
+    let span_end = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 23, 59, 59)
+        .unwrap()
+        .naive_utc();
+
+    // 给「未知 scope 不生成」配上可失败的前置数据：窗口内的一条点位历史、一个
+    // 新建点位，以及该 scope 下已存在的一行统计。没有它们，generate 会在查不到
+    // 任何点位时提前返回，把 scope 守卫删掉这条断言也不会变红。
+    let window_time = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 8, 0, 0)
+        .unwrap()
+        .naive_utc();
+    seed_snapshot_marker(db, window_time, 5, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed marker inside the score window");
+    history_model::Entity::insert(history_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(window_time),
+        update_time: Set(None),
+        creator_id: Set(Some(901)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        content: Set(r#"{"markerTitle":"a","content":"b"}"#.to_string()),
+        md5: Set(None),
+        t_id: Set(5),
+        history_type: Set(Some(HistoryOperationType::Position)),
+        ipv4: Set(None),
+        edit_type: Set(HistoryEditType::Modified),
+    })
+    .exec(db)
+    .await
+    .expect("seed history inside the score window");
+    score_stat_model::Entity::insert(score_stat_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(1)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        scope: Set("UNKNOWN_SCOPE".into()),
+        span: Set("DAY".into()),
+        span_start_time: Set(span_start),
+        span_end_time: Set(span_end),
+        user_id: Set(Some(999)),
+        content: Set(Some(serde_json::json!({"fields": {}, "chars": {}}))),
+    })
+    .exec(db)
+    .await
+    .expect("seed unknown-scope score_stat");
+
     score_fns::do_generate_score(
         map,
         stub_auth(),
@@ -2493,10 +2552,13 @@ async fn area_and_item_doc_business_assertions() {
         .all(db)
         .await
         .expect("query score_stat");
-    assert!(
-        stat_rows.is_empty(),
-        "unknown scope must not write any score_stat rows"
+    assert_eq!(
+        stat_rows.len(),
+        1,
+        "unknown scope must neither clear the stored rows nor write new ones"
     );
+    assert_eq!(stat_rows[0].scope, "UNKNOWN_SCOPE");
+    assert_eq!(stat_rows[0].user_id, Some(999));
 
     // 写入活跃用户 (901) 与已软删用户 (902)
     for (uid, uname, del_flag, qq, remark) in [
@@ -2528,15 +2590,6 @@ async fn area_and_item_doc_business_assertions() {
     }
 
     // 写入 3 条 score_stat（活跃用户 901、已软删用户 902、不存在用户 999）。
-    // 桶边界与 Java 一致：该日的 00:00:00 与 23:59:59（+08:00），存为 UTC。
-    let span_start = shanghai
-        .with_ymd_and_hms(2026, 6, 15, 0, 0, 0)
-        .unwrap()
-        .naive_utc();
-    let span_end = shanghai
-        .with_ymd_and_hms(2026, 6, 15, 23, 59, 59)
-        .unwrap()
-        .naive_utc();
     for uid in [901i64, 902i64, 999i64] {
         let am = score_stat_model::ActiveModel {
             id: NotSet,
@@ -2614,6 +2667,83 @@ async fn area_and_item_doc_business_assertions() {
         .find(|r| r["userId"].as_i64() == Some(999))
         .expect("row for missing user 999");
     assert!(row_999["user"]["username"].is_null());
+
+    // ── score_stat 的审计字段与真实外键 ──────────────────────────────────────
+    // 上面的夹具都建在去掉外键的表上；这里把 score_stat 按实体原样重建（带
+    // `fk-score_stat-creator_id` / `fk-score_stat-updater_id`）。生成时审计字段
+    // 记的是生成者（Java `getScoreData` 的 operatorId），`user_id` 才是贡献者：
+    // 窗口里有 creator 为空的点位（归到用户 0），把贡献者写进 creator_id 会撞外键。
+    let ddl = {
+        let schema = Schema::new(sea_orm::DbBackend::Postgres);
+        let stmt: TableCreateStatement = schema.create_table_from_entity(score_stat_model::Entity);
+        stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder)
+    };
+    assert!(
+        ddl.contains("fk-score_stat-creator_id"),
+        "score_stat DDL must carry the creator foreign key: {ddl}"
+    );
+    db.execute_unprepared("DROP TABLE IF EXISTS score_stat CASCADE")
+        .await
+        .expect("drop score_stat");
+    db.execute_unprepared(&ddl)
+        .await
+        .expect("create score_stat with its foreign keys");
+    // 生成者（stub_auth 的 id = 1）必须是 sys_user 里真实存在的用户。
+    sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        id: Set(1),
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set("score_generator".into()),
+        password: Set("test-password".into()),
+        nickname: Set(None),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        remark: Set(None),
+        access_policy: Set(None),
+    })
+    .exec(db)
+    .await
+    .expect("seed the generator user");
+
+    score_fns::do_generate_score(
+        map,
+        stub_auth(),
+        Some(start_ms),
+        Some(end_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score generation must satisfy the score_stat foreign keys");
+    let generated = score_stat_model::Entity::find_safety()
+        .all(db)
+        .await
+        .expect("fetch generated score_stat");
+    assert!(
+        !generated.is_empty(),
+        "the markers and histories inside the window produce rows"
+    );
+    assert!(
+        generated
+            .iter()
+            .all(|r| r.scope == "PUNCTUATE" && r.creator_id == Some(1) && r.updater_id == Some(1)),
+        "audit columns record the generator, got {:?}",
+        generated
+            .iter()
+            .map(|r| (r.scope.clone(), r.creator_id, r.updater_id, r.user_id))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        generated.iter().any(|r| r.user_id == Some(0)),
+        "contributions without a creator are attributed to user 0, got {:?}",
+        generated.iter().map(|r| r.user_id).collect::<Vec<_>>()
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
