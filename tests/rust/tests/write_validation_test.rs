@@ -2621,6 +2621,22 @@ async fn icon_type_write_paths_against_db() {
     .await
     .expect("add child icon_type");
 
+    // 把 update_time 拨回过去：修改后必须被刷新（Java updateFill），
+    // 断言才不是「插入时写入的时间 >= 测试开始时间」的空话。
+    let stale_time = chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    icon_type_model::Entity::update_many()
+        .col_expr(
+            icon_type_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(stale_time)),
+        )
+        .filter(icon_type_model::Column::Id.eq(child))
+        .exec(&db)
+        .await
+        .expect("backdate update_time");
+
     // 1) 仅提交 id + name（缺 parentId / version / isFinal）→ 保持 parentId、写 updater_id
     let renamed = format!("{run}_child_v2");
     let resp = icon_type_fns::do_update(
@@ -2637,6 +2653,11 @@ async fn icon_type_write_paths_against_db() {
         .unwrap()
         .unwrap();
     assert_eq!(row.name, renamed);
+    assert!(
+        row.update_time.is_some_and(|t| t > stale_time),
+        "update must refresh update_time, got {:?}",
+        row.update_time
+    );
     assert_eq!(row.parent_id, parent, "omitted parentId must stay intact");
     assert_eq!(
         row.updater_id,
@@ -3360,6 +3381,30 @@ async fn item_common_delete_write_path_against_db() {
             .data,
         Some(true)
     );
+    // 只看本次 do_add 写入的关联行：同一 item_id 下可能留有其它套件建的、
+    // 已软删的旧行（各套件都会重建 item 表，自增 id 从头开始）。
+    let own_links = || {
+        iap_model::Entity::find()
+            .filter(iap_model::Column::ItemId.eq(item_id))
+            .filter(iap_model::Column::CreatorId.eq(Some(user_id)))
+    };
+    // 把 update_time 拨回过去：软删也是修改，必须被刷新（Java 删除时同样写
+    // update 组），断言才不是「插入时写入的时间 >= 测试开始时间」的空话。
+    let stale_time = chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    iap_model::Entity::update_many()
+        .col_expr(
+            iap_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(stale_time)),
+        )
+        .filter(iap_model::Column::ItemId.eq(item_id))
+        .filter(iap_model::Column::CreatorId.eq(Some(user_id)))
+        .exec(&db)
+        .await
+        .expect("backdate update_time");
+
     assert_eq!(
         item_common_fns::do_delete(&map, admin.clone(), item_id)
             .await
@@ -3368,6 +3413,25 @@ async fn item_common_delete_write_path_against_db() {
         Some(true),
         "first delete of live item_area_public link must return true"
     );
+    let deleted_rows = own_links().all(&db).await.expect("read deleted link rows");
+    assert!(
+        !deleted_rows.is_empty(),
+        "the common link row must stay (soft delete)"
+    );
+    for row in &deleted_rows {
+        assert!(row.del_flag, "first delete must soft-delete the link");
+        assert_eq!(
+            row.updater_id,
+            Some(user_id),
+            "delete must record the operator"
+        );
+        assert!(
+            row.update_time.is_some_and(|t| t > stale_time),
+            "delete must stamp update_time, got {:?}",
+            row.update_time
+        );
+    }
+
     assert_eq!(
         item_common_fns::do_delete(&map, admin.clone(), item_id)
             .await
@@ -3376,6 +3440,21 @@ async fn item_common_delete_write_path_against_db() {
         Some(false),
         "repeat delete of already soft-deleted link must return false"
     );
+    let twice = own_links()
+        .all(&db)
+        .await
+        .expect("reread deleted link rows");
+    assert_eq!(
+        twice.len(),
+        deleted_rows.len(),
+        "repeat delete must not add or remove rows"
+    );
+    for (before, after) in deleted_rows.iter().zip(&twice) {
+        assert_eq!(
+            after.update_time, before.update_time,
+            "repeat delete must not touch the already deleted row"
+        );
+    }
     assert_eq!(
         item_common_fns::do_delete(&map, admin, 987_654_321)
             .await

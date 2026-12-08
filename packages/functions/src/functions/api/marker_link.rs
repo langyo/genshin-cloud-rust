@@ -402,7 +402,7 @@ pub async fn do_link(
         }
         if let Some(m) = pl.existing {
             let mut am: linkage_model::ActiveModel = m.into();
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             am.group_id = Set(group_id.clone());
             am.from_id = Set(pl.from_id);

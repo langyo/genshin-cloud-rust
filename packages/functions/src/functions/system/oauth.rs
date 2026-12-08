@@ -139,7 +139,7 @@ async fn record_device(
         // 已有登记：仅刷新 IP / 最近登录时间。status（封禁状态）随
         // `dev.into()` 原样保留，不因成功登录被静默重置为 0。
         let mut am: models::system::sys_user_device::ActiveModel = dev.into();
-        // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+        // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
         am.updater_id = Set(Some(user_id));
         am.ipv4 = Set(Some(ip.ip().to_string()));
         am.last_login_time = Set(Some(now));

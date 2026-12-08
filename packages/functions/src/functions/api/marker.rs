@@ -461,7 +461,7 @@ pub async fn do_tweak(
                 }
             }
 
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             marker_model::Entity::update_safety_strict(am, &txn).await?;
             touched_ids.push(*marker_id);
@@ -906,7 +906,7 @@ pub async fn do_update_single(
         am.video_path = Set(Some(video_path));
     }
 
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
     marker_model::Entity::update_safety_strict(am, &txn).await?;
 

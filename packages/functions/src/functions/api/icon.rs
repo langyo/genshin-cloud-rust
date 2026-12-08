@@ -372,7 +372,7 @@ pub async fn do_update(
 
     let old_url_variants = item.url_variants.clone();
     let mut am: icon_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
     if let Some(v) = payload.version {
         am.version = Set(v);

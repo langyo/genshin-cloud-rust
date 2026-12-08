@@ -358,7 +358,7 @@ pub async fn do_update(
     let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
     let old_role = m.role_id;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
 
     if let Some(ap) = access_policy {
@@ -446,7 +446,7 @@ pub async fn do_update_password(
     }
 
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(user_id));
     am.password = Set(_utils::bcrypt::generate_storage_password(&new_password)
         .map_err(|_| anyhow!("Internal server error"))?);
@@ -471,7 +471,7 @@ pub async fn do_update_password_by_admin(
         .await?;
     let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
     am.password = Set(_utils::bcrypt::generate_storage_password(password)?);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;

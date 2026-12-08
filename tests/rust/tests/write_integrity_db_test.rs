@@ -12,7 +12,8 @@
 //!      `restore_safety` brings it back (the pair the marker-link
 //!      resurrection path relies on).
 //!   2. `update_safety_strict` rejects a stale `version` with a
-//!      `DomainError` instead of silently updating zero rows.
+//!      `DomainError` instead of silently updating zero rows; the same
+//!      helper stamps `update_time` and leaves soft-deleted rows alone.
 //!   3. `do_link` — link / remove / re-link — is consistent through
 //!      `find_safety` (delete_safety + restore_safety under a transaction).
 //!   4. A mid-batch CHECK-constraint violation inside `do_link` rolls the
@@ -496,6 +497,73 @@ async fn write_integrity_round_trip() {
     assert_eq!(after.name, "strict-root-one", "losing write must not land");
     assert_eq!(after.version, 2, "winning write must bump the version once");
 
+    // ── (b2) update_safety stamps update_time and ignores soft-deleted rows ─
+    // `Entity::update` never runs `ActiveModelBehavior::before_save`, so the
+    // stamp (Java `MybatisPlusMetaObjectHandler.updateFill`) and the
+    // `AND del_flag = false` restriction both live in the helper itself.
+    recreate_icon_type_tables(db)
+        .await
+        .expect("recreate icon type tables");
+    let type_id = seed_icon_type(db, "stamped-root", -1)
+        .await
+        .expect("seed icon type");
+    let stamped_at = chrono::Utc::now().naive_utc();
+    let mut stamped: icon_type_model::ActiveModel =
+        icon_type_model::Entity::find_safety_by_id(type_id)
+            .one(db)
+            .await
+            .expect("read live copy")
+            .expect("icon type exists")
+            .into();
+    stamped.name = Set("stamped-root-v2".into());
+    icon_type_model::Entity::update_safety_strict(stamped, db)
+        .await
+        .expect("stamp update");
+    let stamped_row = icon_type_model::Entity::find_safety_by_id(type_id)
+        .one(db)
+        .await
+        .expect("read stamped copy")
+        .expect("icon type exists");
+    assert_eq!(stamped_row.name, "stamped-root-v2");
+    assert!(
+        stamped_row.update_time.is_some_and(|t| t >= stamped_at),
+        "update_safety must stamp update_time, got {:?}",
+        stamped_row.update_time
+    );
+
+    // A row soft-deleted after the caller's read must not be written back.
+    let mut stale_live: icon_type_model::ActiveModel =
+        icon_type_model::Entity::find_safety_by_id(type_id)
+            .one(db)
+            .await
+            .expect("read pre-delete copy")
+            .expect("icon type exists")
+            .into();
+    stale_live.name = Set("must-not-land".into());
+    icon_type_model::Entity::delete_safety_by_id(type_id)
+        .expect("soft delete statement")
+        .exec(db)
+        .await
+        .expect("soft delete");
+    let err = icon_type_model::Entity::update_safety_strict(stale_live, db)
+        .await
+        .expect_err("soft-deleted row must reject the write");
+    assert!(
+        err.chain()
+            .any(|cause| cause.downcast_ref::<DomainError>().is_some()),
+        "write to a soft-deleted row must surface a DomainError, got: {err:?}"
+    );
+    let raw = icon_type_model::Entity::find_by_id(type_id)
+        .one(db)
+        .await
+        .expect("read deleted row")
+        .expect("row stays (soft delete)");
+    assert!(raw.del_flag, "row must stay soft-deleted");
+    assert_eq!(raw.name, "stamped-root-v2", "stale write must not land");
+    assert_eq!(
+        raw.update_time, stamped_row.update_time,
+        "rejected write must not touch the row"
+    );
     // ── (c) do_link: link → remove → re-link (delete + restore) ────────────
     recreate_link_tables(db)
         .await

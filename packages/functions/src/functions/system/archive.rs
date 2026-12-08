@@ -263,7 +263,7 @@ pub async fn do_save(
             let mut am: archive_model::ActiveModel = row.into();
             am.data = Set(serde_json::to_value(&entries)?);
             // （此分支 name 恒为 None：带 name 的 PUT 在上面按冲突拒绝）
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(user_id));
             am.update_time = Set(Some(now));
             archive_model::Entity::update_safety(am)?.exec(db).await?;

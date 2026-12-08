@@ -71,7 +71,7 @@ pub async fn do_update_notice(
 
     // 审计字段：Java Notice.updaterId 带 fill = INSERT_UPDATE，
     // updateFill（MybatisPlusMetaObjectHandler.updateFill）按请求头 userId 回填
-    // —— Rust 对齐为写当前操作者（update_time 由 before_save 钩子刷新）。
+    // —— Rust 对齐为写当前操作者（update_time 由 update_safety 刷新）。
     am.updater_id = Set(Some(auth.info.id));
 
     let now = Utc::now().naive_utc();

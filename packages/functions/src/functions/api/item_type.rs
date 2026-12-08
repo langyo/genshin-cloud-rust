@@ -93,7 +93,7 @@ pub async fn do_update(
     }
 
     let mut am: item_type_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
     if let Some(v) = payload.version {
         am.version = Set(v);
@@ -186,7 +186,7 @@ pub async fn do_move_to_target(
             old_parents.insert(item.parent_id);
             let mut am: item_type_model::ActiveModel = item.into();
             am.parent_id = Set(target_type_id);
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             item_type_model::Entity::update_safety_strict(am, &txn).await?;
         }
