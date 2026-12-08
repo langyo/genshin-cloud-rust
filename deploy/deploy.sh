@@ -56,13 +56,18 @@ else
 fi
 
 echo "[INFO] 等待健康检查 ..."
-HOST_PORT="$(grep -E '^HOST_PORT=' "$ENV_FILE" | cut -d= -f2)"
+HOST_PORT="$(grep -E '^HOST_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\r\"'" || true)"
 HOST_PORT="${HOST_PORT:-8101}"
+case "$HOST_PORT" in
+  0.0.0.0:*) ACCESS_URL="http://127.0.0.1:${HOST_PORT#0.0.0.0:}" ;;
+  *:*)       ACCESS_URL="http://${HOST_PORT}" ;;
+  *)         ACCESS_URL="http://127.0.0.1:${HOST_PORT}" ;;
+esac
 ok=0
 for _ in $(seq 1 30); do
   if docker compose ps gcs-backend | grep -q healthy; then
-    echo "[OK] gcs-backend 已就绪：http://127.0.0.1:${HOST_PORT}"
-    echo "     健康检查：curl -s http://127.0.0.1:${HOST_PORT}/.well-known/jwks.json"
+    echo "[OK] gcs-backend 已就绪：${ACCESS_URL}"
+    echo "     健康检查：curl -s ${ACCESS_URL}/.well-known/jwks.json"
     echo "     日志：docker compose logs -f gcs-backend"
     mkdir -p "$(dirname "$LAST_GOOD_FILE")"
     echo "$TAG" > "$LAST_GOOD_FILE"
