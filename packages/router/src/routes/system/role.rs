@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use axum::{extract::Json, response::IntoResponse};
 
-use crate::middlewares::ExtractAuthInfo;
+use crate::middlewares::ExtractMapUser;
 use _utils::models::SysRoleVo;
 
 /// 角色列表（Java `SysRoleController.listRole`：`RoleEnum` 按层级导出，`id`
@@ -55,9 +55,11 @@ fn role_list() -> Vec<SysRoleVo> {
 }
 
 /// GET /role/list
+/// Java 网关把本路径划给 MAP_USER 及以上（bootstrap.yml MAP_USER 组），
+/// VISITOR / 匿名令牌一律空体 403（`ExtractMapUser`）。
 #[tracing::instrument(skip(_auth))]
 pub async fn list(
-    ExtractAuthInfo(_auth): ExtractAuthInfo,
+    ExtractMapUser(_auth): ExtractMapUser,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     Ok(Json(_utils::models::wrapper::CommonResponse::new(
         Ok(role_list()),

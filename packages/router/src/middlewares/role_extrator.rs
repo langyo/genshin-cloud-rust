@@ -46,14 +46,35 @@ where
     }
 }
 
+/// Map-user-and-above extractor：Java 网关矩阵划给 MAP_USER（角色 4）及以上的
+/// 路径（`bootstrap.yml` authorities-filter 的 MAP_USER 组）——
+/// `/system/role/list`、`/system/user/info/**`、`/system/user/update`、
+/// `/system/user/update_password`、`/system/archive/**`、`/api/history/get/**`。
+///
+/// VISITOR（角色 5）与匿名（client_credentials）身份在这里都被空体 403 拒绝：
+/// 匿名 VO 的 `role_id` 就是 VISITOR（`anonymous_vo`），而 Java 侧实测两种身份
+/// 访问这些路径同为 403（`SecurityFilter` 的 sort 比较：5 > MAP_USER 的门槛 4，
+/// 配置里没有任何条目匹配）。函数层的 `require_non_anonymous` 保留作纵深防御。
+pub struct ExtractMapUser(pub AuthInfo);
+
+impl<S> FromRequestParts<S> for ExtractMapUser
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        authorize(parts, state, SystemUserRole::MapUser)
+            .await
+            .map(Self)
+            .map_err(|boxed| *boxed)
+    }
+}
+
 /// Map-manager-and-above extractor (base-data writes: `area` / `icon` /
 /// `icon_type` / `item` / `item_type` / `item_common` / `tag*` in the Java
-/// matrix).
-///
-/// History is **not** in this group: the Java matrix gates
-/// `/api/history/get/**` at MAP_USER level (logged-in users, no anonymous
-/// visitors) — this repo enforces that at the function layer via
-/// `require_non_anonymous`, not with this extractor.
+/// matrix，公告增删改按线上 Nacos 配置同样归 MAP_MANAGER —— 本仓库的
+/// `bootstrap.yml` 缺 `/api/notice/**` 条目，与线上配置已漂移).
 pub struct ExtractManager(pub AuthInfo);
 
 impl<S> FromRequestParts<S> for ExtractManager
