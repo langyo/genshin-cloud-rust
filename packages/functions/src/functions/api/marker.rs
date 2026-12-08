@@ -3,7 +3,7 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QuerySelect, TransactionTrait,
+    QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -35,6 +35,14 @@ const MARKER_STALE_MESSAGE: &str = "该点位已更新，请重新提交";
 
 /// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_id`），
 /// 返回 marker_id → itemList。避免逐点查询的 N+1。
+///
+/// **每个点位的 itemList 按 `item_id` 升序**：Java
+/// `MarkerDaoImpl.getMarkerVoGroups` 在写入二进制档案前显式
+/// `.sorted(Comparator.comparingLong(MarkerItemLinkVo::getItemId))`，而
+/// `marker_item_link` 表没有可用于排序的索引列序保证（SQL 未带 ORDER BY
+/// 时由 PG 返回物理顺序）。不排序会让同一份数据在两端得到不同的 itemList
+/// 字节序，进而使档案分页 MD5 无法交叉校验；前端 `ArchiveSelector` 还依赖
+/// `itemList[0]` 推断存档缩略图所属地区。
 pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
     db: &C,
     marker_ids: &[i64],
@@ -49,6 +57,10 @@ pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
         links.extend(
             mil_model::Entity::find_safety()
                 .filter(mil_model::Column::MarkerId.is_in(chunk))
+                // 与 Java `sorted(comparingLong(itemId))` 对齐；同 item_id 的
+                // 重复关联（历史脏数据）再按主键定序，保证完全确定。
+                .order_by_asc(mil_model::Column::ItemId)
+                .order_by_asc(mil_model::Column::Id)
                 .all(db)
                 .await?,
         );
@@ -73,6 +85,13 @@ pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
             count: l.count,
             icon_id,
         });
+    }
+    // 跨 chunk 的 marker 不会被切分（chunk 以 marker_id 为单位），但同
+    // marker 的多条 link 若落在不同 chunk 时上面的 ORDER BY 仍不足以定序
+    // （chunk 之间是 concat）。这里再按 (item_id, id) 显式排一次，覆盖
+    // 「>1000 个 marker 的多 chunk 请求」这一路径。
+    for list in map.values_mut() {
+        list.sort_by_key(|vo| vo.item_id);
     }
     Ok(map)
 }
@@ -1137,7 +1156,13 @@ pub async fn do_get_list_by_id(
 /// （与 Java 原 SQL 一致，刻意不加 `mil.del_flag` 谓词）。`ids` 为 `Some` 时再按
 /// 点位 ID 收窄（`selectListWithLargeInFilterByHiddenFlag`），`None` 即全量
 /// （`selectPageFilterByHiddenFlag`）。
-fn valid_marker_ids_query(
+///
+/// `marker_doc` 的档案端点（`list_markers` / `list_diff_snapshot`）必须复用这一份
+/// 口径：Java 的两个 marker select 共用同一个 `valid_id_list` CTE，档案端点经
+/// `searchMarker(areaIdList = 全部地区)` 走的也是这段 SQL。曾经的实现只在 JSON
+/// 端点用了本函数、档案端点自行 join `marker_item_link ⋈ item` 而漏掉 area，
+/// 于是 area 已删除的点位会被写进档案（实测 4 条 / 101,924 条）。
+pub(crate) fn valid_marker_ids_query(
     allowed: &[sea_orm::Value],
     ids: Option<&[i64]>,
 ) -> sea_orm::sea_query::SelectStatement {

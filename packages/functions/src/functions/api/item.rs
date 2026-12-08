@@ -38,20 +38,6 @@ pub(crate) async fn type_id_map<C: sea_orm::ConnectionTrait>(
     Ok(map)
 }
 
-/// 全部 `marker_item_link` 的 item_id → 关联数（关联行数，不看点位可见性）。
-/// 只供 `item_doc` 的二进制导出使用；HTTP 列表的 `count` 见
-/// [`visible_marker_count_map`]。
-pub(crate) async fn marker_count_map(
-    db: &sea_orm::DatabaseConnection,
-) -> Result<std::collections::HashMap<i64, i64>> {
-    let links = marker_link_model::Entity::find_safety().all(db).await?;
-    let mut map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    for l in links {
-        *map.entry(l.item_id).or_default() += 1;
-    }
-    Ok(map)
-}
-
 /// Java `ItemService.listItem` 的 `ItemVo.count`：物品在**调用者可见且未删除**
 /// 的点位里的 `MarkerItemLink.count` 合计——是数量之和而不是关联行数，隐藏 /
 /// 测试服点位与已删点位都不计入。

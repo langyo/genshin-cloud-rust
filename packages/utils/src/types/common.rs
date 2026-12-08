@@ -79,6 +79,67 @@ pub fn allowed_hidden_flags(role: crate::types::system::SystemUserRole) -> Vec<i
     }
 }
 
+/// 某个 hiddenFlag 可以覆盖（吞并）哪些其它 flag —— Java
+/// `HiddenFlagEnum.canOverrideMask` 的位掩码语义（`code` 就是位号）：
+///
+/// | flag | 名称 | canOverrideMask | 可覆盖 |
+/// |------|------|-----------------|--------|
+/// | 0 | NORMAL | `1` | {0} |
+/// | 1 | INVISIBLE | `1\|2\|4` | {0,1,2} |
+/// | 2 | BETA | `1\|2\|4\|8` | {0,1,2,3} |
+/// | 3 | EASTER_EGG | `1\|8` | {0,3} |
+///
+/// 二进制档案（`marker_doc` / `item_doc`）在分组**之前**用物品 / 点位所属
+/// area 的 flag 去覆盖它们自身的 flag：若 `override(area_flag)` 包含
+/// `entity_flag`，则实体按 `area_flag` 归组。Java
+/// `ItemDaoImpl.getItemVoGroups` 与 `MarkerDaoImpl.getMarkerVoGroups` 都做这
+/// 一步，缺失会让 1/2 类实体无法并入 0/3 组，分片数与内容随之不同。
+pub fn hidden_flag_override_mask(flag: i32) -> u8 {
+    match flag {
+        0 => 0b0000_0001, // {0}
+        1 => 0b0000_0111, // {0,1,2}
+        2 => 0b0000_1111, // {0,1,2,3}
+        3 => 0b0000_1001, // {0,3}
+        _ => 0,
+    }
+}
+
+/// `area_flag` 是否可以覆盖 `entity_flag`（Java
+/// `overrideFlagMap.get(areaFlag).contains(entityFlag)`）。
+pub fn hidden_flag_can_override(area_flag: i32, entity_flag: i32) -> bool {
+    if !(0..=3).contains(&entity_flag) {
+        return false;
+    }
+    hidden_flag_override_mask(area_flag) & (1 << entity_flag) != 0
+}
+
+/// 按 area 覆盖规则算出一个实体的**生效** flag：先看二级（最终）地区，
+/// 再看一级（父）地区，任一命中即采用该地区的 flag。对应 Java
+/// `getItemVoGroups` / `getMarkerVoGroups` 里两段连续的
+/// `linkedAreaCanOverrideFlag.contains(flag)` 判断。
+///
+/// `entity_flag` 是实体自身 flag；`final_area_flag` 是 `item.area_id` 所指
+/// 地区（`is_final = true`）的 flag；`parent_area_flag` 是它的父地区 flag。
+/// 地区 flag 为 `None`（地区不存在 / 已删 / 不在允许集合）时该级不参与覆盖。
+pub fn effective_hidden_flag(
+    entity_flag: i32,
+    final_area_flag: Option<i32>,
+    parent_area_flag: Option<i32>,
+) -> i32 {
+    let mut flag = entity_flag;
+    if let Some(area_flag) = final_area_flag
+        && hidden_flag_can_override(area_flag, flag)
+    {
+        flag = area_flag;
+    }
+    if let Some(area_flag) = parent_area_flag
+        && hidden_flag_can_override(area_flag, flag)
+    {
+        flag = area_flag;
+    }
+    flag
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "i32", db_type = "Integer")]
 pub enum HistoryEditType {
@@ -217,7 +278,10 @@ pub enum ScopeStatType {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed_hidden_flags;
+    use super::{
+        allowed_hidden_flags, effective_hidden_flag, hidden_flag_can_override,
+        hidden_flag_override_mask,
+    };
     use crate::types::system::SystemUserRole;
 
     /// Java RoleEnum.userDataLevel 的可见集合（回归防线上限）：
@@ -242,5 +306,63 @@ mod tests {
         );
         assert_eq!(allowed_hidden_flags(SystemUserRole::MapUser), vec![0, 3]);
         assert_eq!(allowed_hidden_flags(SystemUserRole::Visitor), vec![0, 3]);
+    }
+
+    /// Java `HiddenFlagEnum.canOverrideMask` 逐位对齐：
+    /// NORMAL=1、INVISIBLE=1|2|4、BETA=1|2|4|8、EASTER_EGG=1|8。
+    #[test]
+    fn override_masks_match_java_hidden_flag_enum() {
+        assert_eq!(hidden_flag_override_mask(0), 0b0001);
+        assert_eq!(hidden_flag_override_mask(1), 0b0111);
+        assert_eq!(hidden_flag_override_mask(2), 0b1111);
+        assert_eq!(hidden_flag_override_mask(3), 0b1001);
+        // 越界 flag 不覆盖任何东西（Java `getFlagListByPos` 返回 null → 空集合）。
+        assert_eq!(hidden_flag_override_mask(4), 0);
+        assert_eq!(hidden_flag_override_mask(-1), 0);
+    }
+
+    /// 覆盖矩阵展开成 4×4 表格断言，避免掩码写错时只测到一组。
+    #[test]
+    fn override_matrix_is_exactly_java() {
+        // 行 = area flag，列 = entity flag，true 表示 area 能把 entity 吞并。
+        let expected = [
+            // entity:      0      1      2      3
+            /* area 0 */
+            [true, false, false, false],
+            /* area 1 */ [true, true, true, false],
+            /* area 2 */ [true, true, true, true],
+            /* area 3 */ [true, false, false, true],
+        ];
+        for (area, row) in expected.iter().enumerate() {
+            for (entity, want) in row.iter().enumerate() {
+                assert_eq!(
+                    hidden_flag_can_override(area as i32, entity as i32),
+                    *want,
+                    "area_flag={area} entity_flag={entity}"
+                );
+            }
+        }
+        // 越界 entity 一律拒绝。
+        assert!(!hidden_flag_can_override(2, 4));
+        assert!(!hidden_flag_can_override(2, -1));
+    }
+
+    /// 两级地区的覆盖顺序：先最终地区、再父地区，先命中的生效。
+    #[test]
+    fn effective_flag_applies_final_area_then_parent() {
+        // 无地区 → 自身 flag 原样返回
+        assert_eq!(effective_hidden_flag(0, None, None), 0);
+        // 自身 0、最终地区 1（INVISIBLE 掩码 1|2|4 → 覆盖 {0,1,2}）→ 1
+        assert_eq!(effective_hidden_flag(0, Some(1), None), 1);
+        // 自身 2 同样被 area 1 覆盖（掩码含位 2）→ 1
+        assert_eq!(effective_hidden_flag(2, Some(1), None), 1);
+        // 自身 2、最终地区 1 命中（→1），父地区 3（掩码 1|8 → {0,3}，不含 1）不再改
+        assert_eq!(effective_hidden_flag(2, Some(1), Some(3)), 1);
+        // 自身 0 → 最终地区 3（可覆盖 0）→ 3；父地区 2 又可覆盖 3 → 2
+        assert_eq!(effective_hidden_flag(0, Some(3), Some(2)), 2);
+        // 自身 3、最终地区 1（不含 3）→ 3；父地区 2（含 3）→ 2
+        assert_eq!(effective_hidden_flag(3, Some(1), Some(2)), 2);
+        // 全部不命中 → 保持
+        assert_eq!(effective_hidden_flag(3, Some(0), Some(1)), 3);
     }
 }
