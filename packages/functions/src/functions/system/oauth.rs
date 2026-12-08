@@ -372,29 +372,36 @@ pub async fn oauth_parse_token(
 
     // S1：会话校验。Redis key 命中 → 放行；key 明确不存在 → 会话已被吊销
     // （登出/踢出/改密/刷新轮换删除），必须拒绝；仅当 Redis 连接/命令失败
-    // （无法判定存在性）时降级 DB 校验。REDIS_REQUIRED=true 时 Redis 不可
-    // 用直接失败（fail-closed），不降级。
+    // （无法判定存在性）或未配置连接时降级 DB 校验。REDIS_REQUIRED=true 时
+    // 无论连接失败还是 db.redis_conn 为 None 一律 fail-closed，与
+    // oauth_refresh_token 保持一致。
     let redis_required = std::env::var("REDIS_REQUIRED").as_deref() == Ok("true");
-    if let Some(redis_client) = &db.redis_conn {
-        let key = format!("jwt:access:{}:{}", claims.sub, claims.jti);
-        match redis_client.get_multiplexed_async_connection().await {
-            Ok(mut redis_conn) => match redis_conn.get::<String>(key).await {
-                // 会话命中：以 Redis 中缓存的 VO 为准
-                Ok(Some(item)) => return parse_cached_payload(&item, &claims),
-                // 键明确不存在 = 吊销已生效（登出/踢出/改密/刷新轮换）
-                Ok(None) => return Err(DomainError::Business("Token revoked".into()).into()),
-                // Redis 命令失败（连接中断等）→ 无法判定存在性
+    match &db.redis_conn {
+        Some(redis_client) => {
+            let key = format!("jwt:access:{}:{}", claims.sub, claims.jti);
+            match redis_client.get_multiplexed_async_connection().await {
+                Ok(mut redis_conn) => match redis_conn.get::<String>(key).await {
+                    // 会话命中：以 Redis 中缓存的 VO 为准
+                    Ok(Some(item)) => return parse_cached_payload(&item, &claims),
+                    // 键明确不存在 = 吊销已生效（登出/踢出/改密/刷新轮换）
+                    Ok(None) => return Err(DomainError::Business("Token revoked".into()).into()),
+                    // Redis 命令失败（连接中断等）→ 无法判定存在性
+                    Err(_) if redis_required => {
+                        return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
+                    },
+                    Err(_) => {},
+                },
+                // Redis 连接失败 → 无法判定存在性
                 Err(_) if redis_required => {
                     return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
                 },
                 Err(_) => {},
-            },
-            // Redis 连接失败 → 无法判定存在性
-            Err(_) if redis_required => {
-                return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-            },
-            Err(_) => {},
-        }
+            }
+        },
+        None if redis_required => {
+            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
+        },
+        None => {},
     }
 
     // 匿名身份（sub=0）不需要也不能查库（库中无 id=0 用户），直接构造匿名 VO。
