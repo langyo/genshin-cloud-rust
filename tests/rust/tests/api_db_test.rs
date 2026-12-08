@@ -65,9 +65,9 @@ use sea_orm::{
 /// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**——
 /// 连接注入重构的可测性验收点（测试隔离不依赖全局状态；下方测试开头的
 /// `DB_CONN.get().is_none()` 断言即 connect_db_map 不碰全局的证据）。
-/// 连接失败缓存为 `None`，与原先 `init_db_conn` 失败后按「跳过」处理的
-/// 语义一致。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// `GCS_TEST_DB` 已设置时连库失败直接 panic（fail-closed），不再缓存
+/// `None` 静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -76,16 +76,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -276,6 +273,12 @@ async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
 
 #[tokio::test]
 async fn area_and_item_doc_business_assertions() {
+    // Gate before generating the 2048-bit RSA key so skipped runs (GCS_TEST_DB
+    // unset) and fail-closed DB errors do not pay the keygen cost first.
+    let Some(map) = map().await else {
+        return;
+    };
+
     // 可测性验收（连接注入重构）：本 binary 全程自持连接映射，绝无任何
     // 代码路径写 DB_CONN 全局——此断言即 connect_db_map 不碰全局的证据。
     // 若未来有人把测试（或被测代码）改回全局初始化，这里会当场失败。
@@ -310,9 +313,6 @@ async fn area_and_item_doc_business_assertions() {
         std::env::set_var("REDIS_REQUIRED", "false");
     }
 
-    let Some(map) = map().await else {
-        return;
-    };
     let db = &map.pg_conn;
     // ── Setup: FK-free tables for area + item ────────────────────────────────
     let ddls = [

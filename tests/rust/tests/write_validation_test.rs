@@ -680,18 +680,17 @@ where
 /// integration job 上实际发生过）。本套件的 DB 用例共用这把锁串行执行。
 static DB_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// `GCS_TEST_DB` 未设置时跳过；已设置时连库失败直接 panic（fail-closed），
+/// 不再静默跳过。
 async fn test_db() -> Option<sea_orm::DatabaseConnection> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
         return None;
     }
-    match _database::connect_db_map().await {
-        Ok(map) => Some(map.pg_conn),
-        Err(e) => {
-            eprintln!("skipped: connect_db_map failed: {e}");
-            None
-        },
-    }
+    let map = _database::connect_db_map()
+        .await
+        .expect("GCS_TEST_DB is set, but connect_db_map failed");
+    Some(map.pg_conn)
 }
 
 async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {

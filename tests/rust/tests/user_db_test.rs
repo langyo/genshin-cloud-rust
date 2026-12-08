@@ -1,9 +1,11 @@
 //! DB-backed integration test for the `sys_user` domain — the template for all
 //! future domain DB tests (M1, PLAN.md §4).
 //!
-//! Gated on the `GCS_TEST_DB` env var: the CI `integration` job sets it and
-//! provisions a Postgres service; everywhere else this test skips cleanly so
-//! `cargo test --workspace` stays green without a database.
+//! Gated on the `GCS_TEST_DB` env var: the CI `DB integration` job sets
+//! `GCS_TEST_DB=1` (and `GCS_TEST_REDIS=1`) and provisions Postgres + Redis.
+//! When `GCS_TEST_DB` is set, Postgres connection failures fail closed (panic);
+//! when unset, this test skips cleanly so `cargo test --workspace` stays green
+//! without a database.
 //!
 //! What it verifies (the full DB harness, not just schema):
 //!   1. `connect_db_map()` connects to Postgres (Redis/MinIO degrade
@@ -35,9 +37,9 @@ use _utils::{
 };
 
 /// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**——
-/// 连接注入重构的可测性验收点（测试隔离不依赖全局状态）。连接失败缓存
-/// 为 `None`，与原先 `init_db_conn` 失败后按「跳过」处理的语义一致。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// 连接注入重构的可测性验收点（测试隔离不依赖全局状态）。`GCS_TEST_DB` 已设
+/// 置时连库失败直接 panic（fail-closed），不再缓存 `None` 静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -46,16 +48,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -200,10 +199,10 @@ async fn user_db_round_trip() {
         "the old password must no longer verify"
     );
 
-    // ── do_kick_out: no-op degradation without Redis (must not error) ────────
+    // ── do_kick_out: revokes sessions when Redis is reachable, no-op otherwise ─
     user_fns::do_kick_out(map, stub_auth(), id.to_string())
         .await
-        .expect("kick_out degrades gracefully without Redis");
+        .expect("do_kick_out succeeds (revokes in Redis when reachable, degrades otherwise)");
 
     // ── do_delete (soft delete via delete_safety_by_id) ──────────────────────
     user_fns::do_delete(map, stub_auth(), id)

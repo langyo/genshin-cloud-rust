@@ -24,9 +24,9 @@ use _utils::{
 };
 use sea_orm::{ConnectionTrait, Schema, sea_query::TableCreateStatement};
 
-/// Skip when Postgres+Redis are not configured (mirrors `api_db_test::db`).
 /// 自持连接映射：不写 `DB_CONN` 全局（连接注入重构的可测性验收点）。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// `GCS_TEST_DB` 已设置时连库失败直接 panic（fail-closed），不再静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -38,16 +38,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 

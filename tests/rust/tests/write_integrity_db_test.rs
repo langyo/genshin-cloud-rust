@@ -2,9 +2,10 @@
 //! restore, the optimistic-lock strict update, and transaction rollback.
 //!
 //! Gated on `GCS_TEST_DB` exactly like the other `*_db` suites (CI's
-//! `integration` job sets it and provisions Postgres). Without the variable
-//! (or without a reachable database) the test skips cleanly so
-//! `cargo test --workspace` stays green on a bare machine.
+//! `DB integration` job sets `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1` and
+//! provisions Postgres + Redis). Without `GCS_TEST_DB` the test skips cleanly
+//! so `cargo test --workspace` stays green on a bare machine; with
+//! `GCS_TEST_DB` set, Postgres connection failures fail closed (panic).
 //!
 //! What it pins down, against a real PostgreSQL:
 //!   1. `delete_safety` really hides a row from `find_safety`, and
@@ -48,8 +49,9 @@ use _utils::{
 };
 
 /// Self-owned connection map: this binary builds one connection set and never
-/// touches the global `DB_CONN` singleton (test isolation contract).
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// touches the global `DB_CONN` singleton (test isolation contract). Fails
+/// closed (panics) when `GCS_TEST_DB` is set and Postgres is unreachable.
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -58,16 +60,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
