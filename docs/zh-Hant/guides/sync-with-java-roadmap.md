@@ -223,6 +223,37 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 26 個 Java 500 崩潰場景、`/api/route/**` 與 `/api/punctuate/**` 兩個未移植域
 （Rust 404）。其餘差異為運行期隨機 id / runId 前綴與比對噪聲。
 
+### 2026-12-08 二進位檔案複核補充的兩條基線缺陷
+
+同日對 `marker_doc` / `item_doc` 兩個檔案域做逐位元組複核時，確認 Java 側有兩處
+**自身不確定 / 自身陳舊**的行為，Rust 不複刻：
+
+- **`list_markers` 的 `itemList` 順序在 Java 側不確定**。`MarkerDaoImpl`
+  有兩個 itemList 生產路徑：`refreshMarkerBinaryList` 經 `getMarkerVoGroups`
+  顯式 `.sorted(comparingLong(itemId))`；而 `list_markers` / `list_byid` 經
+  `listMarkerById` **完全不排序**，`generateMarkerItemInfo` 用
+  `parallelStream().compute(...)` 往 `ConcurrentHashMap` 累積，順序隨執行緒
+  排程變化。實測同一份資料 Java 對 marker 120 回傳 `[2509, 119]`，而庫內按
+  `marker_item_link.id` 是 `[119, 2509]`（反序）。Rust 固定按關聯列主鍵升序
+  輸出，保證自身位元組可重現；不能也不應去對齊一個未定義順序。前端
+  `ArchiveSelector` 取 `itemList[0].itemId` 推斷存檔縮圖地區，該取值在
+  Java 側本就不穩定，屬於基線缺陷。
+- **`item_doc` / `marker_doc` 的 Java 快取是行程啟動時的快照**。Java 用
+  Caffeine 全量快取分頁，只在顯式重新整理介面被呼叫時重建；實測 Java
+  `item_doc` 共 3,845 筆 / 2 頁，而庫內活資料是 4,115 筆，缺的 270 筆是啟動後
+  寫入的。Rust 按每次建置時讀到的庫內狀態產生（本次為 4,115 筆 / 3 頁），
+  因此**分頁數與筆數在任意時刻都可能與 Java 不同**，這本身不構成實作缺陷；
+  比對檔案內容時必須先對齊兩側的資料快照時點。
+- **檔案分頁 MD5 不可跨實作重用**。即使欄位順序已按 fastjson2 的字母序輸出，
+  Java `ItemVo.createTime` / `updateTime` 是 `String`（歷史列偶有數字）、
+  GZIP 實作與壓縮等級也不同。Rust 的 MD5 只保證同一實作內穩定；前端快取鍵
+  不得跨後端重用一个檔案 MD5。
+
+> 2026-12-08 的修復把 `marker_doc` 的可見性口徑收斂到與 JSON 端點同一份
+> `valid_marker_ids_query`（補 `marker_item_link` / `item` / `area` 三表軟刪
+> 與 `area.hidden_flag`），修復後 `list_markers` 的點位集合與 Java 完全一致
+> （101,920 = 101,920，解碼後位元組數同為 24,139,153）。
+
 ## 2026-11 信封對齊波次（Java → Rust 雙環境比對）
 
 以 2026-11-13 的 Java → Rust 雙環境比對報告為輸入，對照 Java 源碼逐端點

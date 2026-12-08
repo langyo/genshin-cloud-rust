@@ -328,6 +328,45 @@ crash scenarios and the two unported domains `/api/route/**` and
 `/api/punctuate/**` (404 on Rust). The rest is run-scoped random ids / runId
 prefixes and comparison noise.
 
+### 2026-12-08 Two baseline defects found while re-checking the binary archives
+
+A byte-level review of the `marker_doc` and `item_doc` archive domains turned up
+two Java behaviours that are themselves unstable or stale. Rust does not copy
+either of them:
+
+- **`itemList` order is undefined on the Java side of `list_markers`.**
+  `MarkerDaoImpl` has two producers: `refreshMarkerBinaryList` goes through
+  `getMarkerVoGroups`, which explicitly calls
+  `.sorted(comparingLong(itemId))`; `list_markers` and `list_byid` go through
+  `listMarkerById`, which never sorts at all -- `generateMarkerItemInfo`
+  accumulates into a `ConcurrentHashMap` via `parallelStream().compute(...)`,
+  so the order depends on thread scheduling. Measured on the same data, Java
+  returns `[2509, 119]` for marker 120 while the table stores `[119, 2509]` by
+  `marker_item_link.id`. Rust emits a fixed ascending-by-link-id order so its
+  own bytes stay reproducible; chasing an undefined order is neither possible
+  nor desirable. The frontend `ArchiveSelector` reads
+  `itemList[0].itemId` to pick the archive thumbnail area, and that value is
+  already unstable on the Java side -- a baseline defect.
+- **The Java archive caches are snapshots taken at process start.** Java keeps
+  every page in Caffeine and only rebuilds on the explicit refresh endpoint.
+  Measured: Java `item_doc` serves 3,845 items across 2 pages while the live
+  table holds 4,115 -- the missing 270 were written after the 2026-12-02 start.
+  Rust rebuilds from whatever the table holds (4,115 items / 3 pages here), so
+  **page counts and item counts may legitimately differ at any instant**. Any
+  archive comparison has to align both sides to the same data snapshot first.
+- **Archive page MD5 must not be reused across implementations.** Field order
+  now follows fastjson2's alphabetical output, but Java's `ItemVo.createTime`
+  and `updateTime` are `String` (with the occasional numeric legacy row) and
+  the GZIP implementation and level differ as well. A Rust MD5 is only stable
+  within Rust; clients must not share an archive cache key across backends.
+
+> The 2026-12-08 fix collapsed `marker_doc` visibility onto the same
+> `valid_marker_ids_query` the JSON endpoints use (adding the
+> `marker_item_link` / `item` / `area` soft-delete filters and
+> `area.hidden_flag`). After the fix `list_markers` returns exactly the Java
+> marker set: 101,920 = 101,920, and the decoded payload is byte-identical in
+> length at 24,139,153.
+
 ## 2026-11 response-envelope wave (Java → Rust dual-environment diff)
 
 Input: the 2026-11-13 Java → Rust dual-environment comparison report. The
