@@ -11,7 +11,8 @@
 //!    business validations run *before* any query and surface the exact Chinese
 //!    messages through `DomainError::Business`; the HTTP layer turns a body that
 //!    used to be a 422 extractor rejection into the Java 200 + envelope.
-//! 3. **DB-backed** (gated on `GCS_TEST_DB`, like the other `*_db` suites): the
+//! 3. **DB-backed** (gated on `GCS_TEST_DB`, fail-closed when set, like the
+//!    other `*_db` suites): the
 //!    SQL-level behaviours — Java `listArea` traversal / ordering, the `users`
 //!    map, merge-on-update for areas, marker create/update with minimal bodies,
 //!    and linkage create / read / delete. Rows are created under the `cstream_`

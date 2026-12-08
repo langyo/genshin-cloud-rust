@@ -31,8 +31,8 @@ static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!(
-            "skipped: set GCS_TEST_DB=1 with Postgres+Redis running \
-             (tests/docker/docker-compose.e2e.yml) to run"
+            "skipped: set GCS_TEST_DB=1 (and GCS_TEST_REDIS=1 to require Redis) with \
+             Postgres+Redis running (tests/docker/docker-compose.e2e.yml) to run"
         );
         return None;
     }

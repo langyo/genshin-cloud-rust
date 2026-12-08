@@ -67,8 +67,8 @@ jobs:
   # MinIO service and `res_db` fails closed when MinIO is missing under
   # GCS_TEST_DB=1; run `res_db` locally against the full compose stack with
   # MinIO (tests/docker/docker-compose.e2e.yml, also used by the
-  # tests/python/README.md workflow). Mirrors
-  # tests/docker/docker-compose.e2e.yml credentials.
+  # tests/python/README.md workflow). Mirrors docker-compose.e2e.yml
+  # credentials.
   integration:
     name: DB integration
     runs-on: ubuntu-latest
