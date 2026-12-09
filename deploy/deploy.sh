@@ -56,12 +56,14 @@ else
 fi
 
 echo "[INFO] 等待健康检查 ..."
-HOST_PORT="$(grep -E '^HOST_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\r\"'" || true)"
+HOST_PORT="$(grep -E '^HOST_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\r\"'" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)"
 HOST_PORT="${HOST_PORT:-8101}"
 case "$HOST_PORT" in
-  0.0.0.0:*) ACCESS_URL="http://127.0.0.1:${HOST_PORT#0.0.0.0:}" ;;
-  *:*)       ACCESS_URL="http://${HOST_PORT}" ;;
-  *)         ACCESS_URL="http://127.0.0.1:${HOST_PORT}" ;;
+  # Any-interface binds (IPv4 `0.0.0.0:`, IPv6 `::` / `[::]`) are reachable on
+  # loopback; print a loopback URL with the port (the last `:`-separated field).
+  0.0.0.0:*|::*|"[::]:"*) ACCESS_URL="http://127.0.0.1:${HOST_PORT##*:}" ;;
+  *:*)                     ACCESS_URL="http://${HOST_PORT}" ;;
+  *)                       ACCESS_URL="http://127.0.0.1:${HOST_PORT}" ;;
 esac
 ok=0
 for _ in $(seq 1 30); do
