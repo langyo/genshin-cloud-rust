@@ -151,36 +151,41 @@ pub async fn do_list(
         query =
             query.filter(tag_type_model::Column::Name.like(format!("%{}%", escape_like(&name))));
     }
-    // 父级条件的单一来源（此前 parentId 与 typeIdList 会各自拼一个 ParentId
-    // 条件，AND 起来 `parent_id = X AND parent_id = -1` 恒空）：
-    // - `typeIdList` 优先（前端 pageTypeManager 契约：[-1] = 根分类、
-    //   [nodeId] = 该节点的直接子级）；
-    // - 缺省时 `parentId` 等价于 typeIdList: [parentId]；
-    // - 两者皆缺省 → 根分类（对齐 icon_type 列表：null → IN (-1)，不回退全量）。
-    let parent_spec = payload
+    // 父级条件的单一来源，与 icon_type 列表同一口径（此前 parentId 与 typeIdList
+    // 会各自拼一个 ParentId 条件，AND 起来 `parent_id = X AND parent_id = -1`
+    // 恒空）：
+    // - `typeIdList` 优先，非 null 时数组**原样**进 `parent_id IN (...)`：
+    //   `[-1]` 取根分类、`[nodeId]` 取其直接子级、`[-1, 5]` 同时取根与 5 的
+    //   子级；`[0]` 这类非正单值不命中任何行，不再回退根分类；
+    // - `typeIdList` 缺省时 `parentId` 等价于 `typeIdList: [parentId]`；
+    // - 两者皆缺省 → 根分类（`parent_id = -1`，不回退全量）；
+    // - 空数组 → 空页且不发查询（MyBatis-Plus 对空集合拼出 `IN ()` 的非法
+    //   SQL，PostgreSQL 直接报错；Rust 不复刻该崩溃）。
+    let win = payload.page.resolve();
+    match payload
         .type_id_list
-        .or_else(|| payload.parent_id.map(|p| vec![p]));
-    match parent_spec {
+        .or_else(|| payload.parent_id.map(|p| vec![p]))
+    {
+        Some(type_list) if type_list.is_empty() => {
+            return Ok(CommonResponse::new(Ok(TagTypeListResponse {
+                total: 0,
+                list: vec![],
+                size: win.size,
+            })));
+        },
         Some(type_list) => {
-            let parents: Vec<i64> = type_list.into_iter().filter(|&t| t > 0).collect();
-            if parents.is_empty() {
-                // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用
-                // SQL 文本，而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对
-                // 参数类型，宽度不同会让同一连接上后到的调用一直失败。
-                query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
-            } else {
-                query = query.filter(tag_type_model::Column::ParentId.is_in(parents));
-            }
+            query = query.filter(tag_type_model::Column::ParentId.is_in(type_list));
         },
         None => {
-            // 同上：与 `ParentId.eq(<i64 id>)` 共用 SQL 文本，宽度必须一致。
+            // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用
+            // SQL 文本，而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对
+            // 参数类型，宽度不同会让同一连接上后到的调用一直失败。
             query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
         },
     }
 
     // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
     // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
-    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await? as i64;
     let items = query.limit(win.limit).offset(win.offset).all(db).await?;

@@ -316,7 +316,8 @@ async fn tag_type_list_parent_id_alone_selects_children_without_contradiction() 
     );
 }
 
-/// `typeIdList: [-1]` → 根分类（`parent_id = -1`），与 icon_type 列表同契约。
+/// `typeIdList: [-1]` → 根分类，与 icon_type 列表同契约：数组原样进
+/// `parent_id IN (...)`，所以这里是 `IN (-1)`。
 #[tokio::test]
 async fn tag_type_list_type_id_list_minus_one_selects_root() {
     let sql = run_tag_type_list(tag_type_list_request(None, Some(vec![-1]))).await;
@@ -325,10 +326,9 @@ async fn tag_type_list_type_id_list_minus_one_selects_root() {
         .find(|s| s.contains("parent_id"))
         .expect("a filtered select");
     assert!(
-        select.contains(r#""parent_id" = -1"#),
+        select.contains(r#""parent_id" IN (-1)"#),
         "[-1] selects the root layer: {select}"
     );
-    assert!(!select.contains(" IN ("), "no children filter: {select}");
 }
 
 /// `typeIdList: [7, 8]` → 这两个节点的直接子级。
@@ -344,6 +344,53 @@ async fn tag_type_list_type_id_list_selects_children() {
         "positive ids select their children: {select}"
     );
     assert!(!select.contains("= -1"), "no root condition: {select}");
+}
+
+/// `typeIdList: [-1, 5]` → 根分类与 5 的子级一起返回（原样过滤；此前先滤掉
+/// 非正数再查，`[-1, 5]` 丢掉根分类只剩 5 的子级）。
+#[tokio::test]
+async fn tag_type_list_type_id_list_mixing_minus_one_keeps_roots() {
+    let sql = run_tag_type_list(tag_type_list_request(None, Some(vec![-1, 5]))).await;
+    let select = sql
+        .iter()
+        .find(|s| s.contains("parent_id"))
+        .expect("a filtered select");
+    assert!(
+        select.contains(r#""parent_id" IN (-1, 5)"#),
+        "the list filters verbatim: {select}"
+    );
+}
+
+/// `typeIdList: [0]` 原样过滤（`IN (0)`，不命中任何行——此前回退成根分类，
+/// 多返回整组根分类）；`[]` → 空页且完全不发查询（Java 的 `IN ()` 是 SQL
+/// 错误，Rust 不复刻崩溃）。
+#[tokio::test]
+async fn tag_type_list_non_positive_and_empty_type_id_lists() {
+    let sql = run_tag_type_list(tag_type_list_request(None, Some(vec![0]))).await;
+    let select = sql
+        .iter()
+        .find(|s| s.contains("parent_id"))
+        .expect("a filtered select");
+    assert!(
+        select.contains(r#""parent_id" IN (0)"#),
+        "a non-positive id filters verbatim instead of falling back to roots: {select}"
+    );
+
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres);
+    let db = db_map(mock);
+    let resp = tag_type_fns::do_list(
+        &db,
+        auth(7, SystemUserRole::MapUser),
+        tag_type_list_request(None, Some(vec![])),
+    )
+    .await
+    .expect("an empty typeIdList answers an empty page, not a crash");
+    let wire = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_eq!(wire["data"], json!({"total": 0, "size": 10, "record": []}));
+    assert!(
+        sql_log(db).is_empty(),
+        "an empty typeIdList answers without touching the database"
+    );
 }
 
 /// 两个父级参数都缺省 → 根分类（对齐 icon_type：null → IN (-1)，不回退全量）。
@@ -370,7 +417,7 @@ async fn tag_type_list_type_id_list_wins_over_parent_id() {
         .find(|s| s.contains("parent_id"))
         .expect("a filtered select");
     assert!(
-        select.contains(r#""parent_id" = -1"#),
+        select.contains(r#""parent_id" IN (-1)"#),
         "typeIdList drives the filter: {select}"
     );
     assert!(
