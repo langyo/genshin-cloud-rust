@@ -409,12 +409,11 @@ fn normalized_field(key: &str, v: &serde_json::Value) -> serde_json::Value {
                 s.parse::<i64>().ok()
             } else if let Some(f) = v.as_f64() {
                 Some(f as i64)
-            } else if let Some(b) = v.as_bool() {
-                Some(i64::from(b))
             } else {
-                // 对象 / 数组在 Java 侧会让整个 DTO 反序列化失败（生成整体
-                // 失败，见登记 F6）；这里按「解析不出数值」回落 0，不复制崩溃。
-                None
+                // 布尔按 fastjson2 语义计 1 / 0；对象 / 数组在 Java 侧会让
+                // 整个 DTO 反序列化失败（生成整体失败，见登记 F6），这里按
+                // 「解析不出数值」回落 0，不复制崩溃。
+                v.as_bool().map(i64::from)
             };
             serde_json::Value::from(n.unwrap_or(0))
         },
