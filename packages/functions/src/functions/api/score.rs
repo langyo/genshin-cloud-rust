@@ -249,6 +249,16 @@ pub async fn do_generate_score(
                 content: serde_json::json!({
                     "version": marker.version,
                     "id": marker.id,
+                    // 审计四键：Java 的 finalize 合成记录用整个 MarkerDto
+                    // （`BeanUtils.copy(marker, MarkerDto)` + fastjson2 序列化
+                    // 非 null 字段），creatorId / createTime / updaterId /
+                    // updateTime 都在比对字段集内且不在 ignore 清单——缺键会让
+                    // 最后一对差分恒 +4 个幻影计数。形态与 marker_history_content
+                    // 一致（毫秒数字）。
+                    "creatorId": marker.creator_id,
+                    "createTime": marker.create_time.and_utc().timestamp_millis(),
+                    "updaterId": marker.updater_id,
+                    "updateTime": marker.update_time.map(|dt| dt.and_utc().timestamp_millis()),
                     "markerStamp": marker.marker_stamp,
                     "markerTitle": marker.marker_title,
                     "position": marker.position,
