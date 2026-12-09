@@ -3,7 +3,7 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QueryFilter, QuerySelect, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -17,20 +17,21 @@ use _utils::{
     jwt::AuthInfo,
     models::{
         tag::{
-            TagAddRequest, TagAddResponse, TagListRequest, TagListResponse, TagUpdateRequest,
-            TagUpdateTypeRequest, TagVO,
+            TagAddRequest, TagListRequest, TagListResponse, TagUpdateRequest, TagUpdateTypeRequest,
+            TagVO,
         },
         wrapper::CommonResponse,
     },
     text::escape_like,
 };
 
-/// 新增标签
+/// 新增标签（响应为统一信封 `R<Long>`，与 tag_type/add 相同——此前是裸
+/// `{"id": …}`，前端 axios 读不到 `error` / `message` 槽位）
 pub async fn do_add(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: TagAddRequest,
-) -> Result<TagAddResponse> {
+) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
     let now = Utc::now().naive_utc();
@@ -57,12 +58,12 @@ pub async fn do_add(
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
-    Ok(TagAddResponse {
-        id: res.last_insert_id,
-    })
+    Ok(CommonResponse::new(Ok(res.last_insert_id)))
 }
 
-/// 更新标签
+/// 更新标签（部分更新：请求里缺省 / null 的字段保持库中原值；`version`
+/// 携带时按客户端版本校验，语义同 icon_type 的乐观锁——不一致返回
+/// 「数据已更新，请刷新后重试」，缺省时沿用库内当前版本）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -75,14 +76,31 @@ pub async fn do_update(
         .one(pg)
         .await?;
     let t = t.ok_or_else(|| DomainError::Business("Tag not found".into()))?;
+    // 乐观锁（请求 version 与库内当前版本不一致 → 业务错误；沿用 icon_type
+    // 的实现：update_safety 的 WHERE version 条件兜底并发窗口内的二次变更）
+    if let Some(v) = payload.version
+        && v != t.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+
     let old_tag = t.tag.clone();
     let new_tag = payload.base.tag;
     let mut am: tag_model::ActiveModel = t.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
 
-    am.tag = Set(new_tag.clone());
-    am.icon_id = Set(payload.base.icon_id);
+    // Java BeanUtils.copyNotNull 语义（本域无 Java 基线，沿用同族实现）：
+    // 请求里缺省 / null 的字段保持库中原值
+    if let Some(icon_id) = payload.base.icon_id {
+        am.icon_id = Set(icon_id);
+    }
+    if let Some(new_tag) = &new_tag {
+        am.tag = Set(new_tag.clone());
+    }
 
     // 标签改名与 tag_type_link 的同步重写在同一事务里：不能出现「tag 已改名、
     // 旧关联还挂在旧名字下」的悬空状态。
@@ -90,7 +108,9 @@ pub async fn do_update(
     tag_model::Entity::update_safety_strict(am, &txn).await?;
 
     // 改名时同步 tag_type_link（该表以 tag_name 为键，否则旧关联悬空）
-    if new_tag != old_tag {
+    if let Some(new_tag) = new_tag
+        && new_tag != old_tag
+    {
         ttl_model::Entity::update_many()
             .col_expr(
                 ttl_model::Column::TagName,
@@ -150,6 +170,46 @@ pub async fn do_list(
     let total = query.clone().count(db).await? as i64;
     let items = query.limit(size).offset(offset).all(db).await?;
 
+    // 列表 VO 与 get/single、tag_doc 档案同契约：typeIdList（tag_type_link 按
+    // tag_name 反查）与图标 url 恒有值——此前恒为空数组 / 空串，调用方拿到的
+    // 行无法渲染图标与分类。批量反查当前页涉及的 tag_name 与 icon_id。
+    let tag_names: std::collections::BTreeSet<String> =
+        items.iter().map(|t| t.tag.clone()).collect();
+    let mut type_map: std::collections::HashMap<String, Vec<i64>> =
+        std::collections::HashMap::new();
+    if !tag_names.is_empty() {
+        // 关联行按主键（插入顺序）升序，typeIdList 的元素顺序才是确定的
+        //（与 tag_doc 的档案构建同口径）。
+        for link in ttl_model::Entity::find_safety()
+            .filter(ttl_model::Column::TagName.is_in(tag_names))
+            .order_by_asc(ttl_model::Column::Id)
+            .all(db)
+            .await?
+        {
+            type_map
+                .entry(link.tag_name)
+                .or_default()
+                .push(link.type_id);
+        }
+    }
+
+    let icon_ids: Vec<i64> = items
+        .iter()
+        .map(|t| t.icon_id)
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect();
+    let mut url_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    if !icon_ids.is_empty() {
+        for icon in icon_model::Entity::find_safety()
+            .filter(icon_model::Column::Id.is_in(icon_ids))
+            .all(db)
+            .await?
+        {
+            url_map.insert(icon.id, super::rewrite_image_url(&icon.url));
+        }
+    }
+
     let list: Vec<TagVO> = items
         .into_iter()
         .map(|t| TagVO {
@@ -161,10 +221,10 @@ pub async fn do_list(
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
             creator_id: t.creator_id,
             updater_id: t.updater_id,
-            tag: t.tag,
-            type_id_list: Vec::new(),
+            tag: t.tag.clone(),
+            type_id_list: type_map.remove(&t.tag).unwrap_or_default(),
             icon_id: t.icon_id,
-            url: String::new(),
+            url: url_map.get(&t.icon_id).cloned().unwrap_or_default(),
         })
         .collect();
 
@@ -410,10 +470,11 @@ pub async fn do_get_single(
         .map(|l| l.type_id)
         .collect();
 
+    // url 与 icon.rs / tag_doc 同口径：经图片代理改写（ICON_PROXY_BASE 生效时）
     let url = icon_model::Entity::find_safety_by_id(t.icon_id)
         .one(db)
         .await?
-        .map(|i| i.url)
+        .map(|i| super::rewrite_image_url(&i.url))
         .unwrap_or_default();
 
     Ok(CommonResponse::new(Ok(TagVO {

@@ -198,3 +198,12 @@ path = "tests/auth_gate_test.rs"
 [[test]]
 name = "system_contract_db"
 path = "tests/system_contract_db_test.rs"
+
+# Tag / tag_type / icon_tag-cache domain tests (wave 2 T4, Rust-only domain):
+# the /api/tag/add envelope, the tag list's typeIdList/url, the tag_type list
+# parent condition, the optimistic-lock version, and the cache purge — mock
+# tests always run; the real-DB round trip and the tag_doc cache-purge check
+# skip without GCS_TEST_DB and only touch their own `w2tag*` rows.
+[[test]]
+name = "tag_domain"
+path = "tests/tag_domain_test.rs"
