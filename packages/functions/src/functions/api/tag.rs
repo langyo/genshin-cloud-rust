@@ -78,7 +78,7 @@ pub async fn do_update(
     let old_tag = t.tag.clone();
     let new_tag = payload.base.tag;
     let mut am: tag_model::ActiveModel = t.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
 
     am.tag = Set(new_tag.clone());
@@ -374,7 +374,7 @@ pub async fn do_update_by_name(
         .await?
         .ok_or_else(|| DomainError::Business("Tag not found".into()))?;
     let mut am: tag_model::ActiveModel = t.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
     am.icon_id = Set(icon_id);
     tag_model::Entity::update_safety_strict(am, pg).await?;

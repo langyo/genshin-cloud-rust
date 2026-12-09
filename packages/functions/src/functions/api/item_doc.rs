@@ -112,11 +112,14 @@ async fn item_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
                 let vos: Vec<_> = group_items
                     .iter()
                     .map(|m| {
-                        // Java：countSplit 先把「可被本组 flag 覆盖」的子项
-                        // 归并到 flag，再按 flag 升序；count 只累加这些子项。
+                        // Java `ItemDaoImpl.getItemVoGroups:412-437`:
+                        // 1. countSplit 先把「可被本组 flag 覆盖」的子项归并到 flag，再按 flag 升序；
+                        // 2. count 只累加「可被本组 flag 覆盖」的子项（对 NORMAL 组即只计 NORMAL 桶）；
+                        // 3. typeIdList 按 typeId 升序。
                         let mut vo = item_to_vo(m, &type_map, &count_map.flat);
+                        vo.type_id_list.sort_unstable();
                         let split = count_map.normalized_split(*flag, m.id);
-                        vo.count = Some(split.iter().map(|(_, v)| *v).sum());
+                        vo.count = Some(ItemCountSplit::count_from_normalized(*flag, &split));
                         vo.count_split = split.into_iter().collect();
                         vo
                     })
@@ -258,6 +261,16 @@ impl ItemCountSplit {
         }
         merged.into_iter().map(|(k, v)| (k as i64, v)).collect()
     }
+
+    /// Java `ItemDaoImpl.getItemVoGroups:424-429`：`count` 只累加 `normalized_split`
+    /// 中可被 `group_flag` 覆盖的桶（例如 NORMAL 组只计 flag=0，不含 INVISIBLE/EASTER_EGG）。
+    pub(crate) fn count_from_normalized(group_flag: i32, split: &[(i64, i64)]) -> i64 {
+        split
+            .iter()
+            .filter(|(k, _)| _utils::types::hidden_flag_can_override(group_flag, *k as i32))
+            .map(|(_, v)| *v)
+            .sum()
+    }
 }
 
 pub(crate) async fn marker_count_split(db: &sea_orm::DatabaseConnection) -> Result<ItemCountSplit> {
@@ -356,7 +369,7 @@ mod tests {
     }
 
     /// countSplit 归并：可被组 flag 覆盖的子项并入组 flag，其余保留，
-    /// 输出按 flag 升序；count = 归并后求和。
+    /// 输出按 flag 升序；count 只累加可被组 flag 覆盖的桶（Java :424-429）。
     #[test]
     fn count_split_merges_overridable_buckets() {
         let mut split = std::collections::HashMap::new();
@@ -376,7 +389,22 @@ mod tests {
         // 组 flag=3（EASTER_EGG，掩码 {0,3}）：0 与 3 并入 3，1 保留
         assert_eq!(counts.normalized_split(3, 42), vec![(1, 2), (3, 12)]);
         // 组 flag=0（NORMAL，掩码 {0}）：只有 0 是本体，1/3 保留
-        assert_eq!(counts.normalized_split(0, 42), vec![(0, 5), (1, 2), (3, 7)]);
+        let normal_split = counts.normalized_split(0, 42);
+        assert_eq!(normal_split, vec![(0, 5), (1, 2), (3, 7)]);
+        // Java ItemDaoImpl.getItemVoGroups:424-429：count 只累加可被组 flag 覆盖的桶
+        assert_eq!(ItemCountSplit::count_from_normalized(0, &normal_split), 5);
+        assert_eq!(
+            ItemCountSplit::count_from_normalized(1, &counts.normalized_split(1, 42)),
+            7
+        );
+        assert_eq!(
+            ItemCountSplit::count_from_normalized(3, &counts.normalized_split(3, 42)),
+            12
+        );
+        assert_eq!(
+            ItemCountSplit::count_from_normalized(2, &counts.normalized_split(2, 42)),
+            14
+        );
         // 无关联 → 空
         assert!(counts.normalized_split(0, 999).is_empty());
     }

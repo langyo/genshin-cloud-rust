@@ -16,9 +16,9 @@ pub struct AreaRequest {
     pub id: Option<i64>,
     /// 乐观锁版本号
     ///
-    /// Java 契约里 `updateArea` 经 MyBatis-Plus `@Version` 用它做条件更新
-    /// （版本不符时 `data:false`）；本实现不按客户端版本拒绝更新，
-    /// 仅为兼容携带该字段的客户端而保留解析。
+    /// 对齐 Java `AreaService.updateArea:199-201` + MyBatis-Plus `@Version`：
+    /// 携带时按客户端版本做条件更新，版本不符返回 `data:false` 且不写库；
+    /// 缺省 / null 时沿用库内当前版本校验并自增（避免丢更新）。
     #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub version: Option<i64>,
     /// 地区名称（Java `StrUtil.isBlank` 守卫：「地区名称不能为空」）

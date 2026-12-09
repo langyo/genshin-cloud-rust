@@ -221,7 +221,7 @@ pub async fn do_update(
     if let Some(status) = status {
         am.status = Set(status);
     }
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
     device_model::Entity::update_safety(am)?.exec(pg).await?;
 

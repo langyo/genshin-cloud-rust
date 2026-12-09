@@ -105,9 +105,10 @@ pub async fn do_list(
             // 动作名（如 `DSP_ISSUE`）同样可读，不再按枚举解码。
             action: l.action,
             is_error: l.is_error,
-            extra_data: l
-                .extra_data
-                .map(|e| serde_json::to_value(e).unwrap_or_default()),
+            // Java `SysActionLogVo.extraData` 是 `Map<String, Object>`：存储的
+            // JSON 对象原样回显（含 Java 网关 DSP_ISSUE 记录的任意键），不再按
+            // 强类型解码。
+            extra_data: l.extra_data,
         })
         .collect();
 

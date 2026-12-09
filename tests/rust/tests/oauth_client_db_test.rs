@@ -2,9 +2,11 @@
 //! (`_functions::functions::system::oauth::{authenticate_oauth_client,
 //! load_oauth_client}`) — the DB harness follows `user_db_test.rs`.
 //!
-//! Gated on the `GCS_TEST_DB` env var: the CI `integration` job sets it and
-//! provisions a Postgres service; everywhere else this test skips cleanly so
-//! `cargo test --workspace` stays green without a database.
+//! Gated on the `GCS_TEST_DB` env var: the CI `DB integration` job sets
+//! `GCS_TEST_DB=1` (and `GCS_TEST_REDIS=1`) and provisions Postgres + Redis.
+//! When `GCS_TEST_DB` is set, Postgres connection failures fail closed (panic);
+//! when unset, this test skips cleanly so `cargo test --workspace` stays green
+//! without a database.
 //!
 //! What it verifies against a live Postgres:
 //!   1. The `oauth_client_details` entity produces executable DDL
@@ -39,9 +41,9 @@ use _functions::functions::system::oauth::{
     load_oauth_client,
 };
 
-/// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**。连接失败缓存
-/// 为 `None`，与其它 `*_db_test` 的「跳过」语义一致。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**。
+/// `GCS_TEST_DB` 已设置时连库失败直接 panic（fail-closed），不再静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 /// 本测试创建的客户端行统一前缀（不与库中已有客户端 / 其它套件的数据碰撞）。
 const ROW_PREFIX: &str = "parityb_";
@@ -53,16 +55,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -108,7 +107,9 @@ async fn connection_without_client_table() -> anyhow::Result<DatabaseConnectionM
             &std::env::var("DB_USERNAME").unwrap_or_else(|_| "genshin_map".into())
         ),
         _database::encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or_default()),
-        std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into()),
+        // 与 `_database::connect_db_map` 同一缺省主机（`localhost` 在 Windows 上
+        // 先解析成 `::1`，而本机 Docker 发布的端口只监听 IPv4）。
+        std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
         db_port,
         _database::encode_url_component(
             &std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into())

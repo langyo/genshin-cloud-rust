@@ -618,14 +618,17 @@ async fn insufficient_role_is_403_empty_body() {
     assert_empty_403(status, &headers, &body);
 }
 
-/// 2e. A valid token passes the middleware and reaches the handler: the role
-/// listing only needs an authenticated caller, so an anonymous token gets 200.
+/// 2e. 匿名令牌过得了 `ExtractAuthInfo`，但 `/system/role/list` 归 Java 网关
+/// 矩阵的 MAP_USER 组（bootstrap.yml authorities-filter）：VISITOR（匿名 VO 的
+/// `role_id` 即 VISITOR）在 `ExtractMapUser` 被空体 403 拒绝 —— 不再像旧形态
+/// 那样"任何登录身份都可读角色列表"（200）。MAP_USER 及以上的正向对照见
+/// `auth_gate_test.rs`（具名用户令牌需要可查库的 mock，那里有预置行）。
 #[tokio::test]
-async fn valid_token_reaches_protected_handler() {
+async fn role_list_is_gated_at_map_user_so_anonymous_is_403() {
     setup();
     let token = anonymous_token().await;
 
-    let (status, _, body) = call(
+    let (status, headers, body) = call(
         router().await,
         Request::builder()
             .uri("/system/role/list")
@@ -635,11 +638,7 @@ async fn valid_token_reaches_protected_handler() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK);
-    let value: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-    assert_eq!(value["error"], serde_json::Value::Bool(false));
-    let roles = value["data"].as_array().expect("data is an array");
-    assert_eq!(roles.len(), 6);
+    assert_empty_403(status, &headers, &body);
 }
 
 /// 2f. Public routes are untouched by the auth middlewares: no `Authorization`

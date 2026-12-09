@@ -12,6 +12,7 @@
 | --- | --- | --- |
 | `utils` | 通用基礎 | DTO/VO 類型（`src/types/`、`src/models/`）、`SafeEntityTrait` 宏、JWT、`CommonResponse` 包裝 |
 | `database` | 數據訪問 | sea-orm 實體，按域組織於 `src/models/<domain>/`，全局 `DB_CONN` 連接池 |
+| `migration` | 資料庫遷移 | 獨立 `sea-orm-migration` 包（`_migration`，依賴 `database`），維護建表與增量遷移 |
 | `functions` | 業務邏輯 | `src/functions/api/<domain>.rs` 提供 `do_*` 異步函數，編排實體讀寫與緩存 |
 | `router` | 接入層 | axum 路由 `src/routes/api/<domain>/`、中間件（鑑權、IP 提取、User-Agent 提取）、二進制 `_router` |
 
@@ -81,7 +82,10 @@ handler 用它把並發衝突暴露給客戶端，按 id 刪除仍保持容忍�
 
 `bz2doc` 桶已預置，規劃中用於 BinaryMD5 歸檔存儲。
 
-- **歸檔導出（`*_doc`）**：`item_doc` / `marker_doc` / `marker_link_doc` 端點從
+- **歸檔匯出（`*_doc`）**：`item_doc` / `marker_doc` / `marker_link_doc` / `icon_doc` / `tag_doc` 端點從
+  PostgreSQL 即時生成 GZIP 壓縮的 JSON 資料，以壓縮位元組的 MD5 為鍵供客戶端
+  增量同步（對應 Java 側 BinaryMD5 壓縮歸檔管線）。
 
-PostgreSQL 實時生成 GZIP 壓縮的 JSON 數據，以壓縮字節的 MD5 爲鍵供客戶端
-增量同步（對應 Java 側 BinaryMD5 壓縮歸檔管線）。
+本地預設位址為 `127.0.0.1:5432`（Postgres）與 `127.0.0.1:6379`（Redis，檔案
+結果快取固定使用 1 號庫）；MinIO 保持預設 `http://localhost:9000`——配套的
+`docker-compose` 棧見 `dev.compose.yml`。

@@ -183,7 +183,9 @@ pub async fn do_add(
 
 /// `DELETE /item_common/delete/{itemId}`
 ///
-/// 对齐 Java：按 item_id 软删 `item_area_public` 关联行（不动 item 表）。
+/// 对齐 Java `ItemCommonService.deleteCommonItem:128-131`：按 item_id 软删
+/// 未删除的 `item_area_public` 关联行（不动 item 表），返回 `rows_affected == 1`
+/// （不存在或已删均返回 `false`）。
 pub async fn do_delete(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -191,14 +193,27 @@ pub async fn do_delete(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
-    iap_model::Entity::update_many()
+    let now = Utc::now().naive_utc();
+    let res = iap_model::Entity::update_many()
         .col_expr(
             iap_model::Column::DelFlag,
             sea_orm::sea_query::Expr::value(true),
         )
+        .col_expr(
+            iap_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            iap_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(now)),
+        )
         .filter(iap_model::Column::ItemId.eq(id))
+        .filter(iap_model::Column::DelFlag.eq(false))
         .exec(pg)
         .await?;
-    super::binary_doc::invalidate_item_doc_cache(db).await;
-    Ok(CommonResponse::new(Ok(true)))
+    let deleted = res.rows_affected == 1;
+    if res.rows_affected > 0 {
+        super::binary_doc::invalidate_item_doc_cache(db).await;
+    }
+    Ok(CommonResponse::new(Ok(deleted)))
 }

@@ -17,21 +17,14 @@ pub enum SystemActionLogAction {
     Login,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
-pub struct SysActionLogExtra {
-    pub access_paths: Vec<AccessPolicyItem>,
-}
+/// `sys_action_log.extra_data` 按**任意 JSON 对象**解码（Java
+/// `SysActionLog.extraData` 是 `Map<String, Object>`，任何对象都能读、列表接口
+/// 原样回显全部键）。Java 登录日志写入的形态是
+/// `{"accessPaths":[{policy, passed}]}`（`AccessPathVo` 两个字段），本仓库写
+/// 登录日志时沿用该形态，见 `functions/system/oauth.rs` 的 `record_login_log`。
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct AccessPolicyList(pub Vec<AccessPolicyItemEnum>);
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
-pub struct AccessPolicyItem {
-    pub passed: bool,
-    pub policy: AccessPolicyItemEnum,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, EnumIter, AsRefStr, EnumString, Display)]
 pub enum AccessPolicyItemEnum {
@@ -105,7 +98,9 @@ impl<'de> Deserialize<'de> for AccessPolicyItemEnum {
 }
 
 /// Sort keys for the user list. The serde renames are the **wire contract**
-/// ("createTime+", "createTime-", "id+", "id-", "nickname+", "nickname-") —
+/// ("createTime+", "createTime-", "id+", "id-", "nickname+", "nickname-",
+/// "updateTime+", "updateTime-" — Java `SysUserDao.searchPage` 的
+/// SortConfig 注册了 id / nickname / createTime / updateTime 四组，85-93 行) —
 /// the business layer matches the enum variants directly, so renaming a
 /// variant is a compile error instead of a silently-ignored sort key.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter)]
@@ -122,6 +117,10 @@ pub enum UserSort {
     Nickname,
     #[serde(rename = "nickname-")]
     NicknameReverse,
+    #[serde(rename = "updateTime+")]
+    UpdateTime,
+    #[serde(rename = "updateTime-")]
+    UpdateTimeReverse,
 }
 
 /// Sort keys for the user device list（wire 契约与 UserSort 一致：字段+ 升序 / 字段- 降序）。

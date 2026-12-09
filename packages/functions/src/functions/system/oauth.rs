@@ -84,7 +84,7 @@ async fn check_access_policy(
             AccessPolicyItemEnum::IpBlockDisallowIp => {
                 let blocked = models::system::sys_user_device::Entity::find_safety()
                     .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0))
+                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
                     .filter(
                         models::system::sys_user_device::Column::Ipv4.eq(Some(ip.ip().to_string())),
                     )
@@ -102,7 +102,7 @@ async fn check_access_policy(
             AccessPolicyItemEnum::DevBlockDisallowDevice => {
                 let blocked = models::system::sys_user_device::Entity::find_safety()
                     .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0))
+                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
                     .filter(models::system::sys_user_device::Column::DeviceId.eq(user_agent))
                     .one(db)
                     .await
@@ -139,7 +139,7 @@ async fn record_device(
         // 已有登记：仅刷新 IP / 最近登录时间。status（封禁状态）随
         // `dev.into()` 原样保留，不因成功登录被静默重置为 0。
         let mut am: models::system::sys_user_device::ActiveModel = dev.into();
-        // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+        // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
         am.updater_id = Set(Some(user_id));
         am.ipv4 = Set(Some(ip.ip().to_string()));
         am.last_login_time = Set(Some(now));
@@ -589,7 +589,12 @@ async fn record_login_log(
         // 列是自由字符串（Java `String action`）；本仓库只写 "LOGIN"。
         action: Set(SystemActionLogAction::Login.to_value()),
         is_error: Set(is_error),
-        extra_data: Set(Some(Default::default())),
+        // Java 登录日志的 extraData 形态：`{"accessPaths":[{policy, passed}]}`
+        //（AccessPathVo 的两个字段，SysUserDeviceService.java:113-120 追加策略
+        // 判定、AuthorizationServerConfiguration.java:81-84 写入）。本仓库未
+        // 实装设备风控策略链，恒为空列表；extraData 本身可容纳任意 JSON 对象
+        //（Java `Map<String, Object>`，缺省 `{}`）。
+        extra_data: Set(Some(serde_json::json!({"accessPaths": []}))),
     }
     .insert(&db.pg_conn)
     .await

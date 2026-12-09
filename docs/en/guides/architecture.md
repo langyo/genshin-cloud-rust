@@ -13,14 +13,16 @@ re-exported under a `_`-prefixed alias so call sites stay readable.
 packages/
   utils/      ── shared utilities, DTO/VO types, SafeEntityTrait, jwt, bcrypt
   database/   ── sea-orm entities; depends on utils
+  migration/  ── sea-orm database migrations (_migration); depends on database
   functions/  ── business logic; depends on database + utils
-  router/     ── axum routes & middlewares, the _router binary; depends on all
+  router/     ── axum routes & middlewares, the _router binary; depends on all runtime layers
 ```
 
 | Crate | Role | Key contents |
 | --- | --- | --- |
 | `utils` (`_utils`) | Foundation. No knowledge of HTTP or business rules. | `db_operations::SafeEntityTrait` + `impl_safe_operation!` macro, `jwt::AuthInfo`, `bcrypt`, DTO/VO types under `src/models/` and `src/types/`. |
 | `database` (`_database`) | Persistence. Holds the single `DB_CONN` global. | sea-orm entities grouped by domain (`models/{area,icon,item,marker,common,system}/`), `init_db_conn()` builds the `DatabaseConnectionMap { pg_conn, redis_conn, minio_conn }`. |
+| `migration` (`_migration`) | Schema migrations. Standalone CLI/lib depending on `database`. | `sea-orm-migration` baseline and incremental schema migrations (`cargo run -p _migration -- up`). |
 | `functions` (`_functions`) | Business logic. Pure async functions, no HTTP types. | `functions/api/<domain>.rs` (one file per content domain), `functions/system/{oauth,user}.rs`. |
 | `router` (`_router`) | HTTP edge. The only crate that imports `axum`. | `routes/api/<domain>/` (one module per verb), `routes/system/`, `middlewares/{admin,auth,ip,role,user_agent}_extrator.rs`, `main.rs`. |
 
@@ -128,6 +130,8 @@ for future BinaryMD5 archive storage (currently the `*_doc` endpoints
 generate GZIP-compressed blobs on-the-fly from PostgreSQL rather than
 reading from MinIO).
 
-The default local endpoints are `localhost:5432` (Postgres), `localhost:6379`
-(Redis), and `http://localhost:9000` (MinIO) — see `dev.compose.yml` for the
-matching docker-compose stack.
+The default local endpoints are `127.0.0.1:5432` (Postgres) and
+`127.0.0.1:6379` (Redis; the archive result cache always uses Redis
+database `1`, hard-coded — see `packages/database/src/lib.rs`); MinIO
+defaults to `http://localhost:9000` — see
+`dev.compose.yml` for the matching docker-compose stack.

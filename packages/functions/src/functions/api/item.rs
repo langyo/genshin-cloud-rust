@@ -114,51 +114,208 @@ pub(crate) fn item_to_vo(
     vo
 }
 
-// 批量更新物品（支持单条或多条）
+// 批量更新物品（对齐 Java `ItemService.updateItem:189-283`）
+// 返回所有涉及的物品 ID 列表（`allItemIds`），供前端刷新本地缓存。
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
-    edit_same: bool,
+    edit_same: i64,
     payload: Vec<ItemUpdateData>,
-) -> Result<CommonResponse<bool>> {
+) -> Result<CommonResponse<Vec<i64>>> {
     const MAX_BATCH: usize = 1000;
     if payload.len() > MAX_BATCH {
-        {
-            return Err(DomainError::Business(format!(
-                "batch too large: {} > {}",
-                payload.len(),
-                MAX_BATCH
-            ))
-            .into());
-        }
+        return Err(DomainError::Business(format!(
+            "batch too large: {} > {}",
+            payload.len(),
+            MAX_BATCH
+        ))
+        .into());
     }
     auth.require_non_anonymous()?;
+    // Java `ItemService.updateItem:198` 严格判定 `editSame.equals(1)`，
+    // 非 1 值（如 0、2）只编辑自身 id，不触发同名联动。
+    let is_edit_same = edit_same == 1;
+    let mut all_item_ids: Vec<i64> = Vec::new();
+
     // Java `ItemService.updateItem` 是整个 `itemVoList` 批次一个 `@Transactional`：
-    // 任何一条失败（id 不存在、乐观锁、类型关联外键）都回滚整批，不留「前几条
-    // 已改、后几条未改」的中间态与幻影 history。
+    // 历史记录、类型关联刷新与物品行更新一起提交或回滚。
     let txn = db.pg_conn.begin().await?;
     for p in payload {
-        // editSame=1：按 name 找到全部同名物品一起更新（Java 语义）
-        let target_ids: Vec<i64> = if edit_same {
+        // 1) 同名物品：仅 editSame == 1 且提交了新 name 时按新 name 查找未删除物品
+        //    （Java ItemService.updateItem:197-203）
+        let same_items = if is_edit_same && let Some(ref name) = p.name {
             item_model::Entity::find_safety()
-                .filter(item_model::Column::Name.eq(p.name.clone()))
+                .filter(item_model::Column::Name.eq(name.clone()))
                 .all(&txn)
                 .await?
-                .into_iter()
-                .map(|m| m.id)
-                .collect()
         } else {
-            vec![p.id]
+            Vec::new()
         };
-        if target_ids.is_empty() {
-            // editSame=1 按名称查不到同名物品（名称已改名/新建）：视为空成功，不报错
-            if edit_same {
-                continue;
-            }
-            return Err(DomainError::Business("Item not found".into()).into());
+
+        // 2) itemIds = [自身 id] + sameItems 的 id（按出现顺序去重，避免自身同时命中
+        //    sameItems 时重复写 history / 重复插 item_type_link）
+        let mut item_ids: Vec<i64> = Vec::with_capacity(1 + same_items.len());
+        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        if let Some(self_id) = p.id
+            && seen.insert(self_id)
+        {
+            item_ids.push(self_id);
         }
-        for id in target_ids {
-            update_one(&txn, auth.info.id, id, &p).await?;
+        for s in &same_items {
+            if seen.insert(s.id) {
+                item_ids.push(s.id);
+            }
+        }
+        all_item_ids.extend_from_slice(&item_ids);
+        if item_ids.is_empty() {
+            continue;
+        }
+
+        // 查询实际存在的目标行：未知 id 在 Java 中不报错，跳过写库但保留在 allItemIds 中返回
+        let existing_items = item_model::Entity::find_safety()
+            .filter(item_model::Column::Id.is_in(item_ids.clone()))
+            .all(&txn)
+            .await?;
+        if existing_items.is_empty() {
+            continue;
+        }
+
+        // 3) 历史记录（Java saveHistoryItem:210）：在变更类型关联与物品字段之前记录旧状态；
+        //    仅查询本次涉及物品的关联行，避免批量更新时反复全表扫描 item_type_link。
+        let existing_ids: Vec<i64> = existing_items.iter().map(|it| it.id).collect();
+        let mut type_map: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        for l in link_model::Entity::find_safety()
+            .filter(link_model::Column::ItemId.is_in(existing_ids.clone()))
+            .all(&txn)
+            .await?
+        {
+            type_map.entry(l.item_id).or_default().push(l.type_id);
+        }
+        for it in &existing_items {
+            let content = item_history_content(it, &type_map);
+            super::history::record(
+                &txn,
+                _utils::types::HistoryOperationType::Item,
+                _utils::types::HistoryEditType::Modified,
+                it.id,
+                content,
+                Some(auth.info.id),
+            )
+            .await?;
+        }
+
+        // 4) 类型关联刷新（Java ItemService.updateItem:212-255）：
+        //    typeIdList 缺省 / null 时不改动现有关联（Java 为 NPE 500，这里不复刻崩溃）；
+        //    显式提交时对比自身旧集合，有变化则软删 itemIds 旧关联，editSame == 1 给所有
+        //    存在项重建，否则仅给自身重建。
+        if let Some(ref new_type_list) = p.type_id_list {
+            let old_type_ids: std::collections::HashSet<i64> =
+                p.id.and_then(|self_id| type_map.get(&self_id))
+                    .map(|ids| ids.iter().copied().collect())
+                    .unwrap_or_default();
+            let new_type_ids: std::collections::HashSet<i64> =
+                new_type_list.iter().copied().collect();
+            if old_type_ids != new_type_ids {
+                let now = chrono::Utc::now().naive_utc();
+                link_model::Entity::update_many()
+                    .col_expr(
+                        link_model::Column::DelFlag,
+                        sea_orm::sea_query::Expr::value(true),
+                    )
+                    .col_expr(
+                        link_model::Column::UpdaterId,
+                        sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+                    )
+                    .col_expr(
+                        link_model::Column::UpdateTime,
+                        sea_orm::sea_query::Expr::value(Some(now)),
+                    )
+                    .filter(link_model::Column::DelFlag.eq(false))
+                    .filter(link_model::Column::ItemId.is_in(existing_ids.clone()))
+                    .exec(&txn)
+                    .await?;
+
+                let link_target_ids: Vec<i64> = if is_edit_same {
+                    existing_ids
+                } else {
+                    p.id.into_iter()
+                        .filter(|id| existing_ids.contains(id))
+                        .collect()
+                };
+                let mut dedup_new_types: Vec<i64> = Vec::with_capacity(new_type_ids.len());
+                let mut type_seen: std::collections::HashSet<i64> =
+                    std::collections::HashSet::with_capacity(new_type_ids.len());
+                for &t in new_type_list {
+                    if type_seen.insert(t) {
+                        dedup_new_types.push(t);
+                    }
+                }
+                for target_id in link_target_ids {
+                    for &t in &dedup_new_types {
+                        let active = link_model::ActiveModel {
+                            version: Set(1),
+                            id: NotSet,
+                            // 审计字段：新增时 create/update 两组全部设置
+                            create_time: Set(now),
+                            update_time: Set(Some(now)),
+                            creator_id: Set(Some(auth.info.id)),
+                            updater_id: Set(Some(auth.info.id)),
+                            del_flag: Set(false),
+
+                            type_id: Set(t),
+                            item_id: Set(target_id),
+                        };
+                        active.insert(&txn).await?;
+                    }
+                }
+            }
+        }
+
+        // 5) 逐行局部更新（Java ItemService.updateItem:258-280）：
+        //    使用库内当前版本递增（忽略客户端 version），仅写入请求里非 None 的字段。
+        let resolved_icon_id = if let Some(icon_id) = p.icon_id {
+            Some(resolve_icon_id(&txn, icon_id, p.icon_tag.as_deref()).await?)
+        } else if let Some(tag) = p.icon_tag.as_deref().filter(|t| !t.is_empty()) {
+            super::icon::icon_id_by_tag(&txn, tag).await?
+        } else {
+            None
+        };
+        for item in existing_items {
+            let mut am: item_model::ActiveModel = item.into();
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
+            am.updater_id = Set(Some(auth.info.id));
+            if let Some(icon_id) = resolved_icon_id {
+                am.icon_id = Set(icon_id);
+            }
+            if let Some(ref name) = p.name {
+                am.name = Set(name.clone());
+            }
+            if let Some(area_id) = p.area_id {
+                am.area_id = Set(area_id);
+            }
+            if let Some(ref default_content) = p.default_content {
+                am.default_content = Set(Some(default_content.clone()));
+            }
+            if let Some(count) = p.default_count {
+                am.default_count = Set(count.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+            }
+            if let Some(rt) = p.default_refresh_time {
+                am.default_refresh_time = Set(rt);
+            }
+            if let Some(style) = p.icon_style_type {
+                am.icon_style_type = Set(style);
+            }
+            if let Some(flag) = p.hidden_flag {
+                am.hidden_flag = Set(flag);
+            }
+            if let Some(si) = p.sort_index {
+                am.sort_index = Set(si.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+            }
+            if let Some(sf) = p.special_flag {
+                am.special_flag = Set(Some(sf.clamp(i32::MIN as i64, i32::MAX as i64) as i32));
+            }
+            item_model::Entity::update_safety_strict(am, &txn).await?;
         }
     }
     txn.commit().await?;
@@ -168,7 +325,7 @@ pub async fn do_update(
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
-    Ok(CommonResponse::new(Ok(true)))
+    Ok(CommonResponse::new(Ok(all_item_ids)))
 }
 
 /// 物品实体的历史内容序列化（Java `ItemDto` 的 camelCase JSON 形态）。
@@ -198,89 +355,6 @@ fn item_history_content(
     .unwrap_or_default()
 }
 
-/// 更新单个物品及其类型关联（`typeIdList` 全量替换）。
-async fn update_one<C: sea_orm::ConnectionTrait + Send + Sync>(
-    db: &C,
-    operator_id: i64,
-    id: i64,
-    p: &ItemUpdateData,
-) -> Result<()> {
-    let item = item_model::Entity::find_safety_by_id(id).one(db).await?;
-    let item = item.ok_or_else(|| DomainError::Business("Item not found".into()))?;
-    // 历史（Java updateItem.saveHistoryItem(UPDATE)）：记录**变更前**状态。
-    {
-        let type_map = type_id_map(db).await?;
-        let content = item_history_content(&item, &type_map);
-        super::history::record(
-            db,
-            _utils::types::HistoryOperationType::Item,
-            _utils::types::HistoryEditType::Modified,
-            id,
-            content,
-            Some(operator_id),
-        )
-        .await?;
-    }
-    let mut am: item_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
-    am.updater_id = Set(Some(operator_id));
-
-    am.icon_id = Set(resolve_icon_id(db, p.icon_id, p.icon_tag.as_deref()).await?);
-
-    am.name = Set(p.name.clone());
-    am.area_id = Set(p.area_id);
-    am.default_content = Set(p.default_content.clone());
-    if let Some(count) = p.default_count {
-        am.default_count = Set(count.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-    }
-    am.default_refresh_time = Set(p.default_refresh_time.unwrap_or(0));
-    if let Some(style) = p.icon_style_type {
-        am.icon_style_type = Set(style);
-    }
-    am.hidden_flag = Set(p.hidden_flag);
-    if let Some(si) = p.sort_index {
-        am.sort_index = Set(si.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-    }
-    am.special_flag = Set(p
-        .special_flag
-        .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32));
-
-    item_model::Entity::update_safety_strict(am, db).await?;
-
-    // 类型关联：先逻辑删除旧 link，再按新 typeIdList 插入。调用方（批更新）已把
-    // 整批包在事务里，这里直接用同一个连接句柄，失败由外层整体回滚。
-    let old_links = link_model::Entity::find_safety()
-        .filter(link_model::Column::ItemId.eq(id))
-        .all(db)
-        .await?;
-    for link in old_links {
-        let mut lam: link_model::ActiveModel = link.into();
-        // 审计字段：软删也是修改，设置 update 组
-        lam.updater_id = Set(Some(operator_id));
-        // 必须走 delete_safety：update_safety 固定 del_flag=NotSet，用它做软删
-        // 等于 no-op（旧关联永远不会被清掉）。
-        link_model::Entity::delete_safety(lam)?.exec(db).await?;
-    }
-    for t in &p.type_id_list {
-        let now = chrono::Utc::now().naive_utc();
-        let active = link_model::ActiveModel {
-            version: Set(1),
-            id: NotSet,
-            // 审计字段：新增时 create/update 两组全部设置
-            create_time: Set(now),
-            update_time: Set(Some(now)),
-            creator_id: Set(Some(operator_id)),
-            updater_id: Set(Some(operator_id)),
-            del_flag: Set(false),
-
-            type_id: Set(*t),
-            item_id: Set(id),
-        };
-        active.insert(db).await?;
-    }
-    Ok(())
-}
-
 // 列表（带过滤、分页、排序）
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
@@ -307,9 +381,13 @@ pub async fn do_get_list(
         // bits" (filter (special_flag & param) != 0).
         let sf = (sf as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         if sf == 0 {
-            query = query.filter(item_model::Column::SpecialFlag.eq(0));
+            query = query.filter(item_model::Column::SpecialFlag.eq(0i32));
         } else {
-            query = query.filter(Expr::col(item_model::Column::SpecialFlag).bit_and(sf).ne(0));
+            query = query.filter(
+                Expr::col(item_model::Column::SpecialFlag)
+                    .bit_and(sf)
+                    .ne(0i32),
+            );
         }
     }
     // 类型过滤同 Java `ItemMapper.selectPageItem`：

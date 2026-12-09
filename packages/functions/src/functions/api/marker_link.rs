@@ -402,7 +402,7 @@ pub async fn do_link(
         }
         if let Some(m) = pl.existing {
             let mut am: linkage_model::ActiveModel = m.into();
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             am.group_id = Set(group_id.clone());
             am.from_id = Set(pl.from_id);
@@ -558,10 +558,12 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
     }
 
     // 2-3. 聚合 + 行为分组（Java accumulateGraphData + groupGraphData）
+    // 全响应共享递增序号，避免同组不同 action 的 relationId 碰撞互相覆盖；
+    // 不用随机 UUID，以保证 `/api/marker_link_doc/all_graph_bin` 的 MD5 确定可复现。
     let mut grouped: Vec<(String, String, Vec<AccCache>)> = Vec::new();
+    let mut seq: u64 = 0;
     for ((group_id, action), list) in &search {
         let mut caches: Vec<AccCache> = Vec::new();
-        let mut seq: u64 = 0;
         for vo in list {
             let link_ref = (vo.from_id, vo.to_id, vo.id);
             let cache = match action.as_str() {
@@ -698,9 +700,14 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
 
 /// Java `MarkerLinkageGraphGrouper.groupByTriggers`：起点集合（排序哈希）相同
 /// 的缓存合并为一个。
+///
+/// 输出保持缓存首次出现的顺序（即 `cache_id` 的序号顺序）。不能收进
+/// `HashMap` 再 `into_values()`：其迭代顺序每个进程都不同，会让
+/// `relations[markerId].relationId` 列表与归档 MD5 随重启漂移。
 fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
-    let mut key_map: HashMap<String, String> = HashMap::new();
-    let mut cache_map: HashMap<String, AccCache> = HashMap::new();
+    // 起点集合哈希 → 合并后缓存在 `merged` 里的下标
+    let mut key_map: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<AccCache> = Vec::new();
     for cache in caches {
         let mut from_ids: Vec<i64> = cache
             .links
@@ -718,13 +725,16 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let canonical = key_map
-            .get(&hash)
-            .cloned()
-            .unwrap_or_else(|| cache.cache_id.clone());
-        let entry = cache_map
-            .entry(canonical.clone())
-            .or_insert_with(|| AccCache::new(canonical.clone()));
+        let pos = match key_map.get(&hash) {
+            Some(pos) => *pos,
+            None => {
+                // 首次出现的 cache_id 成为合并后的规范 id
+                merged.push(AccCache::new(cache.cache_id.clone()));
+                key_map.insert(hash, merged.len() - 1);
+                merged.len() - 1
+            },
+        };
+        let entry = &mut merged[pos];
         for link in cache.links {
             if !entry.links.contains(&link) {
                 entry.links.push(link);
@@ -735,9 +745,8 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
                 entry.paths.push(path);
             }
         }
-        key_map.insert(hash, canonical);
     }
-    cache_map.into_values().collect()
+    merged
 }
 
 /// 组装中的 GraphVo（Java `GraphDto`）。
@@ -1051,6 +1060,56 @@ mod tests {
         assert_eq!(rel.get("type").unwrap(), "RELATED");
         let group = rel.get("group").unwrap().as_array().unwrap();
         assert_eq!(group.len(), 2);
+    }
+
+    /// 同一关联组内存在多种 linkAction 时，每个 relation 必须拿到全响应唯一的 id，
+    /// 不能按 (group, action) 重置序号导致 relRefs 互相覆盖塌缩成 c1。
+    #[test]
+    fn graph_same_group_multiple_actions_have_distinct_relation_ids() {
+        let vos = vec![
+            vo("g", 1, 100, 200, MarkerLinkageLinkAction::Trigger),
+            vo("g", 2, 100, 300, MarkerLinkageLinkAction::Related),
+            vo("g", 3, 100, 400, MarkerLinkageLinkAction::Directed),
+            vo("g2", 4, 500, 600, MarkerLinkageLinkAction::Trigger),
+        ];
+        let graphs = build_linkage_graph(&vos);
+        let g = &graphs["g"];
+        let rel_refs = g.get("relRefs").unwrap().as_object().unwrap();
+        assert_eq!(
+            rel_refs.len(),
+            3,
+            "three distinct actions must produce 3 relRefs"
+        );
+
+        let mut types: Vec<&str> = rel_refs
+            .values()
+            .filter_map(|v| v.get("type").and_then(|t| t.as_str()))
+            .collect();
+        types.sort_unstable();
+        assert_eq!(types, vec!["DIRECTED", "RELATED", "TRIGGER"]);
+
+        let rels_100: Vec<&str> = g["relations"]["100"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(rels_100.len(), 3);
+        let unique_100: std::collections::HashSet<&str> = rels_100.iter().copied().collect();
+        assert_eq!(
+            unique_100.len(),
+            3,
+            "marker 100 must reference 3 distinct relation ids"
+        );
+
+        // 跨组也不应复用相同 relationId
+        let g2_refs = graphs["g2"].get("relRefs").unwrap().as_object().unwrap();
+        for k in g2_refs.keys() {
+            assert!(
+                !rel_refs.contains_key(k),
+                "relation id {k} collided across groups"
+            );
+        }
     }
 
     #[test]

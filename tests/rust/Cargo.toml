@@ -43,6 +43,11 @@ rustls = { workspace = true }
 # （mock feature 只开代码门，无新增传递依赖；与上方 [dependencies] 的
 # sea-orm 在测试目标上合并特性）。
 sea-orm = { workspace = true, features = ["mock"] }
+# Source guard: walks the workspace AST to require every integer compared with
+# an entity column to carry the column's width (both already in the lock
+# through the sea-orm macros; no new crate).
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 tokio-test = "^0.4"
 # ServiceExt::oneshot — drives the assembled Router in http_layer without a
 # real listener (same 0.5 line the workspace already locks via axum).
@@ -80,9 +85,10 @@ name = "api_db"
 path = "tests/api_db_test.rs"
 
 # MinIO-backed res-upload test. Same GCS_TEST_DB gate plus a reachable MinIO
-# instance (MINIO_ACCESS_KEY / MINIO_SECRET_KEY set). Skips when either is
-# missing — CI provisions Postgres and Redis but no MinIO service, so this
-# stays green there while the *_db tests below run for real.
+# instance (MINIO_ACCESS_KEY / MINIO_SECRET_KEY set). Skips only when
+# GCS_TEST_DB is unset; with it set, a missing Postgres or MinIO fails the
+# test. CI's DB integration job provisions no MinIO service, so it does not
+# run this target.
 [[test]]
 name = "res_db"
 path = "tests/res_db_test.rs"
@@ -112,10 +118,9 @@ path = "tests/wire_format_test.rs"
 name = "response_envelope"
 path = "tests/response_envelope_test.rs"
 
-# Redis second-level BinaryMD5 cache test. Same GCS_TEST_DB gate plus a
-# reachable Redis (backend's redis_conn must be Some). Skips when either is
-# missing; CI's `integration` job provisions Postgres + Redis, so it runs
-# there.
+# Redis second-level BinaryMD5 cache test. Same GCS_TEST_DB gate (Postgres
+# required when set) plus GCS_TEST_REDIS: with both set, an unreachable Redis
+# fails the test instead of skipping. CI's `DB integration` job sets both.
 [[test]]
 name = "redis_cache_db"
 path = "tests/redis_cache_db_test.rs"
@@ -126,6 +131,14 @@ path = "tests/redis_cache_db_test.rs"
 [[test]]
 name = "write_integrity_db"
 path = "tests/write_integrity_db_test.rs"
+
+# Source guard, no DB: sqlx caches prepared statements by SQL text and never
+# re-checks the bound types on a cache hit, so two call sites behind the same
+# SQL text must bind the same integer width. Every column comparison with an
+# integer literal is required to spell the column's Rust type (`-1i64`).
+[[test]]
+name = "source_guard"
+path = "tests/source_guard_test.rs"
 
 # HTTP-layer oneshot test — the first router-level test. Drives the Router
 # assembled by `_router::routes::router()` directly via
@@ -164,3 +177,23 @@ path = "tests/write_validation_test.rs"
 [[test]]
 name = "oauth_client_db"
 path = "tests/oauth_client_db_test.rs"
+
+# Route-level role-gate oneshot test (wave-1 authz fixes): named-role tokens
+# (MAP_MANAGER / MAP_USER / VISITOR) plus the anonymous client-credentials
+# identity against the Java gateway matrix — the MAP_USER group paths
+# (/system/role/list, /system/user/info|update|update_password,
+# /system/archive/**, /api/history/get/list) and the notice write paths at
+# MAP_MANAGER. The auth middleware's global DB_CONN mock is preloaded with one
+# sys_user row per named-token request; no live database.
+[[test]]
+name = "auth_gate"
+path = "tests/auth_gate_test.rs"
+
+# DB-backed system-domain contract tests (wave-1 authz/system fixes): action_log
+# extra_data of any JSON shape, user/info authorization + full VO, history
+# time filters in milliseconds, the notice write contract (channel gate /
+# partial update / updater_id / missing-row deletes), and archive slot
+# messages. Same GCS_TEST_DB gate as user_db; skips without a database.
+[[test]]
+name = "system_contract_db"
+path = "tests/system_contract_db_test.rs"

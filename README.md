@@ -65,7 +65,7 @@ for the complete list.
 `celestia-devtools`（见下方[开发工具链](#开发工具链--toolchain)）。使用
 `just dev` 启动开发栈（Rust 后端 + Vue3 前端）前，需要先在 `.env` 中配置
 `E2E_VUE_FRONTEND` 指向本地 Vue3 前端项目的绝对路径（从
-[kongying-tavern/`map_register_v3`](https://github.com/kongying-tavern/`map_register_v3`)
+[kongying-tavern/map_register_v3](https://github.com/kongying-tavern/map_register_v3)
 克隆）。
 
 Before starting, make sure [`just`](https://github.com/casey/just), `cargo`,
@@ -73,7 +73,7 @@ and `celestia-devtools` are installed (see
 [Toolchain](#开发工具链--toolchain) below). To use `just dev` (Rust backend +
 Vue3 frontend dev stack), set `E2E_VUE_FRONTEND` in `.env` to the absolute path
 of your local Vue3 frontend project (cloned from
-[kongying-tavern/`map_register_v3`](https://github.com/kongying-tavern/`map_register_v3`)).
+[kongying-tavern/map_register_v3](https://github.com/kongying-tavern/map_register_v3)).
 
 ```bash
 just init          # 初始化开发环境 / initialize the dev environment
@@ -157,15 +157,17 @@ dadian config is served locally from `CDN_DADIAN_CONFIG`
 
 ## 环境变量 / Environment Variables
 
-所有变量均从进程环境或根目录 `.env` 读取（模板见 `.env.example`）。
+服务端直接读取进程环境变量；`just dev`、`scripts/*.py` 与 `docker compose`
+会自动加载根目录 `.env`（模板见 `.env.example`）。
 
-All variables are read from the process environment or the root `.env` file
+The server reads process environment variables directly; `just dev`,
+`scripts/*.py`, and `docker compose` load the root `.env` file automatically
 (template: `.env.example`).
 
 | 变量 / Variable | 必填 / Required | 默认 / Default | 用途与用法 / Purpose & usage |
 | --- | --- | --- | --- |
 | `JWT_SECRET` | **是** / **Yes** | 无 / none | HS256 签名密钥，缺失或弱值（不足 32 字符 / 占位符）直接拒绝启动。生成：`openssl rand -base64 48`。<br>HS256 signing secret; the process refuses to start without it or with a weak value (shorter than 32 characters / a placeholder). Generate with `openssl rand -base64 48`. |
-| `DB_HOST` | 否 / No | `localhost` | PostgreSQL 主机。/ PostgreSQL host. |
+| `DB_HOST` | 否 / No | `127.0.0.1` | PostgreSQL 主机。/ PostgreSQL host. |
 | `DB_PORT` | 否 / No | `5432` | PostgreSQL 端口；非法值启动报错。/ PostgreSQL port; invalid values fail startup. |
 | `DB_USERNAME` | 否 / No | `genshin_map` | 数据库用户名。/ Database username. |
 | `DB_PASSWORD` | 否* / No* | 空 / empty | 数据库密码，可含 `@` `:` 等特殊字符（自动百分号转义）；*生产环境必填。/ Database password; reserved characters (`@`, `:`, …) are percent-encoded automatically. *Required in production. |
@@ -174,7 +176,7 @@ All variables are read from the process environment or the root `.env` file
 | `PORT` | 否 / No | `80` | HTTP 监听端口。/ HTTP listen port. |
 | `APP_ENV` | 否 / No | `dev` | 运行环境标识，写入 `/oauth/token` 登录响应的 `env` 字段（Java active profile 契约；生产部署设 `prod`）。/ Environment identifier emitted as the `env` field of the `/oauth/token` login response (Java active-profile contract; set `prod` in production). |
 | `LOG_DIR` | 否 / No | 未设置 / unset | 设置后日志同时追加写入 `<LOG_DIR>/genshin-cloud.log`（目录不存在时自动创建，stderr 输出保留）。/ When set, logs are also appended to `<LOG_DIR>/genshin-cloud.log` (the directory is created if missing; stderr output stays on). |
-| `REDIS_HOST` | 否 / No | `localhost` | Redis 主机；未配置/不可达时后端降级运行。/ Redis host; the backend degrades gracefully when unreachable. |
+| `REDIS_HOST` | 否 / No | `127.0.0.1` | Redis 主机；未配置/不可达时后端降级运行。/ Redis host; the backend degrades gracefully when unreachable. |
 | `REDIS_PORT` | 否 / No | `6379` | Redis 端口。/ Redis port. |
 | `REDIS_USERNAME` | 否 / No | 空 / empty | Redis 用户名。/ Redis username. |
 | `REDIS_PASSWORD` | 否 / No | 空 / empty | Redis 密码。/ Redis password. |
@@ -198,7 +200,44 @@ All variables are read from the process environment or the root `.env` file
 | `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | 仅本地 / CI / `just dev` + e2e only | 空 / empty | `/oauth/token` 要求 OAuth **客户端**凭据（对照 `oauth_client_details` 表校验，Java Spring OAuth2 契约）。这两个值由 `scripts/init_db.py`（`just dev`）与 `scripts/seed_oauth_client.py` 用来播种匹配的客户端行，并由 `tests/python`、`scripts/e2e` 作为 Basic 头发送；服务端本身不读取它们，只看数据库行。须与前端 `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致；全新库没有客户端行时登录一律 401。/ OAuth **client** credentials for `/oauth/token` (verified against `oauth_client_details`, Java Spring OAuth2 contract). Consumed by the seeding scripts and the test harnesses — never by the server, which only reads the database row. Must match the frontend's `VITE_API_AUTH_*`; on a fresh database without a client row every login answers 401 (see `deploy/README.md`). |
 | `E2E_VUE_FRONTEND` | 仅 `just dev` / `just dev` only | 无 / none | 本地 map_register_v3 前端项目绝对路径。/ Absolute path to the local map_register_v3 frontend project. |
 | `E2E_USERNAME` / `E2E_PASSWORD` | 否 / No | 空 / empty | e2e 已鉴权断言使用的真实账号；未设置时对应测试**显式跳过**。/ A real backend account for authenticated e2e assertions; without it those tests SKIP explicitly. |
-| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 设置后启用需要真实数据库的集成测试。/ Enables the integration tests that need a real database. |
+| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 未设置时真库集成测试跳过；**设置后连不上 Postgres 直接失败**（fail-closed，不再静默算通过）。/ DB-backed integration tests skip when unset; **once set, Postgres connection failures panic** (fail-closed, never silently counted as passed). |
+| `GCS_TEST_REDIS` | 否（仅测试）/ No (tests only) | 未设置 / unset | 设置后 Redis 缺失、不可达或 `PING` 失败直接失败（fail-closed）；未设置时降级并打印提示。/ When set, a missing/unreachable Redis or failed `PING` panics (fail-closed); when unset the test degrades with a notice. |
+
+### 真库集成测试 / Real-DB Integration Tests
+
+- `res_db` 在开启 `GCS_TEST_DB` 时要求 MinIO 可达（缺失同样直接失败），需对照
+  本地全栈 `tests/docker/docker-compose.e2e.yml` 运行；CI 的 `DB integration`
+  job 不提供 MinIO，不跑 `res_db`。
+- CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式设置
+  `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只运行七个测试二进制：
+  `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+  `write_validation`、`oauth_client_db`、`system_contract_db`。
+- **本地并行跑多个工作区时**：每个 runner 必须使用**独占的 `DB_SCHEMA`**
+  （真库测试会删并重建所配置 schema 里的表）**以及独占的 Redis 实例**——
+  后端把 BinaryMD5 档案结果缓存在硬编码的 Redis 1 号库（库号写死在
+  `packages/database/src/lib.rs`，无环境变量可改），键形如
+  `binmd5:result:{epoch}:…`，不同 schema 共用同一个 Redis 会互相读到对方的
+  档案分页，造成假失败或假通过。
+- Windows 上跑真库测试同样需走 IPv4 回环地址（`DB_HOST` / `REDIS_HOST` 缺省
+  已是 `127.0.0.1`；若显式设置请用 `127.0.0.1` 而非 `localhost`）。
+
+- `res_db` requires a reachable MinIO under `GCS_TEST_DB` (failing closed when
+  missing); run it locally against `tests/docker/docker-compose.e2e.yml`. The
+  CI `DB integration` job provisions no MinIO and excludes `res_db`.
+- The CI `DB integration` job sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
+  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs only seven test
+  binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
+  `write_validation`, `oauth_client_db`, and `system_contract_db`.
+- **Running multiple local worktrees in parallel**: every runner needs an
+  **exclusive `DB_SCHEMA`** (the tests drop and recreate tables in the
+  configured schema) **and an exclusive Redis instance** — BinaryMD5 archive
+  results are cached in Redis database `1` (hard-coded in
+  `packages/database/src/lib.rs`, with no env override) under keys shaped
+  `binmd5:result:{epoch}:…`; sharing one Redis across schemas cross-reads
+  archive pages and causes false failures or false passes.
+- On Windows, use the IPv4 loopback address (`DB_HOST` and `REDIS_HOST`
+  already default to `127.0.0.1`; if setting them explicitly, use `127.0.0.1`
+  rather than `localhost`).
 
 ## 工作区结构 / Workspace Layout
 
@@ -206,8 +245,11 @@ All variables are read from the process environment or the root `.env` file
 packages/
   utils/      # 通用工具、数据结构 / shared utilities & data structures
   database/   # 数据库实体与连接 / DB entities & connection
+  migration/  # sea-orm 数据库迁移工具 / sea-orm database migrations
   functions/  # 业务逻辑层 / business logic
   router/     # axum 路由与中间件 / axum routes & middlewares
+tests/
+  rust/       # 单元、契约与真库集成测试 / unit, contract & real-DB tests
 ```
 
 ## 文档 / Documentation

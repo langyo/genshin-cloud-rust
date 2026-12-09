@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
-use chrono::{TimeZone, Utc};
+use chrono::Utc;
 
 use sea_orm::{QueryOrder, QuerySelect, prelude::*};
 
@@ -8,7 +8,6 @@ use _database::DatabaseConnectionMap;
 use _database::models::common::history as history_model;
 use _utils::db_operations::SafeEntityTrait;
 use _utils::{
-    errors::DomainError,
     jwt::AuthInfo,
     models::{
         audit_user_ids, history::HistoryItemVO, history::HistoryListRequest,
@@ -56,31 +55,37 @@ pub(crate) async fn record<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// 毫秒时间戳 → UTC naive 时间。超出 chrono 可表示范围（约 ±26 万年）的值
+/// 报内部错误：Java 同样无法把这种 Timestamp 写进 SQL（Postgres datetime
+/// 溢出 → 500「请求失败」），不做成 400。
+fn history_timestamp_to_naive(ms: i64) -> Result<chrono::NaiveDateTime> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.naive_utc())
+        .ok_or_else(|| anyhow!("createTime filter timestamp out of range: {ms}"))
+}
+
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: HistoryListRequest,
 ) -> Result<CommonResponse<HistoryListResponse>> {
     // Java 网关矩阵把 /api/history/get/** 归 MAP_USER 级：匿名/访客不可读，
-    // 真实登录用户可读（并非 Manager 级）——在函数层挡匿名即对齐该门槛。
+    // 真实登录用户可读（并非 Manager 级）——访客门槛由路由层 `ExtractMapUser`
+    // 按网关形态拒绝（空体 403），这里保留匿名拦截作纵深防御。
     auth.require_non_anonymous()?;
     // 构建安全查询
     let mut query = history_model::Entity::find_safety();
 
-    if let Some(start_ts) = payload.create_time_start {
-        let ndt = Utc
-            .timestamp_opt(start_ts as i64, 0)
-            .single()
-            .ok_or_else(|| DomainError::Business("Invalid start timestamp".into()))?
-            .naive_utc();
+    // Java `HistorySearchDto.createTimeStart/End` 是 `Timestamp`：数字按毫秒
+    //（HistoryService.listPage 的 `.ge` / `.le` 直接用于 SQL 比较）。格式错误
+    // 在反序列化期已按 Jackson 口径拒绝；超出 chrono / Postgres 表示范围的值
+    // 与 Java 一致走执行期错误（internal_error → 「请求失败」500）。
+    if let Some(start) = payload.create_time_start {
+        let ndt = history_timestamp_to_naive(start.0)?;
         query = query.filter(history_model::Column::CreateTime.gte(ndt));
     }
-    if let Some(end_ts) = payload.create_time_end {
-        let ndt = Utc
-            .timestamp_opt(end_ts as i64, 0)
-            .single()
-            .ok_or_else(|| DomainError::Business("Invalid end timestamp".into()))?
-            .naive_utc();
+    if let Some(end) = payload.create_time_end {
+        let ndt = history_timestamp_to_naive(end.0)?;
         query = query.filter(history_model::Column::CreateTime.lte(ndt));
     }
 

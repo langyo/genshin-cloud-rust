@@ -133,19 +133,22 @@ pub async fn do_list(
     }
     // typeIdList 语义（Java listTagType）：null → 根分类（parent_id=-1，不回退
     // 全量）；[-1] → 根分类；[nodeId] → 其子级（parent_id IN）
+    // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
+    // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
+    // 会让同一连接上后到的调用一直失败。
     match payload.type_id_list {
         None => {
-            query = query.filter(tag_type_model::Column::ParentId.eq(-1));
+            query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
         },
         Some(type_list) if !type_list.is_empty() => {
             if type_list.contains(&-1) {
-                query = query.filter(tag_type_model::Column::ParentId.eq(-1));
+                query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
             } else {
                 query = query.filter(tag_type_model::Column::ParentId.is_in(type_list));
             }
         },
         Some(_) => {
-            query = query.filter(tag_type_model::Column::ParentId.eq(-1));
+            query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
         },
     }
 

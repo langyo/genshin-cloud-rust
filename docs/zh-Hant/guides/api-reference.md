@@ -37,7 +37,14 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 | tag_doc | `/tag_doc` | 圖標標籤歸檔導出（單 blob） |
 | res | `/res` | 資源上傳（MinIO，物件鍵 = 客戶端 filePath）與去重探測 `get` |
 
-> `*_doc` 系列對應 Java 側 BinaryMD5 壓縮歸檔導出能力。
+> `*_doc` 系列對應 Java 側 BinaryMD5 壓縮歸檔匯出能力。比對兩端檔案時需注意：
+> BETA（`hidden_flag = 2`）分組會作為獨立分頁匯出給有權限的角色（Java 因
+> `CacheSplitterEnum` 列舉名缺口靜默丟棄了該組）；點位分頁按點位 id 升序、
+> 每個點位的 `itemList` 按 itemId 升序，且不含無有效物品關聯的點位；物品分頁的
+> `typeIdList` 按 typeId 升序、`count` 只累加可被本組 flag 覆蓋的桶；圖示單
+> blob 輸出 Java `IconVo` 完整的 11 個欄位（含 `tag`，不再輸出遺留 `name`）；
+> 連線圖以確定且全域唯一的 `c1`、`c2`… 命名關係 id，確保同資料匯出同 MD5。
+> 檔案 MD5 僅在同一實作內穩定，不得跨後端重用為快取鍵。
 
 ## 評分
 
@@ -102,9 +109,40 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   地區），不複製 Java 的 500。
 - `POST /api/area/get/{id}`：帶同樣的 `users` 字典。
 - `POST /api/area/update`：請求體未攜帶的欄位保持庫中原值（Java
-  `BeanUtils.copyNotNull`）；`version` 可選。
+  `BeanUtils.copyNotNull`）；`version` 可選——攜帶但已過期時返回 `data:false`
+  且不寫庫（Java `AreaService.updateArea` 的 `updateById == 1`），未攜帶時
+  按庫內當前版本做樂觀鎖條件更新；`id` 缺省或不存在返回業務錯誤 `地区不存在`。
 - `PUT /api/area/add`：把公共物品（`item_area_public`）複製進新地區
   （Java `createArea`）。
+- `DELETE /api/area/{id}`：在單一事務內遞迴軟刪子樹地區、其下物品（按物品
+  id 刪——Java `deleteMarkerAndItemInArea` 誤把 `areaIdList` 傳給
+  `deleteBatchIds`）、點位關聯、獨佔點位並重算父級 `isFinal`（Java
+  `@Transactional`）。
+- `PUT /api/icon/add`：按 Java `IconService.createIcon` 校驗標籤——不做
+  trim、空白報 `图标标签不能为空`，查重含已軟刪列且文案為
+  `图标标签 [x]已存在`（無空格）；`urlVariants` 缺省落 `{}`。
+- `POST /api/icon/update`：局部更新（Java `IconService.updateIcon`）——未
+  攜帶或 `null` 的 `url` / `description` / `typeIdList` 保持庫中原值，空白
+  標籤報 `图标标签不能为空`，查重只看其它未刪除圖示且文案為
+  `图标标签 [x] 已存在`（有空格）；攜帶過期客戶端 `version` 返回
+  `data:false` 且不動圖示列與分類關聯；`id` 缺省或不存在報業務錯誤
+  `Icon not found`。
+- `POST /api/item/update/{editSame}`：局部更新，返回受影響的 `List<Long>`
+  （`allItemIds`，前端經 `listItemById({ data: ids })` 消費）。`editSame`
+  嚴格按 `== 1` 判定（`editSame = 2` 只改自身）；`itemIds` 為自身與按新
+  name 命中的未刪除同名物品按出現順序去重；`typeIdList` 缺省或 `null` 時
+  保持現有關聯（Java 拋 NPE）；不存在的 id 保留在返回值裏但不寫庫；
+  `defaultCount` 提交即更新（Java 的 update 語句漏了該欄位）。
+- `POST /api/item_type/update` / `POST /api/icon_type/update`：業務欄位全部
+  可空，缺省或 `null` 保持庫中原值；攜帶過期 `version` 拒寫並返回業務錯誤
+  `数据已更新，请刷新后重试`（HTTP 200 + `errorStatus: 500`，Java 靜默不寫
+  卻返回 `data:true`）；未提交 `parentId` 時不動原父級與新舊父級的
+  `isFinal`。`PUT /api/item_type/add` 新建節點恆為末端（Java
+  `withIsFinal(true)`）；`POST /api/item_type/move/-1` 可把子分類提升為根
+  分類。
+- `DELETE /api/item_common/delete/{itemId}`：僅當軟刪到一條未刪除關聯列
+  （`rows_affected == 1`，Java `ItemCommonService.deleteCommonItem`）時返回
+  `data:true`，重複刪除或不存在返回 `data:false`。
 - `PUT /api/marker/single`：`markerCreatorId` 恆為調用者（Java 2026-08-13
   修復）。`POST /api/marker/single`：未攜帶的 `markerTitle` / `position` /
   `hiddenFlag` / `picture` / `pictureCreatorId` 保持原值；`itemList` 缺省或為
@@ -139,8 +177,56 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   一律簽發 Java 格式的簽名碼，`code` 只有剛好屬於被編輯的 `(code, username)`
   行時才保留；`roleId` 缺省落 VISITOR、`remark` 缺省落空字串、`accessPolicy`
   缺省落空列表；`DELETE /system/invitation/{id}` 冪等（恆 `data:true`）。
+- `PUT /api/notice/add` / `POST /api/notice/update`：`channel` 缺省、null
+  或為空列表均返回 Java 業務錯誤 `公告频道不能为空`（HTTP 200，不是 400）；
+  `add` 缺 `title` 寫空字串（Java 寫 NULL 後排序 NPE）。`POST /api/notice/update`
+  為局部更新——缺省或 `null` 的 `title` / `content` / `sortIndex` 保持原值，
+  `validTimeStart` / `validTimeEnd` 始終顯式寫入（缺省或傳 `null` 均清空，
+  對齊 Java 的 `.set`；非空值解析失敗回落為 `now`），`updaterId` 寫當前
+  操作者（Java `Notice.updaterId` 的 `fill = INSERT_UPDATE`）；更新或刪除
+  不存在的公告返回 `data:false` 而非報錯（Java `1 == mapper 結果`）。列表的
+  `transformer` 為自由字串，未知取值忽略（對齊 Java
+  `HtmlTransformerEnum.find` 未命中；`"Unity"` 轉換未實裝，原樣返回內容）；
+  列表的 `createTime` 恆為 `null`（Java `NoticeDto` 無此欄位）。請求裏的
+  `version` 與庫中版本不同時返回 `data:false` 且不寫庫（Java
+  `OptimisticLockerInnerInterceptor`）；不帶 `version` 不比較。
+- `POST /api/history/get/list`：`createTimeStart` / `createTimeEnd` 按 Java
+  `java.sql.Timestamp` 解析——整數按毫秒（接受全數字字串），其餘字串按
+  ISO-8601；JSON 浮點數、帶小數點或指數的數字字串、超出 int64 的數字
+  返回 400（與 Jackson 一致）；超出可表示範圍走內部錯誤（同 Java SQL
+  datetime 溢位 → 500
+  `请求失败`）。
+- 使用者存檔（`/system/archive/*`）對齊 Java `SysUserArchiveService` 文案：
+  `last/{slot}` 與 `history/{slot}` 槽位不存在均報 `存档不存在`；
+  `PUT /system/archive/{slot}/{name}` 槽位已存在報
+  `槽位下标冲突，请重新选择下标`（`createSlotAndSaveArchive`，不再覆蓋）；
+  `rename` / `delete` 保持 `槽位不存在`；`POST /system/archive/save/{slot}`
+  對不存在槽位會建立（Java NPE）；`restore` 對缺失槽位報
+  `存档为空，无历史存档`（Java NPE）。
+- `POST /system/action_log/list`：`extraData` 按任意 JSON 物件原樣回顯
+  （Java `SysActionLog.extraData` 為 `Map<String, Object>`），共用庫中 Java
+  閘道寫入的 `DSP_ISSUE` 列（`{"sign","exp","traceTag"}`）不再導致整頁報錯。
+- `GET /system/user/info/{id}`：非本人且角色低於 MAP_MANAGER 返回業務錯誤
+  `权限不足，无法查看其他用户信息`（HTTP 200 + `errorStatus: 500`，不觸發
+  前端登出；Java `SysUserController.getUserInfo`）；不存在報 `用户不存在`；
+  通過校驗返回完整 12 欄位 `SysUserVo`。
+- `POST /system/user/update` 改他人資料返回業務錯誤
+  `权限不足，无法更新其他用户信息`；`POST /system/user/update_password`
+  改他人密碼返回 `无法更改其他用户的密码！` 且無管理員例外（管理員改密走
+  `update_password_by_admin`）。目標用戶不存在時 `update`、
+  `update_password` 與 `update_password_by_admin` 均報 `用户不存在`；舊密碼
+  錯誤按業務錯誤報 `密码错误`（Java `SysUserDao.getUserNotNull` /
+  `SysUserService.updatePassword`）。
+- `POST /system/user/info/userList` 收緊為僅 MAP_MANAGER 及以上可調（Java
+  閘道對任意登入使用者開放）；排序鍵新增 `updateTime+` / `updateTime-`（Java
+  `SysUserDao.searchPage`）。
 - `POST /api/score/data` 與 `POST /api/score/generate`：查詢範圍對齊到 +08:00
-  日曆日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。
+  日曆日（首日 00:00:00 至末日 23:59:59，Java `calculateSpan`）。僅當
+  `scope == "PUNCTUATE"` 時執行生成或查詢——其它 scope 生成不寫庫直接返回
+  `ok`、查詢返回空陣列（Java `ScoreGenerateService` / `ScoreDataService`）。
+  `data` 每列附帶 6 欄位 `user` 物件（`username` / `nickname` / `qq` /
+  `phone` / `logo` / `remark`，均可空），包含已軟刪使用者（Java
+  `selectUserWithDelete`），使用者不存在時 6 欄位全為 `null`。
 
 ## HTTP 框架層約定
 
@@ -349,6 +435,19 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 
 > 與 Java 的有意差異：Java 網關對受保護路徑上的 `Basic` 頭直接放行
 > （`TokenConvertFilter` 的 `token.contains("Basic")`）；本倉庫一律要求有效 Bearer。
+
+角色門檻對齊 Java 閘道 `SecurityFilter` 的 sort 比較（角色數值越小權限越高）與
+**線上 Nacos** `authorities-filter` 設定：
+
+- **MAP_USER 及以上（`ExtractMapUser`，角色 ≤ 4）**：`/system/role/list`、
+  `/system/user/info/**`、`/system/user/update`、
+  `/system/user/update_password`、`/system/archive/**`、`/api/history/get/**`。
+  VISITOR（角色 5）與匿名 `client_credentials` 權杖均返回空體 403；因前端對
+  任何 401/403 都會登出，角色 5 的登入使用者存取這些路徑會被登出（與 Java 一致）。
+- **MAP_MANAGER 及以上（`ExtractManager`，角色 ≤ 1）**：基礎資料寫操作、公告
+  增刪改（按線上 Nacos 設定放行；倉庫內 Java `bootstrap.yml` 漂移且漏了
+  `/api/notice/**`）以及 `POST /system/user/info/userList`（相對 Java 閘道的
+  任意登入使用者放行做了更安全的有意收緊）。
 
 ### `/oauth/token` 的客戶端鑑權
 

@@ -220,6 +220,15 @@ pub async fn do_update(
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
 
+    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
+    // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
+    // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Ok(CommonResponse::new(Ok(false)));
+    }
+
     // Java `updateArea` 是 `@Transactional`：新旧父级的末端标志、本地区行（含
     // 乐观锁拒绝）要么一起生效、要么一起回滚，不能出现「父级标志已改、地区没挪」。
     let txn = db.begin().await?;
@@ -236,8 +245,11 @@ pub async fn do_update(
     }
 
     let mut am: area_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
     am.name = Set(name);
     am.code = Set(Some(code));
     am.content = Set(Some(content));
@@ -260,7 +272,21 @@ pub async fn do_update(
         am.special_flag = Set(special_flag);
     }
 
-    area_model::Entity::update_safety_strict(am, &txn).await?;
+    match area_model::Entity::update_safety(am)?
+        .exec_without_returning(&txn)
+        .await
+    {
+        Ok(_) => {},
+        // 并发窗口下客户端 version 过期：事务随函数返回自动回滚（含父级 is_final），
+        // 返回 data:false 对齐 Java `areaMapper.updateById(area) == 1`。
+        Err(sea_orm::DbErr::RecordNotUpdated) if payload.version.is_some() => {
+            return Ok(CommonResponse::new(Ok(false)));
+        },
+        Err(sea_orm::DbErr::RecordNotUpdated) => {
+            return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+        },
+        Err(err) => return Err(err.into()),
+    }
     txn.commit().await?;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -435,51 +461,70 @@ pub async fn do_get(
     Ok(CommonResponse::new(Ok(vo)).with_users(users))
 }
 
-// 删除（软删除，递归子树并级联物品/点位，Java deleteArea 同语义）
+// 删除（软删除，递归子树并级联物品/点位，Java AreaService.deleteArea:210-233 同语义）
 pub async fn do_delete(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     area_id: i64,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    let db = &db.pg_conn;
+    let pg = &db.pg_conn;
     let item = area_model::Entity::find_safety_by_id(area_id)
-        .one(db)
+        .one(pg)
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     let parent_area_id = item.parent_id;
 
-    // 逐层删除子树：先删本层地区与其中物品/点位，再找下一层子地区。
+    // Java `AreaService.deleteArea` 标注 `@Transactional`：子树地区、其下物品、
+    // 点位关联、独占点位以及父级 is_final 重算必须在同一事务内一起提交或回滚，
+    // 中途失败不可留下删了一半的状态。
+    let txn = pg.begin().await?;
+    let now = chrono::Utc::now().naive_utc();
+    // 逐层删除子树（visited 防脏数据父子环死循环）：先软删本层地区与其中物品/点位，
+    // 再找下一层未删除子地区。
+    let mut visited: HashSet<i64> = HashSet::new();
+    visited.insert(area_id);
     let mut now_ids: Vec<i64> = vec![area_id];
     while !now_ids.is_empty() {
         // 软删本层地区
         area_model::Entity::update_many()
             .col_expr(area_model::Column::DelFlag, Expr::value(true))
+            .col_expr(
+                area_model::Column::UpdaterId,
+                Expr::value(Some(auth.info.id)),
+            )
+            .col_expr(area_model::Column::UpdateTime, Expr::value(Some(now)))
+            .filter(area_model::Column::DelFlag.eq(false))
             .filter(area_model::Column::Id.is_in(&now_ids))
-            .exec(db)
+            .exec(&txn)
             .await?;
-        delete_marker_and_item_in_area(db, &now_ids).await?;
-        // 下一层：刚被软删地区的子级（del_flag 过滤由 find_safety 施加，
-        // 因此必须在软删前把子级查出来——改为先查后删的顺序见下）。
-        now_ids = area_model::Entity::find_safety()
+        delete_marker_and_item_in_area(&txn, auth.info.id, now, &now_ids).await?;
+        let next_ids: Vec<i64> = area_model::Entity::find_safety()
             .filter(area_model::Column::ParentId.is_in(&now_ids))
             .select_only()
             .column(area_model::Column::Id)
             .into_tuple::<i64>()
-            .all(db)
+            .all(&txn)
             .await?;
+        now_ids = next_ids
+            .into_iter()
+            .filter(|id| visited.insert(*id))
+            .collect();
     }
 
     // Java deleteArea 收尾：重算父级 isFinal（无剩余子级 → 叶子）
-    recalc_is_final(db, parent_area_id).await?;
+    recalc_is_final(&txn, parent_area_id).await?;
+    txn.commit().await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
 /// Java deleteMarkerAndItemInArea 同语义：删除地区内的物品，以及只关联到
 /// 这些物品的点位（仍关联其他地区物品的点位保留）。与 Java 不同的是删除
 /// 物品时按 itemIdList（Java 原样复刻会把 areaIdList 当 itemIdList 用）。
-async fn delete_marker_and_item_in_area(
-    db: &sea_orm::DatabaseConnection,
+async fn delete_marker_and_item_in_area<C: sea_orm::ConnectionTrait + Send + Sync>(
+    db: &C,
+    operator_id: i64,
+    now: chrono::NaiveDateTime,
     area_ids: &[i64],
 ) -> Result<()> {
     let item_ids: Vec<i64> = item_model::Entity::find_safety()
@@ -492,9 +537,15 @@ async fn delete_marker_and_item_in_area(
     if item_ids.is_empty() {
         return Ok(());
     }
-    // 软删物品（连同其类型关联）
+    // 软删物品
     item_model::Entity::update_many()
         .col_expr(item_model::Column::DelFlag, Expr::value(true))
+        .col_expr(
+            item_model::Column::UpdaterId,
+            Expr::value(Some(operator_id)),
+        )
+        .col_expr(item_model::Column::UpdateTime, Expr::value(Some(now)))
+        .filter(item_model::Column::DelFlag.eq(false))
         .filter(item_model::Column::Id.is_in(&item_ids))
         .exec(db)
         .await?;
@@ -513,6 +564,9 @@ async fn delete_marker_and_item_in_area(
     // 删除这些物品的点位-物品关联
     mil_model::Entity::update_many()
         .col_expr(mil_model::Column::DelFlag, Expr::value(true))
+        .col_expr(mil_model::Column::UpdaterId, Expr::value(Some(operator_id)))
+        .col_expr(mil_model::Column::UpdateTime, Expr::value(Some(now)))
+        .filter(mil_model::Column::DelFlag.eq(false))
         .filter(mil_model::Column::ItemId.is_in(&item_ids))
         .exec(db)
         .await?;
@@ -533,6 +587,12 @@ async fn delete_marker_and_item_in_area(
     if !to_delete.is_empty() {
         marker_model::Entity::update_many()
             .col_expr(marker_model::Column::DelFlag, Expr::value(true))
+            .col_expr(
+                marker_model::Column::UpdaterId,
+                Expr::value(Some(operator_id)),
+            )
+            .col_expr(marker_model::Column::UpdateTime, Expr::value(Some(now)))
+            .filter(marker_model::Column::DelFlag.eq(false))
             .filter(marker_model::Column::Id.is_in(&to_delete))
             .exec(db)
             .await?;

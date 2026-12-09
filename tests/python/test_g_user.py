@@ -32,7 +32,9 @@ check("user VO roleId numeric", isinstance((pr.get("data") or {}).get("roleId"),
 
 st, pr = call("GET", f"/system/user/info/{UID_BETA}", token=user_t)
 d = pr.get("data") or {}
-check("USER reading others -> public fields only", st == 200 and d.get("qq") is None and d.get("phone") is None and not d.get("accessPolicy"), str(d)[:150])
+# Java SysUserController.getUserInfo (:64-65): another user's info below
+# MAP_MANAGER is a business error (HTTP 200 + errorStatus 500), not a masked VO.
+check("USER reading others -> business error", st == 200 and isinstance(pr, dict) and pr.get("error") is True and pr.get("message") == "权限不足，无法查看其他用户信息", str(pr)[:150])
 st, pr = call("GET", f"/system/user/info/{UID_USER}", token=user_t)
 check("USER reads self", st == 200 and isinstance(pr.get("data"), dict), f"st={st}")
 
@@ -100,7 +102,9 @@ check("duplicate save idempotent", isinstance(pr, dict) and pr.get("data") is Fa
 # cross-user isolation
 st, pr = call("GET", "/system/archive/last/0", token=user2)
 got2 = (pr.get("data") or {}) if isinstance(pr.get("data"), dict) else {}
-check("archive isolated across users", not got2.get("data"), str(got2)[:100])
+# Java SysUserArchiveService.getLastArchive (:48-55): another user's slot reads
+# as a business error (HTTP 200 + errorStatus 500), never as someone else's data.
+check("archive isolated across users", st == 200 and isinstance(pr, dict) and pr.get("error") is True and pr.get("message") == "存档不存在", str(pr)[:100])
 st, pr = call("DELETE", "/system/archive/slot/0", token=user_t)
 check("archive delete slot", st == 200, f"st={st}")
 

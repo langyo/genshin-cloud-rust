@@ -46,7 +46,7 @@ def load_dotenv() -> None:
 def main() -> int:
     load_dotenv()
 
-    host = os.environ.get("DB_HOST", "localhost")
+    host = os.environ.get("DB_HOST", "127.0.0.1")
     port = os.environ.get("DB_PORT", "5432")
     user = os.environ.get("DB_USERNAME", "genshin_map")
     database = os.environ.get("DB_DATABASE", "genshin_map")

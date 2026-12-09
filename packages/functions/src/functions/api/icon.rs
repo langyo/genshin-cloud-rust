@@ -35,13 +35,13 @@ pub async fn do_add(
     auth.require_non_anonymous()?;
     let now = Utc::now().naive_utc();
 
-    // Java createIcon：标签不能为空，且同标签不可重复（唯一性在业务层，
-    // 库表无唯一索引——与线上 Java 行为一致）。
-    let tag = payload.tag.trim().to_string();
-    if tag.is_empty() {
+    // Java IconService.createIcon:195-202：标签不能空白（StrUtil.blankToDefault +
+    // StrUtil.isBlank，不裁剪非空白标签），且查重含软删行（iconMapper.getIcon(tagName, true)）。
+    let tag = payload.tag.unwrap_or_default();
+    if tag.trim().is_empty() {
         return Err(DomainError::Business("图标标签不能为空".into()).into());
     }
-    if icon_model::Entity::find_safety()
+    if icon_model::Entity::find()
         .filter(icon_model::Column::Tag.eq(tag.clone()))
         .one(&db.pg_conn)
         .await?
@@ -49,6 +49,11 @@ pub async fn do_add(
     {
         return Err(DomainError::Business(format!("图标标签 [{tag}]已存在")).into());
     }
+
+    // Java IconService.createIcon:207-208：JsonUtils.merge(new HashMap<>(), urlVariants)
+    // 缺省 / null 落 `{}`，且剔除新 map 中值为 null 的键。
+    let empty_obj = serde_json::json!({});
+    let url_variants = merge_url_variants(Some(&empty_obj), payload.url_variants.as_ref());
 
     let active = icon_model::ActiveModel {
         version: Set(1),
@@ -62,8 +67,8 @@ pub async fn do_add(
 
         tag: Set(tag),
         description: Set(payload.description.unwrap_or_default()),
-        url: Set(payload.url),
-        url_variants: Set(payload.url_variants),
+        url: Set(payload.url.unwrap_or_default()),
+        url_variants: Set(url_variants),
     };
 
     // Java `createIcon` 是 `@Transactional`：图标行与其分类关联要么一起落库，要么
@@ -326,24 +331,61 @@ pub async fn do_delete(
     Ok(CommonResponse::new(Ok(true)))
 }
 
-// 更新图标
+// 更新图标（Java IconService.updateIcon:128-183）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: IconUpdateRequest,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    let item = icon_model::Entity::find_safety_by_id(payload.id)
+    // Java IconService.updateIcon:130-137：标签不能空白（不 trim），且不能与其它
+    // 未删除图标重名（getIcon(tagName, false)；注意文案 `]` 与 `已存在` 间有空格）。
+    let tag = payload.base.tag.unwrap_or_default();
+    if tag.trim().is_empty() {
+        return Err(DomainError::Business("图标标签不能为空".into()).into());
+    }
+    let mut dup_query =
+        icon_model::Entity::find_safety().filter(icon_model::Column::Tag.eq(tag.clone()));
+    if let Some(id) = payload.id {
+        dup_query = dup_query.filter(icon_model::Column::Id.ne(id));
+    }
+    if dup_query.one(&db.pg_conn).await?.is_some() {
+        return Err(DomainError::Business(format!("图标标签 [{tag}] 已存在")).into());
+    }
+
+    let Some(id) = payload.id else {
+        return Err(DomainError::Business("Icon not found".into()).into());
+    };
+    let item = icon_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
     let item = item.ok_or_else(|| DomainError::Business("Icon not found".into()))?;
+
+    // 乐观锁（Java IconService.updateIcon:178-182 + @Version）：
+    // 携带 version 时按客户端版本条件更新，过期返回 data:false 且不写库；
+    // 缺省时沿用库内当前版本并严格检查（避免并发丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Ok(CommonResponse::new(Ok(false)));
+    }
+
     let old_url_variants = item.url_variants.clone();
     let mut am: icon_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
-    am.tag = Set(payload.base.tag.clone());
-    am.url = Set(payload.base.url.clone());
-    am.description = Set(payload.base.description.clone().unwrap_or_default());
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
+    am.tag = Set(tag);
+    // Java `iconMapper.update(entity, wrapper)` 默认 FieldStrategy.NOT_NULL：
+    // 请求里缺省 / null 的 url 与 description 保持库中原值。
+    if let Some(url) = payload.base.url {
+        am.url = Set(url);
+    }
+    if let Some(description) = payload.base.description {
+        am.description = Set(description);
+    }
     // Java JsonUtils.merge：urlVariants 按 map 合并——新值为 null 的键删除，
     // 其余覆盖；未提交该字段则保持原值（不是整体替换）。
     am.url_variants = Set(merge_url_variants(
@@ -353,11 +395,24 @@ pub async fn do_update(
     // Java `updateIcon` 也是 `@Transactional`：图标行与分类关联的替换一起回滚
     // （类型 ID 不存在时不能留下「图标已改、关联清空一半」的中间态）。
     let txn = db.pg_conn.begin().await?;
-    icon_model::Entity::update_safety_strict(am, &txn).await?;
+    match icon_model::Entity::update_safety(am)?
+        .exec_without_returning(&txn)
+        .await
+    {
+        Ok(_) => {},
+        // 并发窗口下客户端 version 过期：事务自动回滚并返回 data:false（Java == 1）。
+        Err(sea_orm::DbErr::RecordNotUpdated) if payload.version.is_some() => {
+            return Ok(CommonResponse::new(Ok(false)));
+        },
+        Err(sea_orm::DbErr::RecordNotUpdated) => {
+            return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+        },
+        Err(err) => return Err(err.into()),
+    }
     // 类型关联（Java updateIcon）：typeIdList 缺省不改动（避免误清空），
     // 提供时按 replace 语义重建。
     if let Some(type_ids) = payload.base.type_id_list.clone() {
-        write_icon_type_links(&txn, auth.info.id, payload.id, &type_ids).await?;
+        write_icon_type_links(&txn, auth.info.id, id, &type_ids).await?;
     }
     txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;

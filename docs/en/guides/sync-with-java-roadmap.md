@@ -53,12 +53,18 @@ current status.
 ## Current state
 
 - All seven batches are landed end-to-end (entity → DTO → business → route →
-
-test). Business assertions live in `tests/rust/tests/api_db_test.rs`
-(live DB, CI `DB integration` job): area CRUD, `item_doc` BinaryMD5, marker
-tweak, OAuth policy/device/QQ login, JWKS, cache stability and refresh.
-(The punctuate audit is deprecated — its routes and models were removed;
-the `marker_punctuate` staging table remains part of the schema.)
+  test). Real-DB business assertions live across `api_db_test.rs`,
+  `write_validation_test.rs`, `write_integrity_db_test.rs`,
+  `redis_cache_db_test.rs`, `user_db_test.rs`, `oauth_client_db_test.rs`, and
+  `system_contract_db_test.rs`
+  (run in the CI `DB integration` job with `GCS_TEST_DB=1 GCS_TEST_REDIS=1`,
+  failing closed on Postgres or Redis connection errors), plus `res_db_test.rs`
+  (local compose stack with MinIO): area CRUD and transactional cascade delete,
+  write-path partial updates / validation / optimistic locking, `item_doc` /
+  `marker_doc` / `icon_doc` / `marker_link` graph / `score`, `item_common`
+  delete, OAuth client / policy / device / QQ login, JWKS, and cache stability
+  and refresh. (The punctuate audit is deprecated — its routes and models were
+  removed; the `marker_punctuate` staging table remains part of the schema.)
 
 - The `SafeEntityTrait` + `impl_safe_operation!` macros are stable; new
 
@@ -282,8 +288,10 @@ is a deliberate difference on the parity scenario
 `invariant.icon.dangling-ref` and the corresponding `cross-entity.test.ts`
 case and needs a waiver on the frontend side.
 
-Follow-ups still open after this wave: area update ignores the client
-`version` (Java answers `data:false` on a stale version).
+~~Follow-up still open after this wave: area update ignores the client
+`version`~~ — closed 2026-12-09: `POST /api/area/update` now enforces the
+client `version` and answers `data:false` on a stale one (see the
+2026-12-09 wave below).
 
 ### Further deliberate deviations confirmed by the 2026-12-02 full replay
 
@@ -347,18 +355,44 @@ either of them:
   nor desirable. The frontend `ArchiveSelector` reads
   `itemList[0].itemId` to pick the archive thumbnail area, and that value is
   already unstable on the Java side -- a baseline defect.
-- **The Java archive caches are snapshots taken at process start.** Java keeps
-  every page in Caffeine and only rebuilds on the explicit refresh endpoint.
-  Measured: Java `item_doc` serves 3,845 items across 2 pages while the live
-  table holds 4,115 -- the missing 270 were written after the 2026-12-02 start.
-  Rust rebuilds from whatever the table holds (4,115 items / 3 pages here), so
-  **page counts and item counts may legitimately differ at any instant**. Any
-  archive comparison has to align both sides to the same data snapshot first.
+- **Java's `item_doc` / `marker_doc` archives silently drop the BETA group.**
+  Java splits each `hidden_flag` group into pages through
+  `CacheSplitterEnum.findSplitter(hiddenFlag)`, which matches splitters by
+  **enum name**: `HiddenFlagEnum` has `NORMAL/INVISIBLE/BETA/EASTER_EGG` while
+  `CacheSplitterEnum` only declares `NORMAL/INVISIBLE/TEST/EASTER_EGG`
+  (`ItemCacheSplitter.splitTest` / `MarkerCacheSplitter.splitTest` correspond
+  to flag 2 by position, never by name). `refreshItemBinaryList` /
+  `refreshMarkerBinaryList` skip a group when `findSplitter` returns null, so
+  the BETA pages are never written into Caffeine and never appear in the md5
+  list — measured on identical data, Java `item_doc` serves 3,845 items while
+  the live table holds 4,115 and the 270-item BETA group is missing.
+  Rust keys its pages by flag id and exports the BETA page (visibility is
+  filtered by the caller's role: only ADMIN and MAP_BETA see it, matching the
+  audience Java's `RoleEnum.userDataLevel` design intends), so **page counts
+  and item counts legitimately differ**. This is a Java-side defect left
+  unfixed; archive comparisons still have to align both sides to the same data
+  snapshot first. (An earlier revision of this document misattributed the gap
+  to "Java caches being a process-start snapshot" — wrong: a stale Caffeine
+  cache would also shrink the count, but the missing group is the
+  splitter-name gap, verified in Java source 2026-12-09.)
 - **Archive page MD5 must not be reused across implementations.** Field order
-  now follows fastjson2's alphabetical output, but Java's `ItemVo.createTime`
-  and `updateTime` are `String` (with the occasional numeric legacy row) and
-  the GZIP implementation and level differ as well. A Rust MD5 is only stable
-  within Rust; clients must not share an archive cache key across backends.
+  now follows fastjson2's alphabetical output, but the byte streams still
+  differ in three known ways:
+
+  - **Null handling is different.** Java serializes every archive through
+    `JSON.toJSONString(..., JsonUtils.defaultWriteFeatures)` whose feature set
+    has no `WriteNulls`, so a null field's key is **omitted from the JSON
+    entirely**; Rust's `serialize_compress_md5` (serde) emits the key with an
+    explicit `null`. For a JS consumer the only visible difference is in
+    destructuring defaults: `undefined` (Java) takes the default, `null`
+    (Rust) does not. Rust currently keeps the explicit-null shape; it is a
+    known difference, not parity.
+  - Java's `ItemVo.createTime` / `updateTime` are `String` (with the occasional
+    numeric legacy row).
+  - The GZIP implementation and compression level differ as well.
+
+  A Rust MD5 is only stable within Rust; clients must not share an archive
+  cache key across backends.
 
 > The 2026-12-08 fix collapsed `marker_doc` visibility onto the same
 > `valid_marker_ids_query` the JSON endpoints use (adding the
@@ -515,7 +549,7 @@ have since been closed.)
   trailing-edge 30 s debounce (matching Java `DebounceExecutor`). Marker create
   no longer emits `MarkerLinkageBinaryPurged`; the `IconTagBinaryPurged` event
   (unknown to both Java and the frontend) is gone — `DELETE /api/cache/iconTag`
-  (an alias of the `icon` cache) and this repository's legacy tag / tag_type
+  (an alias of the `icon` cache) and this repository's legacy tag / `tag_type`
   write endpoints now emit `IconBinaryPurged` instead; the `/api/cache/*`
   purge broadcasts go through the same debounce (Java's `CacheController`
   reaches them through `CacheService` too).
@@ -554,6 +588,294 @@ have since been closed.)
 - **`GET /api/res/get` & `PUT /api/res/upload/image`**: both now return
   `ResourceUploadVo`; unresolved or missing paths return
   `{"filePath": "", "fileUrl": ""}` instead of `{}`.
+
+## 2026-12-09 write-path, archive and scoring wave (fix wave one)
+
+Contract fixes verified endpoint by endpoint against the Java source, plus the
+deliberate deviations where Java's own behaviour is broken. Every entry states
+the endpoint, what Java does (class + method), what Rust does, and why.
+
+### Write paths (area / icon / icon_type / item_type / item / item_common)
+
+- **Optimistic-lock policy** (`area/update`, `icon/update`, `item_type/update`,
+  `icon_type/update`): when the request carries `version`, the update is
+  conditional on that client version — a stale `area/update` / `icon/update`
+  answers `data:false` and writes nothing (Java `AreaService.updateArea` /
+  `IconService.updateIcon`, `updateById(...) == 1`). When `version` is
+  **absent**, Rust conditions on the version currently stored in the database
+  and increments it (Java's `OptimisticLockerInnerInterceptor` skips both the
+  check and the increment while the entity's version is null — only
+  `icon/update` can hit that fresh-entity case; the other endpoints read the
+  row first and `copyNotNull` keeps the stored version, so they already
+  condition on it). Reason: concurrent writes must not silently drop each
+  other.
+- **`item_type/update` / `icon_type/update` with a stale `version`**: Java
+  `ItemTypeService.updateItemType` / `IconTypeService.updateIconType` ignore
+  the `updateById` affected-row count — nothing is written yet the answer is
+  `data:true`. Rust refuses the write and returns the business error
+  「数据已更新，请刷新后重试」 (HTTP 200 + `errorStatus: 500`; not 403 — the
+  frontend logs out on any 401/403).
+- **`item_type/update` / `icon_type/update` without a submitted `parentId`**:
+  Java's `!Objects.equals(entity.getParentId(), dto.getParentId())` treats
+  "absent" as a change and wrongly marks the original parent a leaf
+  (`recalculate*IsFinal(parentId, true)`); Rust only relinks the old and new
+  parents' `isFinal` when an explicitly different `parentId` was submitted.
+- **`item/update/{editSame}`** (Java `ItemService.updateItem`):
+  - `typeIdList` absent or `null`: Java's `new HashSet<>(null)` throws NPE →
+    500; Rust keeps the existing links untouched.
+  - `editSame == 1` where the item itself already matches the same-name set:
+    Java's `itemIds` is not deduplicated — the answer repeats `[id, id, …]`,
+    history rows and `item_type_link` inserts are written twice; Rust dedups
+    in first-appearance order.
+  - an `id` that does not exist in the database: Java does not error
+    (`selectList` misses → skip) but still includes the id in the answer; Rust
+    behaves the same (the answer keeps the id) while only writing type links
+    for items that really exist.
+  - `defaultCount`: Java `updateItem`'s `.set(...)` list omits the field, so
+    editing it never takes effect; Rust updates it when submitted.
+  - Rust's `itemIds` is exactly `[own id] + not-deleted same-name items looked
+    up by the request's new name`, and the route compares `editSame` strictly
+    to `1` (Java is `editSame.equals(1)`, so `editSame = 2` edits only the
+    item itself). The response is a `List<Long>` of `allItemIds` (same as Java
+    and the frontend's `listItemById({ data: ids })`).
+- **`icon/update` with a stale version**: Java rewrites `icon_type_link` first
+  and only then discovers the version mismatch and returns `false` — and a
+  `false` return does not roll the `@Transactional` back, so the category
+  links stay rewritten; Rust compares the version first and, on a stale one,
+  touches neither the icon row nor the links, answering `data:false`.
+- **`area/update` / `icon/update` with a missing or unknown `id`**: Java's
+  `selectOne` returns null and the code NPEs → 500; Rust returns the business
+  errors 「地区不存在」 / `Icon not found`.
+- **`DELETE /api/area/{id}` cascade**: Java's `deleteMarkerAndItemInArea`
+  passes `areaIdList` to `deleteBatchIds` (deleting area ids as if they were
+  item ids); Rust soft-deletes by item id, and the whole cascade (subtree
+  areas, items, marker-item links, exclusive markers, parent `isFinal`
+  recalculation) commits in a single transaction (Java `deleteArea` is
+  `@Transactional`; Rust previously had no transaction).
+- **`item_type/add`** always creates the node as a leaf (Java
+  `addItemType.withIsFinal(true)`); **`item_type/move/-1`** promotes a child
+  type to root (Java `moveItemType` does not require the target to exist).
+- **Icon tag validation (alignment fix, not a deviation)**: `icon/add` does
+  not trim the tag, blanks answer 「图标标签不能为空」, duplicate detection
+  includes soft-deleted rows (Java `getIcon(tagName, true)`) and the message
+  is 「图标标签 [x]已存在」 (no space); `icon/update` duplicate detection
+  looks at other live icons only (`getIcon(tagName, false)`) and the message
+  is 「图标标签 [x] 已存在」 (with a space); a missing `urlVariants` stores
+  `{}` (Java `JsonUtils.merge(new HashMap<>(), …)`).
+- **Partial-update semantics (Java parity, contract update)**: the business
+  fields of `icon/update`, `icon_type/update`, `item_type/update` and
+  `item/update` are all nullable — an omitted or `null` field keeps the
+  stored value (Java `BeanUtils.copyNotNull` / MyBatis-Plus `NOT_NULL`
+  strategy).
+- **`item_common/delete/{itemId}`** answers whether a row was really deleted
+  (`rows_affected == 1` on a live link row); a repeat delete or an unknown
+  item answers `data:false` (same as Java
+  `ItemCommonService.deleteCommonItem`'s `delete(...) == 1`).
+- **`icon_type/add` without a `parentId`** (alignment fix): Java
+  `IconTypeService.addIconType` refuses a null id and a null parent with
+  「图标类型ID不允许与父ID相同，会造成自身父子」; Rust used to create a
+  nameless root instead. An omitted and an explicit `null` `parentId` both
+  answer that business error now.
+- **`update_time` on business updates (bug fix)**: every `update_safety`
+  write stamps `update_time` and only touches live rows (`del_flag = false`),
+  matching MyBatis-Plus `updateFill` and its logic-delete filter.
+  `Entity::update` never runs the `before_save` hook, so updates used to keep
+  the creation time. A row soft-deleted between the caller's read and its
+  write now surfaces as the optimistic-lock conflict
+  「数据已更新，请刷新后重试」.
+
+### Binary archives and scoring
+
+- `item_doc` / `marker_doc` keep the BETA page: Java drops the group through the
+  `CacheSplitterEnum` name gap (see the 2026-12-08 section above); Rust does
+  not replicate the defect.
+- **`marker_doc` pagination archives**: markers ascend by id; each marker's
+  `itemList` ascends by itemId (Java `getMarkerVoGroups` sorts with
+  `.sorted(comparingLong(itemId))`); markers without a live item link are not
+  archived (Java filters `itemList`-empty markers out the same way);
+  `list_markers` and the diff snapshot keep their existing order semantics.
+- **`item_doc`**: `typeIdList` ascends by typeId; `count` only sums the buckets
+  the group's flag can cover (Java `getItemVoGroups`).
+- **`icon_doc`** emits the 11 fields of Java `IconVo` (`version`, `id`,
+  `creatorId`, `createTime`, `updaterId`, `updateTime`, `tag`, `typeIdList`,
+  `url`, `urlVariants`, `description`) and no longer emits the legacy `name`.
+- **`marker_link` graphs** use deterministic, globally unique relation ids
+  `c{seq}` (each group used to restart at `c0`, so relations of different
+  actions in one group overwrote each other in `relRefs`); Java assigns a
+  random UUID per relation (`AccumulatorCache.newId()` →
+  `IdUtil.fastSimpleUUID()`), Rust switched to a deterministic counter so the
+  same data always exports the same md5.
+- **Deterministic archive order (bug fix)**: `icon_doc`, `tag_doc`,
+  `marker_link_doc` (list and graph) and the linkage lookups behind
+  `marker_doc` read their rows in primary-key order, and the `TRIGGER_ALL` /
+  `TRIGGER_ANY` caches of `marker_link` merge in first-seen order. Without an
+  explicit `ORDER BY` the row order is the physical layout, so the md5 of
+  unchanged data could differ between two processes (Java has no `ORDER BY`
+  either and inherits the same layout).
+- **score audit columns (bug fix)**: `score_stat.creator_id` / `updater_id`
+  hold the generating operator and `user_id` the contributor (Java
+  `ScoreGeneratePunctuateHelper.getScoreData`). Rust wrote the contributor
+  into all three, which violated `fk-score_stat-creator_id` whenever the
+  contributor was not a user (id `0`).
+- **score**: generated / queried only when `scope == "PUNCTUATE"`; any other
+  scope makes generate answer `ok` without writing and data answer an empty
+  array (same as Java `ScoreGenerateService` / `ScoreDataService`).
+  `score/data` attaches a 6-field `SysUserSmallVo` per row
+  (`username` / `nickname` / `qq` / `phone` / `logo` / `remark`), including
+  soft-deleted users (Java `UserAppenderService` / `selectUserWithDelete`); a
+  missing user yields all six fields `null`.
+- **Archive md5 rules**: fields serialize in alphabetical key order and null
+  keys are emitted explicitly (Java omits them — see the 2026-12-08 section
+  above); an md5 is stable **only within one implementation** and must never
+  be shared across implementations as a cache key.
+
+### Running and testing
+
+- **`DB_HOST` / `REDIS_HOST` now default to `127.0.0.1`** (previously
+  `localhost`): on Windows `localhost` resolves to `::1` first and Docker
+  Desktop published ports often listen on IPv4 only, so the connection hung
+  until the timeout instead of falling back. MinIO's default address is
+  unchanged (HTTP clients fall back between address families themselves).
+- **Real-database test gating**:
+  - with `GCS_TEST_DB` unset the DB tests skip; **once it is set, a Postgres
+    connection failure fails the test** (no longer counted as passed);
+  - the new `GCS_TEST_REDIS`: when set, a missing / unreachable / failed-PING
+    Redis fails the test too; when unset the test degrades and prints a
+    notice;
+  - `res_db` needs MinIO; CI's `DB integration` job does not run it;
+  - CI's `DB integration` job now sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
+    explicit `DB_HOST` / `REDIS_HOST`, and runs only seven binaries:
+    `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
+    `write_validation`, `oauth_client_db`, `system_contract_db`;
+  - running several workspaces locally in parallel: every runner needs an
+    exclusive `DB_SCHEMA` (the tests drop and recreate the tables of the
+    configured schema) **and an exclusive Redis instance** — the backend
+    caches archive results in Redis database 1 (the index is hard-coded in
+    `packages/database/src/lib.rs`, there is no env override), keys shaped
+    `binmd5:result:{epoch}:…`; two schemas sharing one Redis read each other's
+    archive pages, producing false failures or false passes;
+  - running the DB tests on Windows equally requires a reachable IPv4
+    loopback (the default host is already `127.0.0.1`; if you set it
+    explicitly use `127.0.0.1`, not `localhost`).
+- **Bind widths (contributor rule)**: sqlx caches prepared statements per
+  connection by SQL text and never re-checks the parameter types on a cache
+  hit. Two call sites behind the same SQL text must therefore bind the same
+  integer width — a bare literal `-1` is `int4` while an `i64` id is `int8`,
+  and the width that runs first on a connection makes every later call with
+  the other width fail on it ("incorrect binary data format in bind
+  parameter N") until the pool recycles the connection. The `icon_type` /
+  `item_type` / `tag_type` root lists and their updates were exactly such a
+  pair (intermittent 500s). Rule: an integer compared with a column carries
+  the column's Rust type (`-1i64`, `0i32`). The `source_guard` test parses
+  the workspace and rejects bare or mismatched literals; `write_integrity_db`
+  pins the failure on one physical connection.
+
+## 2026-12-09 authz and system-domain wave
+
+- **Notice rich-text `transformer: "Unity"` is not implemented**: Java's
+  `H2UnityTransformer` (a jsoup whitelist-sanitize + tag-mapping pipeline,
+  20 files under `helper/transformer/`) converts HTML into Unity rich text;
+  Rust returns content unchanged when the transformer is unknown **and** when
+  it is Unity — "an unknown transformer leaves the content alone" matches
+  Java's `HtmlTransformerEnum.find` miss, but on the `Unity` path the two
+  backends' outputs differ (Java returns converted text, Rust returns the raw
+  HTML). Still tracked as an open follow-up (see the follow-up list in the
+  2026-11 envelope wave above).
+- **Notice `add` without `title`** stores an empty string; Java inserts NULL
+  and then NPEs when the list sorts by title
+  (`String.CASE_INSENSITIVE_ORDER`).
+- **`POST /system/archive/save/{slot}`** creates the slot when it does not
+  exist (Java `saveArchive` NPEs on the null entity → 500).
+- **`restore` on a missing slot** answers 「存档为空，无历史存档」 (Java's
+  `restoreArchive` NPEs on that path → 500).
+- **`update_safety_strict` answers the business error
+  「数据已更新，请刷新后重试」 on optimistic-lock conflicts** where Java
+  answers `data:false` (area / icon update with a submitted stale version) or
+  `data:true` while writing nothing (`item_type` / `icon_type`). The wave-one
+  write-path entries above keep Java parity where Java itself returns
+  `data:false` (area / icon with a client version); the business error covers
+  the remaining conflict paths (no client version submitted, and all of
+  `item_type` / `icon_type`).
+- **Notice validity fields fall back to `now` when unparseable** (Jackson in
+  Java answers 400); pre-existing behaviour, registered for the record.
+- **Gateway config drift and notice write access**: the in-repo Java
+  `bootstrap.yml` has no `/api/notice/**` → MAP_MANAGER entry, but the live
+  Nacos config does; Rust follows the **live configuration** and lets map
+  managers add / update / delete notices (`ExtractManager`). The live
+  configuration is authoritative.
+- **Visitor threshold (`ExtractMapUser`)**: `/system/role/list`,
+  `/system/user/info/**`, `/system/user/update`,
+  `/system/user/update_password`, `/system/archive/**`, `/api/history/get/**`
+  now answer VISITOR (role 5) and anonymous client-credentials tokens with an
+  empty-body 403 (matching the Java gateway `SecurityFilter` sort
+  comparison); the function-level `require_non_anonymous` stays as defense in
+  depth. **Frontend impact**: the frontend logs out on any 401/403, so a
+  signed-in role-5 user hitting these paths is logged out — identical to
+  Java.
+- **`POST /system/user/info/userList` is tightened to MAP_MANAGER**: the Java
+  gateway opens it to any signed-in user (returning every user's phone / QQ /
+  remark); Rust restricts it — a safer deliberate tightening, registered
+  here.
+- **`GET /system/user/info/{id}`**: reading another user with a role below
+  MAP_MANAGER answers the business error
+  「权限不足，无法查看其他用户信息」 (HTTP 200 + `errorStatus: 500`, not 403,
+  no logout; Java `SysUserController.getUserInfo`); a missing user answers
+  「用户不存在」 (Java `SysUserDao.getUserNotNull` text); authorized callers
+  get the full 12-field `SysUserVo` (including `version` / `updaterId` /
+  `updateTime` / `qq` / `phone` / `accessPolicy`) — the route layer no longer
+  masks fields.
+- **`POST /system/user/update` on another user's profile** answers the
+  business error 「权限不足，无法更新其他用户信息」 (no longer a real 403);
+  **`POST /system/user/update_password` for another user** answers
+  「无法更改其他用户的密码！」 with **no admin bypass** (Java has none either;
+  admins change passwords through `update_password_by_admin`).
+- **User write messages aligned with Java** (`SysUserDao.getUserNotNull`,
+  `SysUserService.updatePassword`): updating, re-passwording or resetting a
+  missing user answers 「用户不存在」 (previously "User not found"); a wrong
+  old password answers 「密码错误」 as a business error (previously a real
+  400); `update_password` applies the "other user" rule before the password
+  policy, the order of `SysUserController.updatePassword`.
+- **Notice write semantics** (aligned with `NoticeService`): `add` / `update`
+  reject an absent / null / empty `channel` with 「公告频道不能为空」
+  (business error, not 400); `update` is a partial update (omitted or `null`
+  `title` / `content` / `sortIndex` keep their stored value, whereas
+  `validTimeStart` / `validTimeEnd` are always written explicitly so omitted
+  or `null` clears them — the only two columns Java `.set`s); `update` stamps
+  `updaterId` with the caller (Java `Notice.updaterId` carries
+  `fill = INSERT_UPDATE`); deleting or updating a missing notice answers
+  `data:false` instead of an error (Java `1 == mapper result`); the list's
+  `transformer` is a free string, unknown values are ignored; the list's
+  `createTime` is always `null` (Java's `NoticeDto` has no such field).
+  A submitted `version` is honoured like Java's
+  `OptimisticLockerInnerInterceptor`: one that differs from the stored
+  version answers `data:false` without writing (the frontend posts the whole
+  `NoticeVo` back); an omitted version means no comparison.
+- **`POST /api/history/get/list` time filters parse as milliseconds**:
+  `createTimeStart` / `createTimeEnd` are `java.sql.Timestamp` fields in Java
+  (`HistorySearchDto`), and Jackson's `_parseDate` accepts exactly three
+  shapes: an integer (epoch milliseconds, within int64), an all-digit string
+  (epoch milliseconds) and a date-time string (ISO-8601, date-only too). A
+  JSON float, a string with a fraction or an exponent and a number beyond
+  int64 fail at deserialization (400), as in Java. Rust previously parsed
+  seconds (a millisecond range silently returned an empty page). A value
+  inside int64 but beyond the representable range fails as an internal
+  error (Java hits the SQL datetime overflow → 500 「请求失败」).
+- **Archive slot messages aligned** (Java `SysUserArchiveService`):
+  `last/{slot}` and `history/{slot}` on a missing slot both answer
+  「存档不存在」 (previously `last` answered `data:null` and `history`
+  answered 「槽位不存在」); `PUT /system/archive/{slot}/{name}` on an occupied
+  slot answers 「槽位下标冲突，请重新选择下标」 (Java
+  `createSlotAndSaveArchive`; Rust previously overwrote the history);
+  `rename` / `delete` keep 「槽位不存在」.
+- **`POST /system/action_log/list` echoes `extraData` as an arbitrary JSON
+  object**: Java's `SysActionLog.extraData` is a `Map<String, Object>`;
+  shared databases contain gateway-written `DSP_ISSUE` rows
+  (`{"sign","exp","traceTag"}`), and Rust's strongly-typed decoding used to
+  fail every page containing one.
+- **`POST /system/user/info/userList` gains the `updateTime+` /
+  `updateTime-` sort keys** (the SortConfig of Java
+  `SysUserDao.searchPage` registers id / nickname / createTime / updateTime;
+  Rust used to answer 400).
 
 ## Follow-ups
 

@@ -50,54 +50,82 @@ async fn refresh_is_final<C: sea_orm::ConnectionTrait>(db: &C, type_id: i64) -> 
     Ok(())
 }
 
-// 更新类型
+// 更新类型（Java ItemTypeService.updateItemType:151-173）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: ItemTypeUpdateData,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
-    // Java updateItemType：禁止自身父子（同文案）
+    // Java updateItemType:152-154：禁止自身父子（含 Objects.equals(null, null)）
     if payload.id == payload.parent_id {
         return Err(
             DomainError::Business("物品类型ID不允许与父ID相同，会造成自身父子".into()).into(),
         );
     }
-    let item = item_type_model::Entity::find_safety_by_id(payload.id)
+    let Some(id) = payload.id else {
+        return Ok(CommonResponse::new(Ok(false)));
+    };
+    let item = item_type_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
     let Some(item) = item else {
         return Ok(CommonResponse::new(Ok(false)));
     };
 
+    // 乐观锁（Java ItemTypeService.updateItemType:169-172 忽略 updateById 影响行数
+    // 静默返回 true；本实现保留严格业务错误「数据已更新，请刷新后重试」，避免静默丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+
     // Java `updateItemType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
     // 提交或回滚（乐观锁拒绝时不能留下父级标志已改的中间态）。
     let txn = db.pg_conn.begin().await?;
-    // 父级变化时联动新旧父级的末端标志（Java updateItemTypeIsFinal 语义）
-    if item.parent_id != payload.parent_id {
-        set_parent_is_final(&txn, payload.parent_id, false).await;
+    // 父级显式变更时联动新旧父级的末端标志（parentId 缺省时保持原父级不动）
+    if let Some(new_parent_id) = payload.parent_id
+        && item.parent_id != new_parent_id
+    {
+        set_parent_is_final(&txn, new_parent_id, false).await;
         recalc_parent_is_final(&txn, item.parent_id, true).await;
     }
 
     let mut am: item_type_model::ActiveModel = item.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
 
-    // icon_tag -> icon_id
-    am.icon_id = Set(resolve_icon_id(&txn, payload.icon_id, payload.icon_tag.as_deref()).await?);
+    // Java `BeanUtils.copyNotNull(dto, entity)`：请求里缺省 / null 的字段保持库中原值
+    if let Some(icon_id) = payload.icon_id {
+        am.icon_id = Set(resolve_icon_id(&txn, icon_id, payload.icon_tag.as_deref()).await?);
+    } else if let Some(tag) = payload.icon_tag.as_deref().filter(|t| !t.is_empty())
+        && let Some(resolved) = super::icon::icon_id_by_tag(&txn, tag).await?
+    {
+        am.icon_id = Set(resolved);
+    }
 
     if let Some(name) = payload.name {
         am.name = Set(name);
     }
-    am.content = Set(payload.content);
-    am.parent_id = Set(payload.parent_id);
+    if let Some(content) = payload.content {
+        am.content = Set(Some(content));
+    }
+    if let Some(parent_id) = payload.parent_id {
+        am.parent_id = Set(parent_id);
+    }
     // Java updateItemTypeIsFinal(entity)：无子级才是末端（请求值被重算覆盖）
     let children = item_type_model::Entity::find_safety()
-        .filter(item_type_model::Column::ParentId.eq(payload.id))
+        .filter(item_type_model::Column::ParentId.eq(id))
         .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
-    am.hidden_flag = Set(payload.hidden_flag);
+    if let Some(hidden_flag) = payload.hidden_flag {
+        am.hidden_flag = Set(hidden_flag);
+    }
     if let Some(si) = payload.sort_index {
         am.sort_index = Set(si.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
     }
@@ -131,26 +159,21 @@ pub async fn do_move_to_target(
         .into());
     }
     let pg = &db.pg_conn;
-    // Java moveItemType：目标类型不得在移动集合内（防自身父子，同文案）
+    // Java moveItemType:190-192：目标类型不得在移动集合内（防自身父子，同文案）
     if payload.contains(&target_type_id) {
         return Err(
             DomainError::Business("物品类型ID不允许与父ID相同，会造成自身父子".into()).into(),
         );
     }
-    // 校验目标类型存在
-    if item_type_model::Entity::find_safety_by_id(target_type_id)
-        .one(pg)
-        .await?
-        .is_none()
-    {
-        return Err(DomainError::Business(format!("ItemType not found: {target_type_id}")).into());
-    }
-    // Java `moveItemType` 是 `@Transactional`：整批移动加上目标 / 原父级的末端
-    // 重算一起提交，中途失败不会留下一半类型已挪走、标志未更新的状态。
+    // Java `moveItemType:189-215` 不要求目标类型存在（`updateItemTypeIsFinal`
+    // 对 `parentId <= 0` 直接跳过），允许 `POST /api/item_type/move/-1` 把子分类
+    // 提升为根分类；正数目标不存在时 `refresh_is_final` 同样静默跳过。
+    // 整批移动加上目标 / 原父级的末端重算包入同一事务（Java `@Transactional`）。
     let txn = pg.begin().await?;
     // 记录被移动类型的原父级，移动后重算 is_final。
     // Java selectList(in ids)：集合中不存在的类型静默跳过。
-    let mut old_parents: Vec<i64> = Vec::new();
+    let mut old_parents: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut moved_any = false;
     for type_id in payload {
         let Some(item) = item_type_model::Entity::find_safety_by_id(type_id)
             .one(&txn)
@@ -158,18 +181,21 @@ pub async fn do_move_to_target(
         else {
             continue;
         };
+        moved_any = true;
         if item.parent_id != target_type_id {
-            old_parents.push(item.parent_id);
+            old_parents.insert(item.parent_id);
             let mut am: item_type_model::ActiveModel = item.into();
             am.parent_id = Set(target_type_id);
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             item_type_model::Entity::update_safety_strict(am, &txn).await?;
         }
     }
-    refresh_is_final(&txn, target_type_id).await?;
-    for p in old_parents {
-        refresh_is_final(&txn, p).await?;
+    if moved_any {
+        refresh_is_final(&txn, target_type_id).await?;
+        for p in old_parents {
+            refresh_is_final(&txn, p).await?;
+        }
     }
     txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;
@@ -204,7 +230,7 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
     parent_id: i64,
     before_modify: bool,
 ) {
-    if parent_id == 0 {
+    if parent_id <= 0 {
         return;
     }
     let count = item_type_model::Entity::find_safety()
@@ -244,9 +270,12 @@ pub async fn do_get_list(
                 size: Ord::min(payload.page.size.unwrap_or(10), 200) as i64,
             })));
         }
+        // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
+        // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
+        // 会让同一连接上后到的调用一直失败。
         query = query.filter(
             sea_orm::Condition::any()
-                .add(item_type_model::Column::ParentId.eq(-1))
+                .add(item_type_model::Column::ParentId.eq(-1i64))
                 .add(
                     Expr::col(item_type_model::Column::ParentId)
                         .equals(item_type_model::Column::Id),
@@ -258,7 +287,7 @@ pub async fn do_get_list(
         if type_list.contains(&-1) {
             query = query.filter(
                 sea_orm::Condition::any()
-                    .add(item_type_model::Column::ParentId.eq(-1))
+                    .add(item_type_model::Column::ParentId.eq(-1i64))
                     .add(
                         Expr::col(item_type_model::Column::ParentId)
                             .equals(item_type_model::Column::Id),
@@ -446,9 +475,9 @@ pub async fn do_add(
     let icon_id =
         resolve_icon_id(&db.pg_conn, payload.icon_id, payload.icon_tag.as_deref()).await?;
 
-    // 前端不传 isFinal（serde(default) 为 false）时：
-    // 有父级（parent_id > 0）→ 叶子类型 is_final=true；无父级 → false
-    let is_final = payload.is_final || payload.parent_id > 0;
+    // Java ItemTypeService.addItemType:128-129 恒 `.withIsFinal(true)`：新建节点
+    // 尚未有子级，无论是否根分类必为末端（与 icon_type::do_add / area::do_add 同口径）。
+    let is_final = true;
 
     let active = item_type_model::ActiveModel {
         version: Set(1),

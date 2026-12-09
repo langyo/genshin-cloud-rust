@@ -1,9 +1,34 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    models::wrapper::Pagination,
+    models::{marker::jackson, wrapper::Pagination},
     types::{HiddenFlag, IconStyleType},
 };
+
+/// `Option<IconStyleType>` 的 Jackson 语义反序列化：缺省 / null / 空串 / `"null"` →
+/// `None`；数字、数字字符串或枚举名 → `Some(IconStyleType)`；未知值报错（400）。
+fn optional_icon_style_type<'de, D>(deserializer: D) -> Result<Option<IconStyleType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    let parsed = match v {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                return Ok(None);
+            }
+            if let Ok(i) = trimmed.parse::<i64>() {
+                IconStyleType::deserialize(serde_json::Value::Number(i.into()))
+            } else {
+                IconStyleType::deserialize(serde_json::Value::String(s))
+            }
+        },
+        other => IconStyleType::deserialize(other),
+    };
+    parsed.map(Some).map_err(serde::de::Error::custom)
+}
 
 /// 物品基础请求模型
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,48 +105,53 @@ pub struct ItemAddRequest {
     pub type_id_list: Vec<i64>,
 }
 
-/// 物品更新数据结构
+/// 物品更新数据结构（Java `ItemVo`：全部字段可空，缺省 / `null` 保持库中原值）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemUpdateData {
-    /// 地区 ID
-    pub area_id: i64,
-    /// 默认描述模板
-    /// 前端旧数据可能传 null，缺失或 null 均接受
-    #[serde(default)]
+    /// 乐观锁版本号（Java `ItemService.updateItem:263` 使用库内当前版本，
+    /// 忽略客户端传入值；保留可选解析以兼容携带该字段的调用方）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub version: Option<i64>,
+    /// 地区 ID（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub area_id: Option<i64>,
+    /// 默认描述模板（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub default_content: Option<String>,
-    /// 默认点位计数
-    /// 存量数据可能为 null，缺失或 null 均接受
-    #[serde(default)]
+    /// 默认点位计数（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub default_count: Option<i64>,
-    /// 默认刷新时间
+    /// 默认刷新时间（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub default_refresh_time: Option<i64>,
-    /// 权限屏蔽标记
-    #[serde(default)]
-    pub hidden_flag: HiddenFlag,
-    /// 物品显示类型
-    /// 存量数据可能为 null，缺失或 null 均接受
-    #[serde(default)]
+    /// 权限屏蔽标记（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_hidden_flag")]
+    pub hidden_flag: Option<HiddenFlag>,
+    /// 物品显示类型（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "optional_icon_style_type")]
     pub icon_style_type: Option<IconStyleType>,
-    /// 图标标签
-    #[serde(default)]
-    pub icon_id: i64,
-    /// 图标标签名（前端以 iconTag 提交；iconId 为 0 时按此查 tag 表解析）
-    #[serde(default)]
+    /// 图标 ID（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub icon_id: Option<i64>,
+    /// 图标标签名（前端以 iconTag 提交；仅显式提交时按 tag 表解析）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub icon_tag: Option<String>,
     /// 物品 ID
-    pub id: i64,
-    /// 物品名称
-    pub name: String,
-    /// 排序
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub id: Option<i64>,
+    /// 物品名称（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub name: Option<String>,
+    /// 排序（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub sort_index: Option<i64>,
-    /// 特殊物品标记，二进制表示；低位第一位：是否为显示物品
-    /// 存量数据可能为 null，缺失或 null 均接受
-    #[serde(default)]
+    /// 特殊物品标记（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
     pub special_flag: Option<i64>,
-    /// 物品类型 ID 列表
-    #[serde(default)]
-    pub type_id_list: Vec<i64>,
+    /// 物品类型 ID 列表（缺省 / null 不改动现有关联；显式数组按集合差量刷新）
+    #[serde(default, deserialize_with = "jackson::optional_id_list")]
+    pub type_id_list: Option<Vec<i64>>,
 }
 
 /// 物品列表查询排序枚举

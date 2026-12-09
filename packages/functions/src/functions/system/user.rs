@@ -15,7 +15,9 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{CommonResponse, Pagination, SysUserListVo, SysUserVO},
+    // SysUserListVo = Java `SysUserVo` 的完整 12 字段（列表端点与 do_get_info
+    // 共用）；`SysUserVO` 仍作为 JWT/Redis 会话载荷在别处使用。
+    models::{CommonResponse, Pagination, SysUserListVo},
     text::escape_like,
     types::{AccessPolicyItemEnum, SystemUserRole, UserSort},
 };
@@ -295,34 +297,35 @@ pub async fn do_get_info(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     user_id: i64,
-) -> Result<SysUserVO> {
+) -> Result<SysUserListVo> {
     // 匿名（client_credentials）身份一律拒绝：防止未登录枚举任意用户公开字段
+    //（路由层 `ExtractMapUser` 已按 Java 网关门槛拒绝 VISITOR，这里是纵深防御）
     auth.require_non_anonymous()?;
+    // Java SysUserController.getUserInfo（SysUserController.java:64-65）：非本人
+    // 且角色低于 MAP_MANAGER → 业务错误「权限不足，无法查看其他用户信息」
+    //（HTTP 200 + errorStatus:500，前端不登出）。角色序：数值越小权限越大。
+    if auth.info.id != user_id && (auth.info.role_id as i32) > (SystemUserRole::MapManager as i32) {
+        return Err(DomainError::Business("权限不足，无法查看其他用户信息".into()).into());
+    }
     let db = &db.pg_conn;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(db)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java SysUserDao.getUserNotNull（SysUserDao.java:53）的文案
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
 
-    // 字段权限：
-    // - Admin：放行全部字段（qq/phone/accessPolicy）；
-    // - 本人：可见自己的 qq/phone，但 accessPolicy 仅 Admin 可见；
-    // - 其他用户（含 MapManager）：只下发公开字段 + 基本字段（nickname/logo/roleId/remark）。
-    let is_self = auth.info.id == user_id;
-    if auth.info.role_id != SystemUserRole::Admin {
-        return Ok(SysUserVO {
-            id: m.id,
-            username: m.username,
-            nickname: m.nickname,
-            qq: if is_self { m.qq } else { None },
-            phone: if is_self { m.phone } else { None },
-            logo: m.logo,
-            role_id: m.role_id,
-            access_policy: Default::default(),
-            remark: m.remark,
-        });
-    }
-    Ok(m.into())
+    // Java 通过校验后返回完整 `SysUserVo`（12 字段，含 version/updaterId/
+    // updateTime/qq/phone/accessPolicy）——控制器层不做字段脱敏。`accessPolicy`
+    // 的「归一成带前缀的名字」是已登记行为，随 AccessPolicyList 序列化保留。
+    let update_time = m.update_time;
+    let updater_id = m.updater_id;
+    let version = m.version;
+    Ok(SysUserListVo {
+        user: m.into(),
+        version,
+        updater_id,
+        update_time: update_time.map(|dt| dt.and_utc().timestamp_millis() as f64),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,20 +344,22 @@ pub async fn do_update(
     remark: Option<String>,
     role_id: Option<SystemUserRole>,
 ) -> Result<CommonResponse<bool>> {
-    // 权限校验：仅 Admin 可修改他人资料；普通用户只能改自己。
+    // 权限校验：仅 Admin 可修改他人资料；普通用户只能改自己。Java
+    // SysUserController.updateUser（SysUserController.java:82-83）对越权写
+    // 抛业务异常「权限不足，无法更新其他用户信息」（HTTP 200 + errorStatus
+    // 500）—— 不用真实 403，前端对 403 直接登出。
     let is_admin = auth.info.role_id == SystemUserRole::Admin;
     if !is_admin && auth.info.id != id {
-        return Err(
-            DomainError::Forbidden("Forbidden: only admins can update other users".into()).into(),
-        );
+        return Err(DomainError::Business("权限不足，无法更新其他用户信息".into()).into());
     }
     let m = sys_user_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：目标不存在报「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let old_role = m.role_id;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
 
     if let Some(ap) = access_policy {
@@ -418,32 +423,33 @@ pub async fn do_update_password(
     old_password: String,
     new_password: String,
 ) -> Result<CommonResponse<bool>> {
-    // 密码最小强度：400（客户端输入错误，先于权限/旧密码校验拒绝弱密码）。
+    // 权限校验先行：仅本人可凭旧密码改密（Java SysUserController.updatePassword
+    // SysUserController.java:93-94：`!updateVo.getUserId().equals(headerUserId)`
+    // 即抛业务异常「无法更改其他用户的密码！」——没有 Admin 例外，管理员改密
+    // 走 update_password_by_admin）。判定顺序与 Java 一致：先权限，再入参。
+    if auth.info.id != user_id {
+        return Err(DomainError::Business("无法更改其他用户的密码！".into()).into());
+    }
+    // 密码最小强度：400（客户端输入错误，先于库查询与旧密码校验拒绝弱密码）。
     // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
     // 该端点「弱密码 → 真实 400」的原有契约。
     ensure_password_policy(&new_password).map_err(|e| DomainError::BadRequest(e.to_string()))?;
-    // 权限校验：仅本人可凭旧密码改密；Admin 例外可改任意用户
-    let is_admin = auth.info.role_id == SystemUserRole::Admin;
-    if !is_admin && auth.info.id != user_id {
-        return Err(DomainError::Forbidden(
-            "Forbidden: only the account owner can update password".into(),
-        )
-        .into());
-    }
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
 
-    // 校验旧密码，拒绝错误凭据（400：客户端凭据错误，非服务端故障）
+    // 校验旧密码：Java `SysUserService.updatePassword`（:143-145）抛业务异常
+    // 「密码错误」（HTTP 200 + errorStatus 500），不是真实 400。
     if !_utils::bcrypt::verify_password(old_password, m.password.clone())
         .map_err(|_| anyhow!("Internal server error"))?
     {
-        return Err(DomainError::BadRequest("Old password is incorrect".into()).into());
+        return Err(DomainError::Business("密码错误".into()).into());
     }
 
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(user_id));
     am.password = Set(_utils::bcrypt::generate_storage_password(&new_password)
         .map_err(|_| anyhow!("Internal server error"))?);
@@ -466,9 +472,10 @@ pub async fn do_update_password_by_admin(
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
     am.password = Set(_utils::bcrypt::generate_storage_password(password)?);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
@@ -534,6 +541,10 @@ pub async fn do_list(
                 UserSort::IdReverse => (sys_user_model::Column::Id, true),
                 UserSort::Nickname => (sys_user_model::Column::Nickname, false),
                 UserSort::NicknameReverse => (sys_user_model::Column::Nickname, true),
+                // Java SysUserDao.searchPage 的 SortConfig 注册了 updateTime
+                //（SysUserDao.java:91），NULL 视序由数据库决定，与 Java 一致
+                UserSort::UpdateTime => (sys_user_model::Column::UpdateTime, false),
+                UserSort::UpdateTimeReverse => (sys_user_model::Column::UpdateTime, true),
             };
             query = if desc {
                 query.order_by(column, sea_orm::Order::Desc)
