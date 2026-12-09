@@ -88,7 +88,7 @@ fn accept_alg(alg: Algorithm) -> bool {
     // pure-HS256 deployment keeps working, and JWT_ACCEPT_HS256=true forces
     // acceptance even in RSA mode (local/dev).
     if alg == Algorithm::HS256 {
-        !is_rsa_signing() || std::env::var("JWT_ACCEPT_HS256").as_deref() == Ok("true")
+        !is_rsa_signing() || crate::env_flags::env_flag("JWT_ACCEPT_HS256")
     } else {
         true
     }

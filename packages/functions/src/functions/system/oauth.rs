@@ -14,6 +14,7 @@ use _database::{DatabaseConnectionMap, models};
 use _utils::{
     bcrypt::verify_password,
     db_operations::SafeEntityTrait,
+    env_flags::env_flag,
     errors::DomainError,
     jwt::{Claims, EXPIRED_APPEND_DURATION, REFRESH_APPEND_DURATION, generate_token, verify_token},
     models::SysUserVO,
@@ -46,7 +47,7 @@ async fn check_access_policy(
     user_agent: &str,
 ) -> Result<()> {
     // 本地/测试环境可跳过全部登录环境策略（IP/设备绑定等）。
-    if std::env::var("SKIP_ACCESS_POLICY").as_deref() == Ok("true") {
+    if env_flag("SKIP_ACCESS_POLICY") {
         return Ok(());
     }
     let db = &db.pg_conn;
@@ -375,7 +376,7 @@ pub async fn oauth_parse_token(
     // （无法判定存在性）或未配置连接时降级 DB 校验。REDIS_REQUIRED=true 时
     // 无论连接失败还是 db.redis_conn 为 None 一律 fail-closed，与
     // oauth_refresh_token 保持一致。
-    let redis_required = std::env::var("REDIS_REQUIRED").as_deref() == Ok("true");
+    let redis_required = env_flag("REDIS_REQUIRED");
     match &db.redis_conn {
         Some(redis_client) => {
             let key = format!("jwt:access:{}:{}", claims.sub, claims.jti);
@@ -1018,7 +1019,7 @@ pub async fn oauth_refresh(
     // - REDIS_REQUIRED=false 且 Redis 不可达：降级为「只验 JWT 签名 +
     //   token_type + 用户存在」，**不轮换**（旧 refresh token 仍有效），
     //   直接签发新 token 对（issue_token 内部同样静默跳过 Redis 存储）。
-    let redis_required = std::env::var("REDIS_REQUIRED").as_deref() == Ok("true");
+    let redis_required = env_flag("REDIS_REQUIRED");
     let redis_conn = match &db.redis_conn {
         Some(client) => match client.get_multiplexed_async_connection().await {
             Ok(conn) => Some(conn),

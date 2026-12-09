@@ -15,14 +15,10 @@ pub struct ExtractIP(pub Option<std::net::SocketAddr>);
 /// 判断环境变量 `TRUST_PROXY_HEADERS` 是否显式开启：
 /// 仅 `1` / `true` / `yes` / `on`（去首尾空白、大小写不敏感）为开，
 /// 未设置、空串、`0`、`false` 等其余值一律为关，防止运维写成 `=false`
-/// 反而信任客户端伪造的代理头。
+/// 反而信任客户端伪造的代理头。取值规则与其它布尔开关同源
+/// （`_utils::env_flags`）。
 fn trust_proxy_headers_enabled() -> bool {
-    std::env::var("TRUST_PROXY_HEADERS").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    _utils::env_flags::env_flag("TRUST_PROXY_HEADERS")
 }
 
 /// 按优先级（`X-Real-IP` → `X-Forwarded-For`）解析代理头中的首个合法 IP。

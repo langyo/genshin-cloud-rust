@@ -333,6 +333,55 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
     }
 }
 
+/// REDIS_REQUIRED 与 TRUST_PROXY_HEADERS 用同一张真值表：`TRUE` / `1` / `yes` /
+/// `on` 同样开启 fail-closed。此前它只认小写的 `true`，运维写成 `TRUE` 会被
+/// 静默当成关闭、Redis 不可用时照常降级——与 TRUST_PROXY_HEADERS 的旧陷阱同类。
+#[tokio::test]
+async fn redis_required_accepts_every_truthy_spelling() {
+    let _lock = REDIS_REQUIRED_LOCK.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // SAFETY: 单二进制测试，仅设置固定测试密钥（与其它用例同值）。
+    unsafe {
+        std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
+    }
+    let anon_token = generate_token(
+        chrono::Utc::now(),
+        0,
+        uuid::Uuid::now_v7(),
+        "access",
+        chrono::Duration::hours(1),
+    )
+    .await
+    .expect("generate anon token");
+
+    let no_redis = || _database::DatabaseConnectionMap {
+        pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        redis_conn: None,
+        minio_conn: None,
+    };
+
+    for truthy in ["TRUE", "True", "1", "yes", "YES", "on", " true "] {
+        let _guard = EnvGuard::set("REDIS_REQUIRED", Some(truthy));
+        let err = oauth_parse_token(&no_redis(), anon_token.clone())
+            .await
+            .expect_err(&format!(
+                "REDIS_REQUIRED={truthy:?} must fail closed without Redis"
+            ));
+        assert!(
+            err.to_string()
+                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+            "REDIS_REQUIRED={truthy:?}: unexpected error: {err:#}"
+        );
+    }
+
+    for off in ["", " ", "0", "FALSE", "no", "off", "enabled"] {
+        let _guard = EnvGuard::set("REDIS_REQUIRED", Some(off));
+        oauth_parse_token(&no_redis(), anon_token.clone())
+            .await
+            .expect("REDIS_REQUIRED={off:?} must stay off and degrade for an anonymous token");
+    }
+}
+
 /// 真库 + 真 Redis 端到端校验（由 `GCS_TEST_DB=1` 门控；不建表、不删表，仅读写单个
 /// 唯一 UUIDv7 Redis 键并在结束时清理）：
 /// 1) Redis 可达且键不存在 → `Token revoked`；
