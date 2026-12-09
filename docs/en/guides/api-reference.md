@@ -79,7 +79,7 @@ flushes every BinaryMD5 cache in one shot.
 | Score | `/api/score` | Per-user contribution scoring (score_stat aggregate). |
 | Notice | `/api/notice` | In-app announcements and broadcast messages. |
 | History | `/api/history` | Audit history of edits to content entities. |
-| Resources | `/api/res` | Resource upload (MinIO, object key = client filePath) and the dedup-existence probe `get`. |
+| Resources | `/api/res` | Resource upload (MinIO, object key = client filePath) and the dedup-existence probe `get`; both require the punctuate role (MAP_PUNCTUATE) or above. |
 
 ## System — accounts, devices, invitations, OAuth
 
@@ -439,12 +439,42 @@ Behaviour notes per endpoint:
   live link row was soft-deleted (`rows_affected == 1`, Java
   `ItemCommonService.deleteCommonItem`); a repeat delete or unknown item
   answers `data:false`.
-- `PUT /api/marker/single`: `markerCreatorId` is always the caller (Java fix
-  of 2026-08-13). `POST /api/marker/single`: an omitted `markerTitle` /
+- `PUT /api/marker/single` (create): `markerCreatorId` is always the caller
+  (Java fix of 2026-08-13) and `position` is required — missing or `null`
+  answers the business error `点位坐标不能为空`, anything but an `x,y` pair of
+  numbers answers `点位坐标格式不正确`, both before any write (Java has no such
+  check and answers 500 for a coordinate-less create).
+  `POST /api/marker/single`: an omitted `markerTitle` /
   `position` / `hiddenFlag` / `picture` / `pictureCreatorId` keeps the
   stored value; an omitted or `null` `itemList` leaves the item links
   untouched, while an explicit list (including `[]`) replaces them. The
   history row, the marker row and the item links commit in one transaction.
+- `PUT /api/item/add`: a `null` or missing `defaultContent` is stored as
+  NULL, a `null` or missing `defaultCount` as 1 (the column default, Java
+  `ItemService.createItem`), and a `null` or missing `typeIdList` creates no
+  type link — the extractor used to answer 400 for all three shapes; an
+  explicit non-empty list is still validated with `类型ID错误`.
+- `PUT /api/tag/add` answers with the common envelope (`data` = the new tag
+  id) instead of a bare `{"id": N}`. `POST /api/tag/update` and
+  `POST /api/tag_type/update` are partial updates: absent or `null` fields
+  keep the stored value; a `version` that differs from the stored one answers
+  the business error `数据已更新，请刷新后重试`, an absent / `null` one skips the
+  check. `POST /api/tag/get/list` fills `typeIdList` (from `tag_type_link`)
+  and `url` (rewritten through `ICON_PROXY_BASE`) with real values.
+  `POST /api/tag_type/get/list`: `typeIdList` wins and filters verbatim
+  (`[-1]` = roots, `[id]` = direct children, `[-1, 5]` = both), `parentId` is
+  the single-id fallback, both absent = roots, an empty array = an empty page.
+  The tag domain does not exist on the Java side.
+- `PUT /api/res/upload/image`: `filePath` is read from the multipart form
+  field or the `?filePath=` query parameter (the form field wins when both
+  are present); only the file part named `file` is uploaded. Failure copy and
+  validation order follow Java (HTTP 200 + `errorStatus: 500`):
+  `请上传有效图片文件` → `服务器参数错误，无法上传图片` → `文件路径不能为空` →
+  `存储空间不存在，无法上传文件` → `当前文件已存在，请更换文件路径` →
+  `文件上传失败`. Rust hardening (absent in Java): content-type allowlist plus
+  magic-byte check, object-key sanitising, 16 MiB per file. `GET /api/res/get`
+  answers the empty VO on a miss; a missing bucket / unconfigured MinIO answers
+  `存储空间不存在，无法读取文件`.
 - `POST /api/marker/get/id`, `/get/list_byinfo`, `/get/list_byid` and
   `DELETE /api/marker_link/delete`: id lists accept numeric strings and skip
   null elements.
@@ -546,7 +576,16 @@ Behaviour notes per endpoint:
   `ScoreGenerateService` / `ScoreDataService`). Every `data` row carries the
   six-field `user` object (`username` / `nickname` / `qq` / `phone` / `logo`
   / `remark`, all nullable), looked up including soft-deleted users (Java
-  `selectUserWithDelete`); a missing user yields all six fields `null`.
+  `selectUserWithDelete`); a missing user yields all six fields `null`. The
+  `generate` diff follows Java `ScoreGeneratePunctuateHelper`: null equals
+  0 / the empty string before comparing, the synthesized finalize snapshot
+  carries all audit keys, `chars` always holds `markerTitle` / `content`
+  (written at distance 0 too), and Levenshtein counts UTF-16 code units. A
+  `startTime` / `endTime` outside the representable range saturates to the
+  database range and answers `ok` without touching a row. The +08:00 day
+  boundary is a deliberate Rust choice (Java uses the JVM default zone); the
+  cutover cleanup is described in section 6 of `deploy/README.md` and in the
+  2026-12-09 second wave of the sync roadmap.
 
 ## Response envelope
 
@@ -586,9 +625,29 @@ users** (Java `selectUserWithDelete`).
 
 `{"record": [], "total": 0, "size": 10}`. A body-less request is page 1 of
 
-10 and `size` is the page size (capped at 200); the notice list is the
+10 rows. `current` / `size` parse like Java `Long` (numeric strings coerce,
 
-exception — its `size` is the number of records on the current page.
+floats truncate, every other shape is 400). `size < 0` is a full fetch (Java
+
+emits no LIMIT and reports `total` 0; Rust returns at most 10,000 rows with
+
+the real `total` — registered deviation), `size = 0` is an empty page, and
+
+`current <= 1` gives offset 0; `size` echoes the request. The notice list is
+
+the exception — its `size` is the number of records on the current page.
+
+`sort` parses like Java `List<String>`: numbers and booleans coerce to text,
+
+unknown keys and keys without a `+` / `-` suffix are ignored (no more 400),
+
+and every valid key applies in order. A non-null `typeIdList` of the category
+
+lists (`icon_type`, `item_type`, `tag_type`) filters verbatim: `[-1, 5]`
+
+returns the roots together with the children of 5, an empty array is an
+
+empty page.
 
 | Endpoints that fill `users` | Records used |
 | --- | --- |

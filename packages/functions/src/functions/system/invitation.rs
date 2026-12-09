@@ -20,9 +20,10 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        SysUserInvitationSmallVo, SysUserInvitationVo, audit_user_ids, wrapper::CommonResponse,
+        PageWindow, SysUserInvitationSmallVo, SysUserInvitationVo, audit_user_ids,
+        wrapper::CommonResponse,
     },
-    types::{AccessPolicyList, InvitationSort, SystemUserRole},
+    types::{AccessPolicyList, SystemUserRole},
 };
 
 /// List invitations with optional filtering by code / username.
@@ -31,9 +32,8 @@ pub async fn do_list(
     _auth: AuthInfo,
     code: Option<String>,
     username: Option<String>,
-    sort: Option<Vec<InvitationSort>>,
-    size: u64,
-    current: u64,
+    sort: Option<Vec<String>>,
+    window: PageWindow,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
     let mut query = inv_model::Entity::find_safety();
@@ -45,19 +45,23 @@ pub async fn do_list(
         query = query.filter(inv_model::Column::Username.eq(u));
     }
 
-    // 排序：显式枚举映射，变体重命名会变成编译错误而非静默忽略排序键。
+    // 排序（Java `SysUserInvitationService.searchInvitationPage` 的 SortConfig
+    // 注册了 id / username / createTime / updateTime）。wire 形态为「字段+」升序 /
+    // 「字段-」降序；`PgsqlUtils.toSortConfigurations` 对未知键、无 +/- 后缀的串
+    // 一律忽略（不报错），这里同样 continue，全部合法键按顺序生效。
     if let Some(sorts) = sort {
         use sea_orm::QueryOrder;
         for s in sorts {
-            let (column, desc) = match s {
-                InvitationSort::CreateTime => (inv_model::Column::CreateTime, false),
-                InvitationSort::CreateTimeReverse => (inv_model::Column::CreateTime, true),
-                InvitationSort::Id => (inv_model::Column::Id, false),
-                InvitationSort::IdReverse => (inv_model::Column::Id, true),
-                InvitationSort::UpdateTime => (inv_model::Column::UpdateTime, false),
-                InvitationSort::UpdateTimeReverse => (inv_model::Column::UpdateTime, true),
-                InvitationSort::Username => (inv_model::Column::Username, false),
-                InvitationSort::UsernameReverse => (inv_model::Column::Username, true),
+            let (column, desc) = match s.as_str() {
+                "createTime+" => (inv_model::Column::CreateTime, false),
+                "createTime-" => (inv_model::Column::CreateTime, true),
+                "id+" => (inv_model::Column::Id, false),
+                "id-" => (inv_model::Column::Id, true),
+                "updateTime+" => (inv_model::Column::UpdateTime, false),
+                "updateTime-" => (inv_model::Column::UpdateTime, true),
+                "username+" => (inv_model::Column::Username, false),
+                "username-" => (inv_model::Column::Username, true),
+                _ => continue,
             };
             query = if desc {
                 query.order_by(column, sea_orm::Order::Desc)
@@ -68,8 +72,11 @@ pub async fn do_list(
     }
 
     let total = query.clone().count(db).await?;
-    let offset = current.saturating_sub(1).saturating_mul(size);
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query
+        .limit(window.limit)
+        .offset(window.offset)
+        .all(db)
+        .await?;
     // Java SysUserInvitationController.listInvitation：对当前页记录各调一次
     // appendUser（creatorId、updaterId）—— 前端邀请管理页按 users 显示创建者昵称。
     let user_ids = audit_user_ids(&items, |inv| inv.creator_id, |inv| inv.updater_id);
@@ -95,7 +102,7 @@ pub async fn do_list(
     let users = crate::functions::api::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
-        "size": size as i64,
+        "size": window.size,
         "record": record,
     })))
     .with_users(users))

@@ -63,7 +63,7 @@ use _utils::{
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
         icon::{IconAddRequest, IconUpdateRequest},
         icon_type::IconTypeUpdateRequest,
-        item::ItemUpdateData,
+        item::{ItemAddRequest, ItemUpdateData},
         item_type::ItemTypeUpdateData,
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
@@ -506,6 +506,49 @@ fn item_update_request_follows_jackson_semantics() {
     must_be_rejected::<ItemUpdateData>(json!({"id": 1, "typeIdList": ["abc"]}));
 }
 
+/// 物品新增（Java ItemVo → createItem 的 Jackson 语义）：`defaultContent` /
+/// `defaultCount` / `typeIdList` 显式 null 与字段缺省等价。评测 P2
+/// （report2.txt #255）：`"defaultContent": null` 曾因非 Option 的 `String`
+/// 被提取器 400，Java 同请求 200 且落 NULL（MyBatis-Plus 不把 null 字段
+/// 放进 INSERT，`item.default_content` 列无默认值）；`defaultCount` null 落
+/// 列默认值 1；`typeIdList` null 跳过类型关联。
+#[test]
+fn item_add_request_accepts_nulls_like_jackson() {
+    // 评测复现体：显式 null 的 defaultContent 必须能解析（修复前 400）
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": null,
+    }));
+    assert_eq!(req.default_content, None);
+    assert_eq!(req.default_count, None);
+    assert_eq!(req.type_id_list, None);
+
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": "模板",
+        "defaultCount": null, "typeIdList": null,
+    }));
+    assert_eq!(req.default_content.as_deref(), Some("模板"));
+    assert_eq!(req.default_count, None);
+    assert_eq!(req.type_id_list, None);
+
+    // 显式空数组与缺省是不同的值（Java 同样区分 [] 与 null）
+    let req: ItemAddRequest = parse(json!({"areaId": 1, "name": "n", "typeIdList": []}));
+    assert_eq!(req.type_id_list, Some(vec![]));
+
+    // Jackson 标量强转：defaultContent 数字 → 文本；defaultCount 数字字符串 →
+    // 数值；typeIdList 元素接受数字字符串
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": 12,
+        "defaultCount": "4", "typeIdList": ["5", 7],
+    }));
+    assert_eq!(req.default_content.as_deref(), Some("12"));
+    assert_eq!(req.default_count, Some(4));
+    assert_eq!(req.type_id_list, Some(vec![5, 7]));
+
+    // Java 仍然拒绝的形态保持拒绝
+    must_be_rejected::<ItemAddRequest>(json!({"areaId": 1, "name": "n", "defaultContent": {}}));
+    must_be_rejected::<ItemAddRequest>(json!({"areaId": 1, "name": "n", "typeIdList": ["x"]}));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. Function-level guards (no canned rows: any query fails)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -624,9 +667,18 @@ async fn device_list_requires_user_id_and_update_is_idempotent() {
     let auth = stub_auth(1, SystemUserRole::Admin);
 
     // inventory.device.searchPage / scenario.paging.device-default
-    let err = device_fns::do_list(&map, auth.clone(), None, None, None, None, None, 10, 1)
-        .await
-        .unwrap_err();
+    let err = device_fns::do_list(
+        &map,
+        auth.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        _utils::models::Pagination::default().resolve(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(business_message(err), "用户ID不能为空");
 
     let updated = device_fns::do_update(&map, auth, None, Some(1))
@@ -1551,7 +1603,7 @@ async fn area_marker_link_write_paths_against_db() {
     let m1 = add_marker(
         &map,
         &punctuate,
-        json!({"itemList": [{"itemId": item_id, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_id, "count": 1}]}),
     )
     .await;
     let m2 = add_marker(
@@ -1594,9 +1646,11 @@ async fn area_marker_link_write_paths_against_db() {
         vo1.marker_creator_id, user_id,
         "markerCreatorId is the caller (Java fix)"
     );
+    // 修复后新增必须携带合法坐标（m1 请求体带 "1,2"）；旧实现的「缺省
+    // 落 0,0 垃圾点位」行为已不存在
     assert_eq!(
         (vo1.hidden_flag, vo1.position.as_str()),
-        (HiddenFlag::Visible, "0,0")
+        (HiddenFlag::Visible, "1,2")
     );
     assert_eq!(vo1.item_list.len(), 1);
     let v1_version = vo1.version;
@@ -1884,19 +1938,19 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     let m_live = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_live, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_live, "count": 1}]}),
     )
     .await;
     let m_del_item = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_del, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_del, "count": 1}]}),
     )
     .await;
     let m_hidden_area = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_beta_area, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_beta_area, "count": 1}]}),
     )
     .await;
 

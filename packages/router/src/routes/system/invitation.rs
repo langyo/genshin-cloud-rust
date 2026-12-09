@@ -9,8 +9,8 @@ use axum::{
 
 use crate::middlewares::{ExtractAdmin, ExtractIP};
 use _utils::{
-    models::{marker::jackson, wrapper::Pagination},
-    types::{AccessPolicyItemEnum, InvitationSort},
+    models::{marker::jackson, wrapper::Pagination, wrapper::optional_string_list},
+    types::AccessPolicyItemEnum,
 };
 
 /// 获取用户邀请列表的请求参数
@@ -22,8 +22,10 @@ pub struct InvitationListRequest {
     pub code: Option<String>,
     #[serde(flatten)]
     pub pagination: Option<Pagination>,
-    /// 排序
-    pub sort: Option<Vec<InvitationSort>>,
+    /// 排序（Java `List<String>`：未知键 / 无 +/- 后缀的串忽略，数字 / 布尔
+    /// 强转文本，null 元素跳过）
+    #[serde(default, deserialize_with = "optional_string_list")]
+    pub sort: Option<Vec<String>>,
     /// 用户名
     #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
@@ -91,17 +93,12 @@ pub async fn list(
     ExtractAdmin(auth): ExtractAdmin,
     Json(payload): Json<InvitationListRequest>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    let size_raw = payload
+    let default_pagination = Pagination::default();
+    let window = payload
         .pagination
         .as_ref()
-        .and_then(|p| p.size)
-        .unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload
-        .pagination
-        .as_ref()
-        .and_then(|p| p.current)
-        .unwrap_or(1);
+        .unwrap_or(&default_pagination)
+        .resolve();
 
     match _functions::functions::system::invitation::do_list(
         db.as_ref(),
@@ -109,8 +106,7 @@ pub async fn list(
         payload.code,
         payload.username,
         payload.sort,
-        size,
-        current as u64,
+        window,
     )
     .await
     {

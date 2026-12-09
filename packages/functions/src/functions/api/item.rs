@@ -19,7 +19,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemSort, ItemUpdateData, ItemVO,
+        ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemUpdateData, ItemVO,
         audit_user_ids, wrapper::CommonResponse,
     },
     text::escape_like,
@@ -423,32 +423,30 @@ pub async fn do_get_list(
 
     let total = query.clone().count(db).await?;
 
-    // 排序（Java ItemMapper.selectPageItem）：请求的排序键在前，恒以 `id ASC`
-    // 收尾作稳定键；未给 sort 时即 `ORDER BY id ASC`。此前未给 sort 时没有
-    // ORDER BY（行序随物理存储漂移），且缺 id 兜底键 —— 同 sort_index 的物品
-    // 翻页时会重复或丢失。
+    // 排序（Java ItemService.listItem 的 SortConfig 只注册 sortIndex；未知键
+    // 忽略）：请求的排序键在前，恒以 `id ASC` 收尾作稳定键；未给 sort 时即
+    // `ORDER BY id ASC`。此前未给 sort 时没有 ORDER BY（行序随物理存储漂移），
+    // 且缺 id 兜底键 —— 同 sort_index 的物品翻页时会重复或丢失。
     let mut select = query;
-    if let Some(sorts) = payload.sort
-        && let Some(sort) = sorts.first()
-    {
-        select = match sort {
-            ItemSort::SortIndexDesc => {
-                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
-            },
-            ItemSort::SortIndexAsc => {
-                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc)
-            },
-        };
+    if let Some(sorts) = payload.sort {
+        for sort in sorts {
+            select = match sort.as_str() {
+                "sortIndex-" => {
+                    select.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
+                },
+                "sortIndex+" => select.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc),
+                _ => select,
+            };
+        }
     }
     select = select.order_by(item_model::Column::Id, sea_orm::Order::Asc);
 
-    let size_raw = payload.page.size.unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    // `ExprTrait` 在本模块处于作用域内，`Ord::max` 需显式消歧。
-    let current = Ord::max(payload.page.current.unwrap_or(1), 1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java ItemSearchDto 继承 PageSearchDto：current=0、size=10；
+    // MyBatis-Plus `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限
+    // 封顶，登记偏离）。
+    let win = payload.page.resolve();
 
-    let items = select.limit(size).offset(offset).all(db).await?;
+    let items = select.limit(win.limit).offset(win.offset).all(db).await?;
     let type_map = type_id_map(db).await?;
     let count_map = visible_marker_count_map(db, &allowed).await?;
     let mut arr = Vec::with_capacity(items.len());
@@ -461,7 +459,7 @@ pub async fn do_get_list(
     }
     let resp = ItemListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     // Java ItemController.listItemIdByType：对当前页记录各调一次 appendUser
@@ -770,9 +768,14 @@ pub async fn do_add(
         name: Set(payload.name),
         area_id: Set(payload.area_id),
         default_refresh_time: Set(payload.default_refresh_time.unwrap_or(0)),
-        default_content: Set(Some(payload.default_content)),
+        // Java：defaultContent 缺省 / null 时不进 INSERT（MyBatis-Plus
+        // FieldStrategy.NOT_NULL），列无默认值 → 落库 NULL。
+        default_content: Set(payload.default_content),
+        // Java：defaultCount 缺省 / null 时不进 INSERT，列默认值是 1
+        //（`item.default_count integer NOT NULL DEFAULT 1`）。
         default_count: Set(payload
             .default_count
+            .unwrap_or(1)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32),
         icon_id: Set(icon_id),
         icon_style_type: Set(payload.icon_style_type),
@@ -793,20 +796,22 @@ pub async fn do_add(
     let res = active.insert(&txn).await?;
     let new_id = res.id;
 
+    // Java：typeIdList 缺省 / null 都跳过类型关联处理（`if (typeIdList != null)`）。
+    let type_id_list = payload.type_id_list.unwrap_or_default();
     // 插入类型关联前校验类型存在（item_type 表）：
     // Java ItemService 对不存在的类型抛「类型ID错误」，不做静默跳过。
-    if !payload.type_id_list.is_empty() {
+    if !type_id_list.is_empty() {
         let existing: std::collections::HashSet<i64> = item_type_model::Entity::find_safety()
-            .filter(item_type_model::Column::Id.is_in(payload.type_id_list.clone()))
+            .filter(item_type_model::Column::Id.is_in(type_id_list.clone()))
             .all(&txn)
             .await?
             .into_iter()
             .map(|t| t.id)
             .collect();
-        if payload.type_id_list.iter().any(|t| !existing.contains(t)) {
+        if type_id_list.iter().any(|t| !existing.contains(t)) {
             return Err(DomainError::Business("类型ID错误".into()).into());
         }
-        for t in &payload.type_id_list {
+        for t in &type_id_list {
             let now = chrono::Utc::now().naive_utc();
             let active = link_model::ActiveModel {
                 version: Set(1),

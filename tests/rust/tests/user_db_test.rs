@@ -399,7 +399,7 @@ async fn user_db_round_trip() {
     // 真库验证 LIKE 子串匹配、%/_ 通配符转义、roleIds=[] 不过滤以及排序共存。
     use _database::models::system::sys_action_log as action_log_model;
     use _functions::functions::system::action_log as action_log_fns;
-    use _utils::{models::Pagination, types::UserSort};
+    use _utils::models::{PageWindow, Pagination};
     use sea_orm::ActiveValue::Set;
 
     recreate_table(db)
@@ -488,7 +488,7 @@ async fn user_db_round_trip() {
         page_10.clone(),
         Some("nick".into()),
         Some(vec![]),
-        Some(vec![UserSort::NicknameReverse]),
+        Some(vec!["nickname-".to_string()]),
         None,
     )
     .await
@@ -550,8 +550,7 @@ async fn user_db_round_trip() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("action log LOGIN query");
@@ -574,8 +573,11 @@ async fn user_db_round_trip() {
         None,
         None,
         None,
-        10,
-        1,
+        PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
     )
     .await
     .expect("action log unknown action query");

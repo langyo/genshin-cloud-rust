@@ -31,16 +31,114 @@ use sea_orm::prelude::*;
 
 use _database::models::system::sys_user as sys_user_model;
 
-/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效）：
-/// 指向 ddns.minemc.top 的图片 URL 改写为经本后端 `/cdn/img-proxy`
-/// 转发的地址——该 MinIO 无 CORS 头，浏览器端 fetch 会被拦截（此前仅
-/// tag_doc 二进制导出改写，icon/tag 响应与上传返回的 fileUrl 直链）。
-pub(crate) fn rewrite_image_url(url: &str) -> String {
-    let base = std::env::var("ICON_PROXY_BASE").unwrap_or_default();
-    if url.contains("ddns.minemc.top") && !base.is_empty() {
-        format!("{base}/cdn/img-proxy?u={}", urlencoding::encode(url))
-    } else {
-        url.to_string()
+/// 图片直链代理改写的触发 host：开发期 MinIO 图床（无 CORS 头，浏览器端
+/// fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。触发判定为**子串
+/// 匹配**——改写只在本后端生成，触发 host 与 `/cdn/img-proxy` 白名单
+/// （`packages/router/src/routes/cdn.rs`）保持同一 host 集合。
+pub const IMAGE_PROXY_TRIGGER_HOST: &str = "ddns.minemc.top";
+/// 本后端图片代理路由的 path + query 前缀（改写输出的固定形态）。
+const IMAGE_PROXY_ROUTE: &str = "/cdn/img-proxy?u=";
+/// 解包嵌套代理层的上限：正常数据最多两层（历史缺陷产生的二次包裹），
+/// 这里留出余量；恰好 ≤4 层的包裹收敛为单层，更多层的病态嵌套视为
+/// **已是代理地址**原样返回，不再包裹。
+const IMAGE_PROXY_MAX_UNWRAP: usize = 4;
+
+/// `ICON_PROXY_BASE` 的取值：未设置 / 空白 / 仅斜杠时返回 None（改写关闭）。
+fn image_proxy_base() -> Option<String> {
+    std::env::var("ICON_PROXY_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口）。
+///
+/// 语义（Rust 独有功能，无 Java 基线，要求**幂等**）：
+/// - 未设置 `ICON_PROXY_BASE`：原样返回；
+/// - 源站地址（含触发 host 子串）→ 包裹为本后端代理地址
+///   `{ICON_PROXY_BASE}/cdn/img-proxy?u=<pct-encoded>`；
+/// - 已经是本代理形态的地址（含历史缺陷产生的多层包裹）→ 解到最内层
+///   源站地址后按当前 base 重新包裹，即收敛为**恰好一层**；
+/// - 其余地址原样返回。`rewrite(rewrite(x)) == rewrite(x)` 对所有输入成立。
+pub fn rewrite_image_url(url: &str) -> String {
+    let base = image_proxy_base();
+    rewrite_image_url_with_base(url, base.as_deref())
+}
+
+/// [`rewrite_image_url`] 的纯函数形式（base 由调用方显式传入，便于单测）。
+/// base 同样做规范化（去首尾空白与尾斜杠），与环境变量入口语义一致。
+pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> String {
+    let base = proxy_base
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let Some(base) = base else {
+        return url.to_string();
+    };
+    // 不含触发 host 的地址直接放行。本代理包裹层内层是 pct-encoded 的源站
+    // URL（host 子串在编码后原样保留），因此该判定同时覆盖「源站直链」与
+    // 「本代理地址」两类输入。
+    if !url.contains(IMAGE_PROXY_TRIGGER_HOST) {
+        return url.to_string();
+    }
+    let mut current = url.to_string();
+    // 解包至多 IMAGE_PROXY_MAX_UNWRAP 层（正常数据 ≤2 层，4 层是充足余量），
+    // 必然落到「非代理形态」的源站地址：按当前 base 归一化（源站直链 → 一层
+    // 包裹；同 base 的既有包裹 → 编码确定性保证输出与输入逐字节相同）。
+    for _ in 0..=IMAGE_PROXY_MAX_UNWRAP {
+        let Some(inner) = unwrap_image_proxy(&current) else {
+            return format!("{base}{IMAGE_PROXY_ROUTE}{}", urlencoding::encode(&current));
+        };
+        current = inner;
+    }
+    // 解包上限用尽仍是代理形态（≥5 层的病态嵌套）：视为已是代理地址，
+    // 原样返回，不再叠加包裹。
+    url.to_string()
+}
+
+/// 若 `url` 是本后端 `/cdn/img-proxy` 的包裹地址，返回解出的一层内层 URL；
+/// 其余输入返回 None。任何非法输入都不 panic。
+fn unwrap_image_proxy(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let idx = rest.find('/')?;
+    let host = &rest[..idx];
+    if host.is_empty() || host.contains('?') || host.contains('#') {
+        return None;
+    }
+    let (path, query) = rest[idx..].split_once('?')?;
+    if path != "/cdn/img-proxy" {
+        return None;
+    }
+    let u = query.split('&').find_map(|kv| kv.strip_prefix("u="))?;
+    let decoded = urlencoding::decode(u).ok()?.into_owned();
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// 对 `urlVariants`（icon VO / icon_doc 档案透传存储的 jsonb map）的每个
+/// **字符串值**应用与主 `url` 相同的代理改写。非对象值与非字符串值原样
+/// 保留（字段由客户端按 Java `JsonUtils.merge` 语义提交，可能是任意 JSON）。
+pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let Some(base) = image_proxy_base() else {
+        return v;
+    };
+    match v {
+        Some(serde_json::Value::Object(map)) => Some(serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, val)| {
+                    let val = match val {
+                        serde_json::Value::String(s) => serde_json::Value::String(
+                            rewrite_image_url_with_base(&s, Some(base.as_str())),
+                        ),
+                        other => other,
+                    };
+                    (k, val)
+                })
+                .collect(),
+        )),
+        other => other,
     }
 }
 

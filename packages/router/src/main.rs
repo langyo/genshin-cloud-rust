@@ -99,6 +99,20 @@ fn open_log_file() -> Option<std::fs::File> {
     }
 }
 
+/// 构造 `env_logger::Builder`：读取 `RUST_LOG` 环境变量过滤日志，未设置时默认 `info`
+/// （与 `Dockerfile` 的 `ENV RUST_LOG=info`、`packages/migration` 保持一致），
+/// 并保留 `LOG_DIR` 开启时的文件 Tee 输出。
+fn build_logger(file: Option<std::fs::File>) -> env_logger::Builder {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(file) = file {
+        builder.target(env_logger::Target::Pipe(Box::new(TeeTarget {
+            file: Some(file),
+        })));
+    }
+    builder
+}
+
 /// 优雅停机信号源：Ctrl+C 或（Unix 下）SIGTERM 二者先到者。
 ///
 /// 生产容器里 tini 把 `docker stop` 的 SIGTERM 转发给本进程（见 Dockerfile
@@ -147,14 +161,7 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
-    let mut builder = env_logger::Builder::new();
-    builder.filter(None, log::LevelFilter::Info);
-    if let Some(file) = open_log_file() {
-        builder.target(env_logger::Target::Pipe(Box::new(TeeTarget {
-            file: Some(file),
-        })));
-    }
-    builder.init();
+    build_logger(open_log_file()).init();
 
     // 启动即安装 Prometheus recorder（router() 内也有幂等调用，测试路径用）。
     _router::routes::observability::init_metrics();
@@ -309,4 +316,85 @@ fn is_connection_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_logger;
+    use std::sync::Mutex;
+
+    static RUST_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RustLogGuard(Option<String>);
+
+    impl RustLogGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var("RUST_LOG").ok();
+            // SAFETY: 进程内仅本模块测试经 RUST_LOG_LOCK 串行读写 RUST_LOG。
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var("RUST_LOG", v),
+                    None => std::env::remove_var("RUST_LOG"),
+                }
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for RustLogGuard {
+        fn drop(&mut self) {
+            // SAFETY: 同上，持有 RUST_LOG_LOCK 期间恢复原值。
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RUST_LOG", v),
+                    None => std::env::remove_var("RUST_LOG"),
+                }
+            }
+        }
+    }
+
+    fn matches(logger: &env_logger::Logger, level: log::Level, target: &str) -> bool {
+        let record = log::Record::builder().level(level).target(target).build();
+        logger.matches(&record)
+    }
+
+    #[test]
+    fn logger_honors_rust_log_and_defaults_to_info() {
+        let _lock = RUST_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 未设置 RUST_LOG 时默认 info
+        {
+            let _guard = RustLogGuard::set(None);
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Info);
+            assert!(matches(&logger, log::Level::Info, "_router"));
+            assert!(!matches(&logger, log::Level::Debug, "_router"));
+        }
+
+        // RUST_LOG=debug 生效
+        {
+            let _guard = RustLogGuard::set(Some("debug"));
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Debug);
+            assert!(matches(&logger, log::Level::Debug, "_router"));
+        }
+
+        // RUST_LOG=warn 收紧级别（info 被过滤）
+        {
+            let _guard = RustLogGuard::set(Some("warn"));
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Warn);
+            assert!(matches(&logger, log::Level::Warn, "_router"));
+            assert!(!matches(&logger, log::Level::Info, "_router"));
+        }
+
+        // 模块粒度过滤：RUST_LOG=error,_router=debug
+        {
+            let _guard = RustLogGuard::set(Some("error,_router=debug"));
+            let logger = build_logger(None).build();
+            assert!(matches(&logger, log::Level::Debug, "_router"));
+            assert!(!matches(&logger, log::Level::Info, "other_crate"));
+            assert!(matches(&logger, log::Level::Error, "other_crate"));
+        }
+    }
 }

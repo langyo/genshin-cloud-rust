@@ -67,7 +67,9 @@ pub async fn do_add(
     Ok(CommonResponse::new(Ok(res.last_insert_id)))
 }
 
-/// 更新标签类型（Java updateTagType：自环校验 + 父级 isFinal 联动 + 自身重算）
+/// 更新标签类型（Java updateTagType 同族的语义：自环校验 + 父级 isFinal
+/// 联动 + 自身重算）。部分更新：请求里缺省 / null 的字段保持库中原值；
+/// `version` 携带时按客户端版本校验（语义同 icon_type 的乐观锁）。
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -75,7 +77,7 @@ pub async fn do_update(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
-    if payload.id == payload.base.parent_id {
+    if Some(payload.id) == payload.base.parent_id {
         return Err(
             DomainError::Business("标签类型ID不允许与父ID相同，会造成自身父子".into()).into(),
         );
@@ -87,17 +89,38 @@ pub async fn do_update(
     else {
         return Ok(CommonResponse::new(Ok(false)));
     };
-    // 父级变化时联动新旧父级的末端标志；与本类型行同一事务。
+    // 乐观锁（请求 version 与库内当前版本不一致 → 业务错误；update_safety 的
+    // WHERE version 条件兜底并发窗口内的二次变更）
+    if let Some(v) = payload.version
+        && v != t.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+    // 父级显式变更时联动新旧父级的末端标志；与本类型行同一事务。
     let txn = pg.begin().await?;
-    if t.parent_id != payload.base.parent_id {
-        set_parent_is_final(&txn, payload.base.parent_id, false).await;
+    if let Some(new_parent_id) = payload.base.parent_id
+        && t.parent_id != new_parent_id
+    {
+        set_parent_is_final(&txn, new_parent_id, false).await;
         recalc_parent_is_final(&txn, t.parent_id, true).await;
     }
     let mut am: tag_type_model::ActiveModel = t.into();
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
+    am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
 
-    am.name = Set(payload.base.name);
-    am.parent_id = Set(payload.base.parent_id);
-    // Java updateTagTypeIsFinal(tagType)：无子级才是末端
+    // Java BeanUtils.copyNotNull 语义（本域无 Java 基线，沿用同族实现）：
+    // 请求里缺省 / null 的字段保持库中原值
+    if let Some(name) = payload.base.name {
+        am.name = Set(name);
+    }
+    if let Some(parent_id) = payload.base.parent_id {
+        am.parent_id = Set(parent_id);
+    }
+    // Java updateTagTypeIsFinal(tagType)：无子级才是末端（请求里的 isFinal
+    // 被重算覆盖，与 icon_type 同）
     let children = tag_type_model::Entity::find_safety()
         .filter(tag_type_model::Column::ParentId.eq(payload.id))
         .count(&txn)
@@ -128,36 +151,44 @@ pub async fn do_list(
         query =
             query.filter(tag_type_model::Column::Name.like(format!("%{}%", escape_like(&name))));
     }
-    if let Some(parent_id) = payload.parent_id {
-        query = query.filter(tag_type_model::Column::ParentId.eq(parent_id));
-    }
-    // typeIdList 语义（Java listTagType）：null → 根分类（parent_id=-1，不回退
-    // 全量）；[-1] → 根分类；[nodeId] → 其子级（parent_id IN）
-    // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
-    // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
-    // 会让同一连接上后到的调用一直失败。
-    match payload.type_id_list {
+    // 父级条件的单一来源，与 icon_type 列表同一口径（此前 parentId 与 typeIdList
+    // 会各自拼一个 ParentId 条件，AND 起来 `parent_id = X AND parent_id = -1`
+    // 恒空）：
+    // - `typeIdList` 优先，非 null 时数组**原样**进 `parent_id IN (...)`：
+    //   `[-1]` 取根分类、`[nodeId]` 取其直接子级、`[-1, 5]` 同时取根与 5 的
+    //   子级；`[0]` 这类非正单值不命中任何行，不再回退根分类；
+    // - `typeIdList` 缺省时 `parentId` 等价于 `typeIdList: [parentId]`；
+    // - 两者皆缺省 → 根分类（`parent_id = -1`，不回退全量）；
+    // - 空数组 → 空页且不发查询（MyBatis-Plus 对空集合拼出 `IN ()` 的非法
+    //   SQL，PostgreSQL 直接报错；Rust 不复刻该崩溃）。
+    let win = payload.page.resolve();
+    match payload
+        .type_id_list
+        .or_else(|| payload.parent_id.map(|p| vec![p]))
+    {
+        Some(type_list) if type_list.is_empty() => {
+            return Ok(CommonResponse::new(Ok(TagTypeListResponse {
+                total: 0,
+                list: vec![],
+                size: win.size,
+            })));
+        },
+        Some(type_list) => {
+            query = query.filter(tag_type_model::Column::ParentId.is_in(type_list));
+        },
         None => {
-            query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
-        },
-        Some(type_list) if !type_list.is_empty() => {
-            if type_list.contains(&-1) {
-                query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
-            } else {
-                query = query.filter(tag_type_model::Column::ParentId.is_in(type_list));
-            }
-        },
-        Some(_) => {
+            // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用
+            // SQL 文本，而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对
+            // 参数类型，宽度不同会让同一连接上后到的调用一直失败。
             query = query.filter(tag_type_model::Column::ParentId.eq(-1i64));
         },
     }
 
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
 
     let total = query.clone().count(db).await? as i64;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     let list: Vec<TagTypeVO> = items
         .into_iter()
@@ -179,7 +210,7 @@ pub async fn do_list(
     Ok(CommonResponse::new(Ok(TagTypeListResponse {
         total,
         list,
-        size: size as i64,
+        size: win.size,
     })))
 }
 

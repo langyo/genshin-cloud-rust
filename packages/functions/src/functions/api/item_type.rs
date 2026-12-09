@@ -249,7 +249,7 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
-    self_flag: bool,
+    self_flag: i64,
     payload: ItemTypeListRequest,
 ) -> Result<CommonResponse<ItemTypeListResponse>> {
     let db = &db.pg_conn;
@@ -257,37 +257,57 @@ pub async fn do_get_list(
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     let mut query = item_type_model::Entity::find_safety()
         .filter(item_type_model::Column::HiddenFlag.is_in(allowed));
-    // self=1 查询子级（前端唯一用法，body typeIdList: [-1] 取根 / [nodeId] 取子级）；
-    // self=0 按 Java 语义查询自身（typeIdList 含 -1 不过滤，否则 id IN typeIdList）
-    // Java listItemType 空 typeIdList 语义：self=0（查自身）→ 空页；self=1
-    //（查子级）→ 根分类（parent IN [-1]）。均不做全量回退。
-    let type_list = payload.type_id_list.clone().unwrap_or_default();
-    if type_list.is_empty() {
-        if !self_flag {
+    // Java ItemTypeService.listItemType（ItemTypeService.java:53-80）的
+    // typeIdList 口径：self=0（查自身）→ 非空列表原样进 `id IN (...)`（含 -1
+    // 也一样，id=-1 不存在 → 空页），null / 空列表 → 空页（total=0）；
+    // self=1（查子级）→ 非空列表原样进 `parent_id IN (...)`（不滤负数、不
+    // 特判 -1），null / 空列表 → `parent_id IN (-1)`（根分类）。此前 Rust 在
+    // self=0 时「含 -1 就不过滤」返回了全量、在 self=1 混用 `[-1, 5]` 时丢掉
+    // 5 的子级（评测报告「分类列表过滤」项）。
+    //
+    // 保留的登记偏离（PR #104 与前端对齐的树契约）：根类型的判定带
+    // `parent_id = id`（自指顶层）扩展 —— 前端 typeManager 以 `[-1]` 取根。
+    // `self` 只认 Java 的 0 / 1 两个分支（`self.equals(0)` / `self.equals(1)`）；
+    // 其它值两个分支都不进，`new Page<>()` 原样返回：total 0、size 10、空页。
+    let self_is_children = match self_flag {
+        0 => false,
+        1 => true,
+        _ => {
             return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
                 total: 0,
                 items: vec![],
-                size: Ord::min(payload.page.size.unwrap_or(10), 200) as i64,
+                // Java `new Page<>()` 的缺省 size 是 10，不是请求值。
+                size: 10,
+            })));
+        },
+    };
+    let type_list = payload.type_id_list.clone().unwrap_or_default();
+    // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
+    // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
+    // 会让同一连接上后到的调用一直失败。
+    let root_or_self = || {
+        sea_orm::Condition::any()
+            .add(item_type_model::Column::ParentId.eq(-1i64))
+            .add(Expr::col(item_type_model::Column::ParentId).equals(item_type_model::Column::Id))
+    };
+    if type_list.is_empty() {
+        if !self_is_children {
+            return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
+                total: 0,
+                items: vec![],
+                // Java 这条分支是 `itemTypePage.setTotal(0L)`，page 仍是构造时的
+                // `new Page<>()` → size 固定 10（不随请求 size 变化）。
+                size: 10,
             })));
         }
-        // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
-        // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
-        // 会让同一连接上后到的调用一直失败。
-        query = query.filter(
-            sea_orm::Condition::any()
-                .add(item_type_model::Column::ParentId.eq(-1i64))
-                .add(
-                    Expr::col(item_type_model::Column::ParentId)
-                        .equals(item_type_model::Column::Id),
-                ),
-        );
-    } else if self_flag {
-        // typeIdList 语义（物品类型树）：[-1] 返回根类型（parent_id=-1 或自指顶层），
-        // [nodeId] 返回其子级（parent_id IN typeIdList）
+        query = query.filter(root_or_self());
+    } else if self_is_children {
         if type_list.contains(&-1) {
+            // Java：`parent_id IN (typeIdList 原样)`；此处额外并上自指顶层扩展，
+            // 使 `[-1]` / `[-1, 5]` 同时返回根分类（含自指）与 5 的子级。
             query = query.filter(
                 sea_orm::Condition::any()
-                    .add(item_type_model::Column::ParentId.eq(-1i64))
+                    .add(item_type_model::Column::ParentId.is_in(type_list))
                     .add(
                         Expr::col(item_type_model::Column::ParentId)
                             .equals(item_type_model::Column::Id),
@@ -296,17 +316,17 @@ pub async fn do_get_list(
         } else {
             query = query.filter(item_type_model::Column::ParentId.is_in(type_list));
         }
-    } else if !type_list.contains(&-1) {
+    } else {
+        // self=0：Java 原样 `id IN (typeIdList)` —— 不再对 -1 特判跳过滤。
         query = query.filter(item_type_model::Column::Id.is_in(type_list));
     }
 
-    let size_raw = payload.page.size.unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await?;
-    let mut items = query.limit(size).offset(offset).all(db).await?;
+    let mut items = query.limit(win.limit).offset(win.offset).all(db).await?;
     // Java ItemTypeService.listItemType：取到当页记录后按 sortIndex 降序排
     // （内存排序，发生在分页之后，不改变分页结果）。
     items.sort_by_key(|it| std::cmp::Reverse(it.sort_index));
@@ -337,7 +357,7 @@ pub async fn do_get_list(
     let body = ItemTypeListResponse {
         total: total as i64,
         items: items_val,
-        size: size as i64,
+        size: win.size,
     };
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(body)).with_users(users))

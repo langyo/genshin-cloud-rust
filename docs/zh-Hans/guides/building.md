@@ -122,6 +122,16 @@ schema 里的表）**和独占的 Redis 实例**（BinaryMD5 结果缓存在硬�
 1 号库，见 `packages/database/src/lib.rs`，键形如 `binmd5:result:{epoch}:…`）。
 Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`。
 
+CI 的 `DB integration` job 在同一个库里按字母序一次调用运行十个真库二进制
+（`api_db`、`marker_create_validation`、`oauth_client_db`、`redis_cache_db`、
+`score_parity_test`、`system_contract_db`、`tag_domain`、`user_db`、
+`write_integrity_db`、`write_validation`）。在这个顺序下要守住两条规则：用自增
+id 播种、且前序套件用过显式 id 时，自己把序列对齐到 `max(id) + 1`（`write_validation`
+与 `marker_create_validation` 对 `sys_user` / `marker` 这样做——`api_db` 用显式
+id 播种这两张表且不推进序列）；不要依赖别的二进制恰好建好的表（`redis_cache_db` 用的
+是 `api_db` 建的 `area` 表），自己建。在同一个 schema 里重复运行前先重建 schema
+并清空 Redis——套件会留下行、序列状态和带 epoch 的结果缓存。
+
 ## CI（GitHub Actions）
 
 `.github/workflows/` 下共有 11 个工作流：
@@ -134,7 +144,8 @@ Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`
   `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres + Redis，
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、显式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   运行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-  `write_validation`、`oauth_client_db`、`system_contract_db` 七个二进制，不含
+  `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
+  `score_parity_test`、`marker_create_validation` 十个二进制，不含
   `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 触发策略起仅手动
   `workflow_dispatch` 运行，按 PR 号以 `celestia-devtools` 校验提交主题。
@@ -148,7 +159,8 @@ Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`
 - **`ci-cache.yml`**：`CI Cache Policy` 检查（`master` push 或手动触发）。
 - **`docker.yml`**：`Build image`（PR 上验证构建；官方仓 `kongying-tavern`
   的 `master` push 与 `v*` tag 构建并推送 GHCR 生产镜像）。
-- **`docs.yml`**：`docs/**`（或 `docs.yml`）变更时用 `lagrange` 构建多语言
-  文档并部署到 GitHub Pages。
+- **`docs.yml`**：`docs/**`（或 `docs.yml`）变更时检出钉住的 `lagrange`
+  v0.3.48 源码，先构建其 hikari shell 渲染器，再经它构建多语言文档并部署到
+  GitHub Pages。
 
 本地 `just ci` 即为 CI 的等价命令，提交前跑一遍可避免流水线红灯。

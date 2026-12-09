@@ -72,12 +72,15 @@ pub struct ItemRequest {
 pub struct ItemAddRequest {
     /// 地区 ID
     pub area_id: i64,
-    /// 默认描述模板
-    #[serde(default)]
-    pub default_content: String,
-    /// 默认点位计数
-    #[serde(default)]
-    pub default_count: i64,
+    /// 默认描述模板（Java `ItemVo.defaultContent` 是 `String`：缺省 / null 都
+    /// 落库 NULL——MyBatis-Plus 对 null 字段不进 INSERT，列无默认值；
+    /// 数字 / 布尔按 Jackson 标量强转为文本）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub default_content: Option<String>,
+    /// 默认点位计数（Java `Integer`：缺省 / null 不进 INSERT，落库默认 **1**，
+    /// `item.default_count` 列的默认值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub default_count: Option<i64>,
     /// 默认刷新时间
     pub default_refresh_time: Option<i64>,
     /// 权限屏蔽标记
@@ -100,9 +103,11 @@ pub struct ItemAddRequest {
     /// 存量数据可能为 null，缺失或 null 均接受
     #[serde(default)]
     pub special_flag: Option<i64>,
-    /// 物品类型 ID 列表
-    #[serde(default)]
-    pub type_id_list: Vec<i64>,
+    /// 物品类型 ID 列表（Java `List<Long>`：缺省 / null 都跳过类型关联写入；
+    /// 元素接受数字字符串，列表内 null 元素跳过——与更新路径
+    /// `ItemUpdateData.type_id_list` 同一解析口径）
+    #[serde(default, deserialize_with = "jackson::optional_id_list")]
+    pub type_id_list: Option<Vec<i64>>,
 }
 
 /// 物品更新数据结构（Java `ItemVo`：全部字段可空，缺省 / `null` 保持库中原值）
@@ -154,15 +159,6 @@ pub struct ItemUpdateData {
     pub type_id_list: Option<Vec<i64>>,
 }
 
-/// 物品列表查询排序枚举
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ItemSort {
-    #[serde(rename = "sortIndex-")]
-    SortIndexDesc,
-    #[serde(rename = "sortIndex+")]
-    SortIndexAsc,
-}
-
 /// 物品筛选请求模型
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,8 +167,13 @@ pub struct ItemFilterRequest {
     pub area_id_list: Option<Vec<i64>>,
     /// 物品名，模糊查询
     pub name: Option<String>,
-    /// 排序
-    pub sort: Option<Vec<ItemSort>>,
+    /// 排序（Java `List<String> sort`：数字 / 布尔标量强转为文本，未知键由
+    /// 业务层忽略而非 400 —— Java 的 SortConfig 只注册 sortIndex）
+    #[serde(
+        default,
+        deserialize_with = "crate::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     /// 特殊标记
     pub special_flag: Option<f64>,
     /// 末端物品类型 ID 列表

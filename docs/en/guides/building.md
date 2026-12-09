@@ -139,6 +139,21 @@ instance** (BinaryMD5 results live in hard-coded Redis DB `1` under
 `binmd5:result:{epoch}:…`, see `packages/database/src/lib.rs`). On Windows,
 keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 
+The CI `DB integration` job runs ten DB-backed binaries in one invocation,
+alphabetically, against the same database (`api_db`,
+`marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
+`score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
+`write_integrity_db`, `write_validation`). Two rules keep a suite sound in
+that order: if your suite seeds through an auto-increment id after a suite
+that used explicit ids, align the sequence to `max(id) + 1` yourself
+(`write_validation` and `marker_create_validation` do this for `sys_user` /
+`marker`, the tables `api_db` seeds explicitly without advancing the
+sequence), and never rely on a table another binary happens to
+create (`redis_cache_db` uses the `area` table `api_db` creates) — create it
+yourself. Re-running in the same schema needs a fresh schema and a flushed
+Redis first: the suites leave rows, sequence state and epoch-keyed result
+caches behind.
+
 ## CI
 
 GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
@@ -156,7 +171,7 @@ GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
 | `bench.yml` | Criterion benchmarks with a Postgres service (`GCS_TEST_DB=1`, quick-mode flags); informational. |
 | `ci-cache.yml` | `CI Cache Policy` check on `master` push and manual `workflow_dispatch`. |
 | `docker.yml` | `Build image`: verifies the Docker build on PRs; publishes to GHCR on official-repo (`kongying-tavern`) `master` pushes and `v*` tags. |
-| `docs.yml` | On changes under `docs/**` (or `docs.yml`): builds the multilingual site with `lagrange` and deploys to GitHub Pages. |
+| `docs.yml` | On changes under `docs/**` (or `docs.yml`): checks out the pinned `lagrange` v0.3.48 sources, builds its hikari shell renderer, builds the multilingual site through it, and deploys to GitHub Pages. |
 
 Note: CI runs clippy with `-D warnings` across the whole workspace; the
 hand-maintained revision-history file was retired in favor of merged PRs as

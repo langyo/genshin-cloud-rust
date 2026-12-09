@@ -16,45 +16,11 @@ pub enum NoticeChannel {
     Web,
 }
 
-/// 公告排序枚举（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig`
-/// 条目：id / title / sortIndex / validTimeStart / validTimeEnd / isValid /
-/// validType / updateTime，`+` 升序、`-` 倒序）
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum NoticeSort {
-    #[serde(rename = "id+")]
-    IdAsc,
-    #[serde(rename = "id-")]
-    IdDesc,
-    #[serde(rename = "isValid+")]
-    IsValidAsc,
-    #[serde(rename = "isValid-")]
-    IsValidDesc,
-    #[serde(rename = "sortIndex+")]
-    SortIndexAsc,
-    #[serde(rename = "sortIndex-")]
-    SortIndexDesc,
-    #[serde(rename = "title+")]
-    TitleAsc,
-    #[serde(rename = "title-")]
-    TitleDesc,
-    #[serde(rename = "updateTime+")]
-    UpdateTimeAsc,
-    #[serde(rename = "updateTime-")]
-    UpdateTimeDesc,
-    #[serde(rename = "validTimeEnd+")]
-    ValidTimeEndAsc,
-    #[serde(rename = "validTimeEnd-")]
-    ValidTimeEndDesc,
-    #[serde(rename = "validTimeStart+")]
-    ValidTimeStartAsc,
-    #[serde(rename = "validTimeStart-")]
-    ValidTimeStartDesc,
-    #[serde(rename = "validType+")]
-    ValidTypeAsc,
-    #[serde(rename = "validType-")]
-    ValidTypeDesc,
-}
-
+/// 公告排序（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig` 条目：
+/// id / title / sortIndex / validTimeStart / validTimeEnd / isValid /
+/// validType / updateTime，wire 形态 `字段+` 升序 / `字段-` 倒序）—— 请求
+/// 模型里按 Jackson `List<String>` 解析（数字 / 布尔标量强转为文本；未知键
+/// 由业务层忽略而非 400）。
 use crate::models::wrapper::Pagination;
 
 /// 公告添加请求（Java `NoticeVo` 字段全部可空，Jackson 缺省 ≡ null）
@@ -86,7 +52,11 @@ pub struct NoticeListRequest {
         deserialize_with = "crate::models::marker::jackson::optional_bool"
     )]
     pub get_valid: Option<bool>,
-    pub sort: Option<Vec<NoticeSort>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     pub title: Option<String>,
     /// 数据转换器（Java `NoticeSearchDto.transformer` 是自由字符串）：未知取值
     /// 原样忽略（Java `HtmlTransformerEnum.find` 返回 null 时内容不变），
@@ -162,4 +132,39 @@ pub struct NoticeListResponse {
 #[serde(rename_all = "camelCase")]
 pub struct NoticeAddResponse {
     pub id: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `transformer` 是自由字符串（Java `NoticeSearchDto.transformer`：
+    /// `String`），`HtmlTransformerEnum.find` 查不到的取值原样忽略、内容不变。
+    /// 评测 P3（report2.txt #279）的「未知 transformer 取值 Rust 400」：
+    /// 修复前该字段是 `Option<NoticeTransformer>` 枚举，未知值反序列化失败
+    /// 被 400——任何字符串都必须能解析，本用例在未修复代码上失败。
+    #[test]
+    fn notice_list_transformer_is_a_free_string() {
+        for value in ["Unity", "unity", "OTHER", "whatever-value", "", "  Unity  "] {
+            let req: NoticeListRequest = serde_json::from_value(serde_json::json!({
+                "transformer": value,
+            }))
+            .unwrap_or_else(|e| panic!("transformer {value:?} must parse: {e}"));
+            assert_eq!(req.transformer.as_deref(), Some(value), "{value}");
+        }
+        // 缺省 / null → None
+        let req: NoticeListRequest =
+            serde_json::from_value(serde_json::json!({})).expect("missing transformer");
+        assert_eq!(req.transformer, None);
+        let req: NoticeListRequest = serde_json::from_value(serde_json::json!({
+            "transformer": null,
+        }))
+        .expect("null transformer");
+        assert_eq!(req.transformer, None);
+        // 非字符串形态 Jackson 同样拒绝（String 字段）
+        assert!(
+            serde_json::from_value::<NoticeListRequest>(serde_json::json!({"transformer": 5}))
+                .is_err()
+        );
+    }
 }

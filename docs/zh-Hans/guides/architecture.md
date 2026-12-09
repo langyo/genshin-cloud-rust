@@ -89,3 +89,20 @@ handler 用它把并发冲突暴露给客户端，删除按 id 仍保持容忍�
 本地默认地址为 `127.0.0.1:5432`（Postgres）与 `127.0.0.1:6379`（Redis，档案
 结果缓存固定使用 1 号库）；MinIO 保持默认 `http://localhost:9000`——配套的
 `docker-compose` 栈见 `dev.compose.yml`。
+
+## 配置开关
+
+布尔环境开关由同一张真值表解析（`packages/utils/src/env_flags.rs`）。默认关闭的
+开关（`REDIS_REQUIRED`、`SKIP_ACCESS_POLICY`、`JWT_ACCEPT_HS256`、
+`TRUST_PROXY_HEADERS`）只有 `1` / `true` / `yes` / `on`（去首尾空白、大小写不敏感）
+才开启；默认开启的 `WS_AUTH_REQUIRED` 只有 `0` / `false` / `no` / `off` 才关闭。
+其余写法一律保持默认——`REDIS_REQUIRED=TRUE` 不会静默保持关闭，
+`TRUST_PROXY_HEADERS=false` 不会静默信任可伪造的请求头。
+
+`TRUST_PROXY_HEADERS` 开启后依次从 `X-Real-IP`、`X-Forwarded-For` 取客户端地址；
+不是 IP 地址的值被忽略并试下一个候选，都不可用则回退连接地址。
+
+图片地址改写（`ICON_PROXY_BASE`）位于 `functions/src/functions/api/mod.rs`，只在
+构建响应时施加——图标列表 / 单个 VO、`icon_doc` 与 `tag_doc` 档案、标签单个 / 列表
+VO、上传返回的 `fileUrl`——从不改写库里的值，并且幂等：已经是 `/cdn/img-proxy`
+形态的地址先解回源站再包裹，重复提交代理地址不会再嵌套一层。

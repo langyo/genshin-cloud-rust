@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "_database"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "_utils",
  "anyhow",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "_functions"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "_database",
  "_utils",
@@ -36,7 +36,6 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "bytes",
- "bzip2",
  "chrono",
  "criterion",
  "encoding_rs",
@@ -64,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "_migration"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "_database",
  "anyhow",
@@ -76,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "_router"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "_database",
  "_functions",
@@ -118,15 +117,13 @@ dependencies = [
 
 [[package]]
 name = "_utils"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bcrypt",
- "bzip2",
  "chrono",
- "env_logger",
  "jsonwebtoken",
  "log",
  "once_cell",
@@ -2087,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "genshin-cloud-tests"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "_database",
  "_functions",

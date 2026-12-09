@@ -79,6 +79,10 @@ job 不執行它。
 - [ ] 與欄位比較的整數帶該欄位的 Rust 型別（`-1i64` / `0i32`）：sqlx 按
   SQL 文字快取預編譯語句，同一句 SQL 背後出現兩種寬度會在連線池的連線上
   失敗——`source_guard` 測試拒絕裸字面量
+- [ ] 分頁端點統一經 `Pagination::resolve()` 取視窗，不自行截斷 `size` 或計算
+  偏移；排序鍵按 Java `List<String>` 解析，未知鍵忽略
+- [ ] 真庫用例在同庫順序執行下成立：用自增 id 播種前先對齊序列；用例依賴的表
+  自己建，不指望排在前面的二進位目標恰好建過
 - [ ] DTO 在 `utils` 包，業務層不直接返回 sea-orm `Model`
 - [ ] 路由統一用 `ExtractAuthInfo` + `CommonResponse`
 - [ ] 冒煙測試覆蓋至少 list/get/add/update/delete 五個路徑

@@ -42,13 +42,10 @@ use _utils::{
     jwt::AuthInfo,
     models::{
         AreaListRequest, HistoryListRequest, IconListRequest, IconTypeListRequest,
-        ItemFilterRequest, ItemSort, ItemTypeListRequest, MarkerLinkListRequest, Pagination,
-        SysUserVO,
-        notice::{NoticeListRequest, NoticeSort},
+        ItemFilterRequest, ItemTypeListRequest, MarkerLinkListRequest, Pagination, SysUserVO,
+        notice::NoticeListRequest,
     },
-    types::{
-        HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole, UserSort,
-    },
+    types::{HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole},
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1042,7 +1039,7 @@ async fn item_list_with_sort_appends_the_id_tiebreak() {
         .append_query_results([Vec::<marker_item_link::Model>::new()]);
     let db = db_map(mock);
     let payload = ItemFilterRequest {
-        sort: Some(vec![ItemSort::SortIndexDesc]),
+        sort: Some(vec!["sortIndex-".into()]),
         page: Pagination {
             current: Some(2),
             size: Some(50),
@@ -1459,7 +1456,7 @@ async fn notice_list_applies_requested_sort_keys() {
             .collect::<Vec<_>>()]);
     let db = db_map(mock);
     let payload = NoticeListRequest {
-        sort: Some(vec![NoticeSort::IsValidDesc, NoticeSort::SortIndexDesc]),
+        sort: Some(vec!["isValid-".into(), "sortIndex-".into()]),
         ..notice_request()
     };
 
@@ -1547,9 +1544,21 @@ async fn invitation_list_attaches_creator_and_updater_users() {
         ]]);
     let db = db_map(mock);
 
-    let resp = invitation::do_list(&db, auth(1, SystemUserRole::Admin), None, None, None, 10, 1)
-        .await
-        .expect("invitation list");
+    let window = _utils::models::PageWindow {
+        limit: 10,
+        offset: 0,
+        size: 10,
+    };
+    let resp = invitation::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        None,
+        None,
+        None,
+        window,
+    )
+    .await
+    .expect("invitation list");
 
     let wire = serde_json::to_value(&resp).expect("serialize envelope");
     assert_success_envelope(&wire);
@@ -1870,7 +1879,7 @@ async fn item_type_list_and_all_match_java_vo_without_icon_tag() {
     let resp = item_type::do_get_list(
         &db,
         auth(7, SystemUserRole::MapManager),
-        true,
+        1,
         ItemTypeListRequest {
             type_id_list: Some(vec![-1]),
             page: Pagination {
@@ -2023,8 +2032,7 @@ async fn action_log_list_carries_audit_fields_and_users() {
         None,
         None,
         Some(vec!["updateTime-".into()]),
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("action log list");
@@ -2073,8 +2081,7 @@ async fn action_log_unknown_and_blank_action_filters_match_java() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("unknown action returns empty page");
@@ -2105,8 +2112,7 @@ async fn action_log_unknown_and_blank_action_filters_match_java() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("blank action");
@@ -2135,8 +2141,7 @@ async fn device_list_carries_audit_fields_and_ip_region() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("device list");
@@ -2181,7 +2186,7 @@ async fn user_list_filters_use_escaped_substring_like_and_ignore_empty_role_ids(
         },
         Some("100%_nick".into()),
         Some(vec![SystemUserRole::Admin, SystemUserRole::MapManager]),
-        Some(vec![UserSort::NicknameReverse, UserSort::Id]),
+        Some(vec!["nickname-".into(), "id+".into()]),
         Some("adm_in%1".into()),
     )
     .await
@@ -2223,7 +2228,7 @@ async fn user_list_filters_use_escaped_substring_like_and_ignore_empty_role_ids(
             },
             Some("   ".into()),
             role_ids,
-            Some(vec![UserSort::CreateTimeReverse]),
+            Some(vec!["createTime-".into()]),
             Some(String::new()),
         )
         .await
@@ -2255,4 +2260,79 @@ async fn res_get_unresolved_returns_empty_string_resource_upload_vo() {
         assert_eq!(wire["data"], json!({"filePath": "", "fileUrl": ""}));
         assert_eq!(keys_sorted(&wire["data"]), ["filePath", "fileUrl"]);
     }
+}
+
+/// 邀请列表的分页与排序走全仓统一的窗口与宽松排序（wave 2 收尾补齐）：
+/// - `sort` 是 Java `List<String>`——未知键、无 +/- 后缀的串忽略（修复前是
+///   `Vec<InvitationSort>` 严格反序列化，未知键直接 400）；注册键仍生效；
+/// - 窗口来自 `Pagination::resolve()`，`size < 0` 时回显请求值而不是夹紧后的
+///   10000，偏移由窗口给出（修复前业务层自算 `(current-1)*size`，`current = 0`
+///   时算出负偏移被 `saturating_sub` 兜成 0 但回显值仍是夹紧值）。
+#[tokio::test]
+async fn invitation_list_uses_the_shared_window_and_lenient_sorts() {
+    let run = |sort: Option<Vec<String>>, window: _utils::models::PageWindow| async move {
+        let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(0)]])
+            .append_query_results([Vec::<sys_user_invitation::Model>::new()]);
+        let db = db_map(mock);
+        let resp = invitation::do_list(
+            &db,
+            auth(1, SystemUserRole::Admin),
+            None,
+            None,
+            sort,
+            window,
+        )
+        .await
+        .expect("invitation list accepts lenient sort keys and the shared window");
+        let wire = serde_json::to_value(&resp).expect("serialize envelope");
+        let sql = sql_log(db);
+        assert_eq!(sql.len(), 2, "count + page: {sql:?}");
+        (wire, sql[1].clone())
+    };
+
+    let (wire, sql) = run(
+        Some(vec!["qq+".into(), "username".into(), "7".into()]),
+        _utils::models::PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
+    )
+    .await;
+    assert!(
+        !sql.contains("ORDER BY"),
+        "unknown keys must be skipped: {sql}"
+    );
+    assert_eq!(wire["data"]["size"], 10);
+
+    let (_, sql) = run(
+        Some(vec!["username-".into()]),
+        _utils::models::PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
+    )
+    .await;
+    assert!(
+        sql.contains(r#"ORDER BY "sys_user_invitation"."username" DESC"#),
+        "registered keys still apply: {sql}"
+    );
+
+    // size < 0 的窗口：全量读取上限 10000、真实总数、回显 -1（与其余列表一致）。
+    let (wire, sql) = run(
+        None,
+        _utils::models::PageWindow {
+            limit: 10_000,
+            offset: 0,
+            size: -1,
+        },
+    )
+    .await;
+    assert_eq!(wire["data"]["size"], -1, "the wire echoes the request size");
+    assert!(
+        sql.contains("LIMIT 10000 OFFSET 0"),
+        "the negative size fetches a full page under the guard: {sql}"
+    );
 }

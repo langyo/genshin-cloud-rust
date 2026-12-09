@@ -27,7 +27,8 @@ Rust 後端的目標是與 Java 參考實現 `genshin-map-cloud` 功能對齊。
 - 全部七個批次主體已落地，五層貫通（實體 → DTO → 業務 → 路由 → 測試）。
   真庫業務斷言分佈在 `api_db_test.rs`、`write_validation_test.rs`、
   `write_integrity_db_test.rs`、`redis_cache_db_test.rs`、`user_db_test.rs` 與
-  `oauth_client_db_test.rs` 與 `system_contract_db_test.rs`（CI `DB integration`
+  `oauth_client_db_test.rs`、`system_contract_db_test.rs`、`tag_domain_test.rs`、
+  `score_parity_test.rs` 與 `marker_create_validation_test.rs`（CI `DB integration`
   job 攜帶
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 執行，連不上 Postgres / Redis 時直接失敗
   fail-closed），另加本地全棧含 MinIO 執行的 `res_db_test.rs`：覆蓋 area
@@ -83,7 +84,8 @@ zh-Hans 版逐條記錄）：
 - oauth token 補 GET 方法與 urlencoded body 通道。
 - 邀請碼查詢返回精簡 VO；`HistoryOperationType` 補 IconTag=5；
 
-marker 新增請求欄位放寬為 serde 缺省。
+marker 新增請求欄位放寬為 serde 缺省（`markerTitle/itemList/markerCreatorId/hiddenFlag`，
+不含 `position`；見 2026-12-09 第二波）。
 
 ## 2026-10 第二波（遺留項落實）
 
@@ -98,7 +100,8 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 
 - **圖片直鏈統一改寫**：`ICON_PROXY_BASE` 現對 icon 響應、res 的
 
-`fileUrl` 與 `tag_doc` 一併生效。
+`fileUrl` 與 `tag_doc` 一併生效（開發期 MinIO 圖床無 CORS 標頭）。生效範圍與
+冪等語義見下文 2026-12-09 第二波，以那裏為準。
 
 - **`item_type` 更新請求** hiddenFlag 放寬為 serde 缺省。
 - **WS 契約更新**：確認最新前端已遷 socket.io；遷移前本地樹的
@@ -175,7 +178,9 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
   `DELETE /system/invitation/{id}` 冪等（恆 `data:true`）。
 
 - **`POST /api/score/data` 與 `/generate`**：查詢範圍對齊到 +08:00 日曆日
-  （Java `calculateSpan`），首尾兩個不完整日不再被丟棄。
+  （Java `calculateSpan`），首尾兩個不完整日不再被丟棄。（更正：Rust 是有意按
+  +08:00 對齊，Java 的日界取自 JVM 預設時區——容器部署即 UTC；見下文
+  2026-12-09 第二波。）
 
 有意不複製（Java 的缺陷或崩潰）：`isTraverse` 缺省、點位 `id` 缺省、點位
 `itemList` 缺省、地區不存在時的更新 / 刪除——Java 均為 NPE 500；地區名過長時
@@ -345,10 +350,11 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 查權限掩碼表）。
 
-本波次未處理、留待跟進：各分頁域 200 條的 `size` 上限會截斷前端按 500 條/頁
-發起的全量同步（Java 無上限）；邀請列表的 `code` / `username` 在 Java 側是模糊
+本波次未處理、留待跟進：邀請列表的 `code` / `username` 在 Java 側是模糊
 匹配；公告的 `transformer`（HTML → Unity 富文本）尚未實現。（`item_type` /
-`area` 列表的 `users` 字典與用戶列表的 `username` 模糊搜尋已補齊。）
+`area` 列表的 `users` 字典與用戶列表的 `username` 模糊搜尋已補齊；~~各分頁域
+200 條的 `size` 上限會截斷前端按 500 條/頁發起的全量同步~~ ——2026-12-09
+第二波閉合：上限改為登記在案的 10000 行防護上限，見下文「分頁與列表過濾」。）
 
 ## 2026-12-01 業務層線協議對齊波次
 
@@ -551,9 +557,10 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
     失敗；未設定時降級並列印提示；
   - `res_db` 需要 MinIO；CI 的 `DB integration` job 不跑它；
   - CI 的 `DB integration` job 現在帶 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 並
-    顯式設定 `DB_HOST` / `REDIS_HOST`，只跑 `user_db`、`api_db`、
-    `redis_cache_db`、`write_integrity_db`、`write_validation`、
-    `oauth_client_db`、`system_contract_db` 七個二進位目標；
+    顯式設定 `DB_HOST` / `REDIS_HOST`，一次呼叫按字母序跑十個二進位目標
+    （`user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+    `write_validation`、`oauth_client_db`、`system_contract_db`，以及第二波
+    加入的 `tag_domain`、`score_parity_test`、`marker_create_validation`）；
   - 本地並行跑多個工作區時，每個 runner 必須用獨佔的 `DB_SCHEMA`（這些
     測試會刪並重建所設定 schema 裏的表）**和獨佔的 Redis 實例**：後端把
     檔案結果快取在 Redis 的 1 號庫（庫號在 `packages/database/src/lib.rs`
@@ -658,8 +665,269 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   `updateTime-`**（Java `SysUserDao.searchPage` 的 SortConfig 註冊了 id /
   nickname / createTime / updateTime 四組；此前 Rust 反序列化 400）。
 
+## 2026-12-09 第二波修復（配置陷阱 / 標籤域 / 積分演算法 / 點位與物品 / 資源上傳）
+
+對照第二輪評測（2026-12-08）逐項核實 Java 凍結倉原始碼後的修復，以及 Java 自身
+行為有誤或 Rust 另有加固時的登記。tag 域在 Java 側不存在，它的一致性基準是相鄰域
+（`icon` / `icon_type`）。
+
+### 配置陷阱
+
+- **布林開關共用一張真值表**（`packages/utils/src/env_flags.rs`）：預設關閉的開關
+  只有 `1` / `true` / `yes` / `on`（去首尾空白、大小寫不敏感）才開啟，其餘寫法一律
+  保持關閉——`REDIS_REQUIRED`、`SKIP_ACCESS_POLICY`、`JWT_ACCEPT_HS256`、
+  `TRUST_PROXY_HEADERS`；預設開啟的 `WS_AUTH_REQUIRED` 只有 `0` / `false` / `no` /
+  `off` 才關閉。此前前三個開關只認小寫的 `true`（`REDIS_REQUIRED=TRUE` 會在 Redis
+  不可達時靜默降級而不是 fail-closed），而 `TRUST_PROXY_HEADERS` 只要存在（哪怕值是
+  `false` 或空字串）就信任代理標頭，客戶端可以偽造來源位址。
+- **代理標頭解析**（`TRUST_PROXY_HEADERS` 開啟時）：依序取 `X-Real-IP`、
+  `X-Forwarded-For`，不是 IP 位址的值（如 `not-an-ip`）忽略並試下一個，都不可用則
+  回退連線位址——此前非法值直接變成 HTTP 500。相對 Java
+  `ClientUtils.getClientIpv4` 的刻意差異：查標頭順序相反（Java 先
+  `X-Forwarded-For`）；Java 還讀 `Proxy-Client-IP` / `WL-Proxy-Client-IP` /
+  `HTTP_CLIENT_IP` / `HTTP_X_FORWARDED_FOR` 四個同樣可偽造的標頭，Rust 只認兩個；
+  Java 只認 IPv4，Rust 也接受 IPv6。
+- **`REDIS_REQUIRED` 的作用範圍**：只管 `oauth_parse_token` /
+  `oauth_refresh_token`。登入失敗計數與 IP 限流不讀它——Redis 不可用時恆降級為
+  行程內 map。
+- **`RUST_LOG` 生效**：日誌按 `env_logger` 指令過濾（如 `debug`、
+  `info,_router=warn`），未設定時為 `info`；此前級別寫死，`RUST_LOG=debug`
+  無效。`LOG_DIR` 的檔案輸出不變。
+- **部署腳本與範本**：`deploy/deploy.sh` 去掉 `HOST_PORT` 首尾空白，`::` /
+  `[::]:` 綁定與 `0.0.0.0:` 一樣列印回環存取位址，健康檢查改用行程 substitution
+  讀 `docker compose ps`（`pipefail` 下 `grep -q` 提前退出會把健康容器誤判為不
+  健康）；`deploy/docker-compose.yml` 的 `REDIS_HOST` / `REDIS_PORT` 可經
+  `deploy/.env` 覆寫為外部 Redis；兩個 `.env.example` 的註釋按實際執行行為重寫，
+  範例位址一律用佔位網域；`just run` 載入根目錄 `.env`（shell 環境變數優先，
+  `.env` 不存在時忽略，只作用於 `run`）。
+- **各 crate 繼承 workspace 的套件欄位**（`authors` / `edition` / `publish` /
+  `rust-version`），宣告的 MSRV 對每個 crate 生效。
+- **文件站建置**：`docs.yml` 不再下載最新版 lagrange 預編譯二進位，改為檢出固定的
+  v0.3.48 原始碼並建置其 `packages/webui` 渲染器（見建置指南）。
+
+### 標籤域（tag / tag_type）
+
+Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` 相同契約的變更。
+
+- **`PUT /api/tag/add`** 改答統一信封 `R<Long>`（`data` = 新標籤 id），不再是裸
+  `{"id": N}`。**破壞性 wire 變更**——管理端前端不呼叫該路由。
+- **`POST /api/tag/update`、`POST /api/tag_type/update`** 是部分更新：缺省或
+  `null` 的欄位保持庫中原值；`version` 可選，攜帶且與庫內不同返回業務錯誤
+  「数据已更新，请刷新后重试」，缺省 / `null` 不校驗（Java
+  `OptimisticLockerInnerInterceptor` 對 null version 的語義）。
+  `tag_type/update` 補記 `updater_id`；標籤改名時 `tag_type_link.tag_name` 同步
+  重寫。
+- **`POST /api/tag/get/list`** 的 `typeIdList`（按 `tag_type_link` 反查）與
+  `url`（圖標位址，經 `ICON_PROXY_BASE` 改寫）現在有真實值，此前恆為空陣列 /
+  空字串；`typeIdList` 過濾的命中集為空時同樣過濾（返回空頁）；同頁裏同名的標籤
+  行共用同一份 `typeIdList`。**`POST /api/tag/get/single/{name}`** 的 `url`
+  同樣改寫。
+- **`POST /api/tag_type/get/list`** 的父級條件只有一個來源：`typeIdList` 優先且
+  原樣過濾（`[-1]` = 根分類、`[id]` = 該節點的直接子級、`[-1, 5]` = 根分類與 5
+  的子級，`[0]` 不命中任何行），`parentId` 是單值回退，兩者都缺省 = 根分類，空
+  陣列 = 空頁。此前兩個條件會 AND 成恆空的謂詞。`isTraverse` 接受但忽略（Java
+  `listIconType` 同樣沒有這個欄位）。
+- **`DELETE /api/cache/iconTag`**（含 `/icon_tag` 別名）現在真正失效二進位檔案的
+  行程內快取與 Redis 結果快取——此前只廣播 WS 事件，客戶端在 TTL 到期前一直拿到
+  舊的 `tag_doc` md5。`tags` 參數只能整體失效（blob 是整包）。
+- **`DELETE /api/tag/{tagName}`**：`tag_type_link` 軟刪行補記 `updater_id` /
+  `update_time`。
+
+### 積分生成演算法（`POST /api/score/generate`）
+
+逐項對照 Java `ScoreGeneratePunctuateHelper` 後的修正。打點榜單不再有幻影計數，
+`totalCount` 系統性下降是修正的預期結果，不是資料遺失。
+
+- **null 歸一化後再比較**（對齊修復）：Java 把每條 history 反序列化成 `MarkerDto`，
+  比較前經 `getDiffConfig` 的 ActionsPre 處理——`hiddenFlag` / `refreshTime` 的
+  null 落 0，文字欄位的 null 落空字串，數字 / 布林轉成字串形式。此前 Rust 保留
+  null：Java 時代（鍵缺失）與 Rust 時代（顯式 null）混存的 history 讓 `null` 對
+  `0`、`null` 對 `""` 也被計成一次修改。審計欄位不在處理範圍內，保持原樣
+  （`null` 對有值仍計一次）。
+- **合成的收尾快照帶全四個審計鍵**（對齊修復）：Java `getFinalizeHistory` 用
+  `BeanUtils.copy(marker, MarkerDto)` 生成沒有後續 history 的收尾記錄，
+  `creatorId` / `createTime` / `updaterId` / `updateTime` 都參與比較。此前 Rust
+  合成的快照只有 11 個鍵，每個沒有後續 history 的點位都在最後一對上多出四次幻影
+  修改。
+- **`chars` 恆含 `markerTitle` / `content` 兩個鍵**（對齊修復）：Java 對每一對相鄰
+  記錄都無條件累加這兩個鍵（距離 0 也會落鍵）；此前 Rust 只在距離大於 0 時累加，
+  `score/data` 裏可能出現空的 `chars`。
+- **Levenshtein 按 UTF-16 碼元計**（對齊修復）：Java `DiffUtils.Levenshtein`
+  遍歷的是 UTF-16 碼元，增刪一個星平面字元（emoji、擴充 B 漢字）計 2。😀 與 😂
+  的距離是 1（共用高位代理）。純 BMP 文字的距離不變。
+- **`startTime` / `endTime` 超出可表示範圍**（缺陷修復）：此前解析失敗會回落成
+  「現在」，一個離譜的 generate 請求會清掉並重寫「今天」前後的 `score_stat` 桶。
+  現在飽和到資料庫可表示的範圍（`0001-01-02` / `9999-01-01`，各留一天給 +08:00
+  日界對齊），返回 `ok`，不清不寫任何行。
+- **時區口徑（登記）**：Rust 全程按 +08:00 日界（與前端日期選擇器一致）。Java 的
+  日界取自 JVM 預設時區（`TimeUtils.toFirstSecondOfDay` 用
+  `Calendar.getInstance()`）；按倉庫自帶的 Docker 部署（未給 api 容器設 `TZ`）
+  JVM 是 UTC，前端選的 +08 `[D 00:00, D+1 00:00)` 實際生效視窗是 +08
+  `[D 08:00, D+2 08:00)`，`score_stat` 的時間字面值也不同。**上文 2026-11 波次裏
+  「對齊到 +08:00 日曆日（Java `calculateSpan`）」把 Java 描述成了按 +08:00
+  對齊，以本條為準。**（測試伺服器是否另設 `TZ` 未核實。）
+- **切換時的一次性清理（維運）**：庫裏殘留的 Java 時代 `score_stat` 行，Rust 再
+  生成時清不掉（clear 條件按 +08:00 視窗），寬區間查詢會重複計數。切換時按前端的
+  兩天視窗 `[K, K+1]` 調一次 `POST /api/score/generate`，其中 `K` 是那一行
+  `span_start_time` 的 UTC 日期（Java 的 DAY 桶是 `K 00:00:00Z ..
+  K 23:59:59Z`）：這次請求的清除視窗是
+  `[(K-1) 16:00Z, (K+1) 15:59:59Z]`，正好罩住該行；Java 行被軟刪，Rust 按同一批
+  資料重寫 +08:00 的桶。不要把視窗整體後移一天——起點會落在 Java 行之後，
+  清不掉它。盤點 Java 行：
+
+  ```sql
+  -- 唯讀盤點：Java 寫的行（本後端寫的行 span_start_time 恆為 UTC 16:00:00）
+  SELECT * FROM score_stat
+  WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+    AND extract(hour FROM span_start_time) <> 16;
+  ```
+
+  步驟另見 `deploy/README.md` 第六節。
+- 登記維持：history `content` 不是合法 JSON 物件時 Java 整次生成失敗（NPE），Rust
+  按空物件繼續；`score/data` 讀取上限 100k 行；`user_id` 為 null 時落 0。
+- 新增真庫對照測試 `score_parity_test.rs`：手工推算的最小資料集逐鍵比對 Java
+  投影。
+
+### 點位新增、物品新增、令牌標頭
+
+- **`PUT /api/marker/single`（新增點位）必須帶合法座標**：`position` 缺失或
+  `null` 返回業務錯誤「点位坐标不能为空」；不是「x,y 兩個有限數字」返回「点位坐标
+  格式不正确」。兩條都在任何 SQL 之前拒絕、零寫入。Java 沒有這層校驗：缺座標的
+  請求在 Java 上以 500 收場（空 body 在 `itemList.parallelStream()` 上 NPE；庫
+  欄 `position NOT NULL` 無預設值），Java 契約裏不存在無座標落庫。
+  **上方 2026-10 波次「請求欄位放寬為 serde 缺省」條目裏的 `position` 一項
+  自本波起作廢**；其餘四個欄位（`markerTitle` / `itemList` /
+  `markerCreatorId` / `hiddenFlag`）不變。
+- **`PUT /api/item/add` 的 null 語義**（對齊 Jackson）：`defaultContent` 為
+  `null` 或缺省落 NULL（此前提取器 400）；`defaultCount` 為 `null` 或缺省落 1
+  （Java 落欄位預設值 1，此前 Rust 落 0）；`typeIdList` 為 `null` 或缺省不建
+  類型關聯（此前 400）。顯式非空列表仍校驗「类型ID错误」。
+- **RS256 令牌標頭帶 `kid`**（RFC 7515 §4.1.4）：目前簽名鑰
+  `genshin-cloud-rsa-v1`，外部驗證方可據此在 JWKS 裏選鑰；HS256 模式不帶
+  `kid`。Java 的 JWS 標頭只有 `{"alg":"RS256"}`。
+- **公告列表的 `transformer` 是自由字串**：未知取值忽略、內容原樣返回（Java
+  `HtmlTransformerEnum.find` 未命中 → null）。第一波已修，本波補了不依賴資料庫
+  的回歸測試。
+- 維持登記：`transformer=Unity` 富文字轉換仍未移植（見上文「鑑權與系統域對齊
+  波次」）；相鄰的 Jackson 純量強轉差異（真實前端不發這些形態）：
+  `ItemAddRequest.areaId` 數字字串 Java 200 / Rust 400、`markerTitle` 數字純量
+  Java 強轉 / Rust 400、公告 `channel` 未知字串 Java 接受 / Rust 400；公告
+  `title` 缺省 Rust 落空字串 vs Java 500。
+
+### 資源上傳與圖片代理改寫
+
+- **`PUT /api/res/upload/image`**（對齊 Java `ResourceController.uploadImage` 與
+  `ResourceService.uploadImage`）：
+  - `filePath` 同時接受 multipart 表單欄位與 `?filePath=` 查詢參數（Java
+    `@ModelAttribute` 兩個通道都綁定）；兩者同時有值時取表單欄位——這是 Rust 的
+    取捨，不是 Java 行為。
+  - 只有名為 `file` 的檔案欄位參與上傳（Java `@RequestParam("file")`），其餘檔案
+    欄位忽略。
+  - 失敗文案與校驗順序對齊 Java（HTTP 200 + `errorStatus: 500`）：缺檔案 →
+    「请上传有效图片文件」；MinIO 未設定 → 「服务器参数错误，无法上传图片」；
+    `filePath` 空白 → 「文件路径不能为空」；bucket 缺失 → 「存储空间不存在，无法
+    上传文件」；同路徑已存在 → 「当前文件已存在，请更换文件路径」；寫入失敗 →
+    「文件上传失败」。MinIO 錯誤細節只進伺服器日誌。
+- **`GET /api/res/get`**：bucket 缺失 / MinIO 未設定 → 「存储空间不存在，无法读取
+  文件」；**角色門檻從任意已登入使用者收緊到 MAP_PUNCTUATE**——Java 閘道
+  `bootstrap.yml` 的 MAP_PUNCTUATE 組含 `/api/res/**`（不分方法），與 upload
+  一致。評測的權限矩陣沒有覆蓋這個端點，線上 Nacos 閘道設定是否與倉庫一致未
+  核實；前端對 401/403 會登出，若線上設定確實放行更低角色，這裏會造成行為差異。
+- **`ICON_PROXY_BASE` 圖片位址改寫**（Rust 獨有，Java 無對應物；上文 2026-10
+  第二波的說明自本波起以這裏為準）：
+  - 未設定 / 空白 / 僅斜線 = 關閉。輸出形態
+    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<來源 URL>`。觸發條件是位址含開發期
+    MinIO 圖床的 host（無 CORS 標頭，瀏覽器端 fetch 會被攔截）；改寫結果的 host
+    必須在 `/cdn/img-proxy` 的白名單內（router 單測釘住）。
+  - **冪等**：已是代理形態的位址先解回來源再按目前 base 重新包裹，不會二次包裹。
+    管理端把上傳返回的 `fileUrl` 原樣當圖標位址提交後，讀回的仍是恰好一層；
+    歷史上被包裹多層的位址在讀取時自癒（至多 4 層收斂為一層，更深的病態嵌套原樣
+    返回）。
+  - 生效點（都是讀路徑；寫路徑不改寫，庫裏存客戶端提交的原樣位址）：① 圖標
+    列表 / 單個的 `url` 與 `urlVariants` 各字串值；② `icon_doc` 二進位檔案；
+    ③ `tag_doc` 二進位檔案的 `tag.url` 與標籤單個 / 列表的 `url`；④ 上傳返回的
+    `fileUrl`。
+  - 檔案改寫發生在 blob 建置期並隨檔案快取，改 base 後舊檔案最長滯留一個 TTL
+    （1 小時）。
+- **刻意偏離（Rust 加固）**：上傳的 MIME 白名單（png / jpeg / gif / webp）+ 檔案
+  頭魔數校驗——Java 對 content type 無任何限制，任意檔案都能落到物件儲存的公開
+  網域下直出（儲存型 XSS）；物件鍵清洗（拒絕 `..` 穿越、反斜線、控制字元，前導
+  `/` 正規化掉）；單檔上限 16 MiB（Java 約 10 MiB）；`res/get` 遇到非 404 的
+  儲存錯誤顯式報「读取文件失败」——Java `objectExists` 吞掉一切例外返回 false。
+- 登記為差異：圖片 bucket 在 Rust 固定為 `images`（啟動時自動建桶並掛匿名讀
+  策略），Java 由設定 `MINIO_BUCKET_IMAGE` 決定。
+
+- **啟動期建桶的競態修復**：`build_minio_conn` 此前只要 `create_bucket` 失敗就放棄
+  MinIO。兩個行程同時初始化同一個桶（兩個副本同時啟動）時，後到的那個會帶著
+  「未設定 MinIO」的狀態執行，所有上傳一直報「服务器参数错误，无法上传图片」
+  直到重啟。現在建桶失敗後會複查一次，桶已存在即視為就緒（隨後的匿名讀策略
+  是冪等的 PUT）。
+
+### 分頁與列表過濾
+
+所有分頁端點統一經 `Pagination::resolve()`（`packages/utils/src/models/wrapper.rs`）
+求解視窗，此前各端點各寫一套、並把 `size` 截到 200——前端按 500 條 / 頁發起的
+全量同步因此被截斷。
+
+- **欄位解析**（對齊 Jackson `Long`）：`current` / `size` 接受整數與數字字串
+  （`"50"`、`"-1"`），空字串 / `"null"` 視為缺省，浮點截斷取整（`1.5` → 1）；
+  其餘形態（布林、陣列、物件、非數字文字、越界數值）返回真實 400。與其它請求
+  模型的整數欄位共用同一個解析器（`jackson::optional_i64`）。
+- **視窗規則**（對齊 MyBatis-Plus `Page` + `PaginationInnerInterceptor`）：缺省
+  第 1 頁 10 條（`PageSearchDto`）；`current <= 1` 偏移為 0，否則
+  `(current - 1) × limit`；`size = 0` 為空頁（`LIMIT 0`）。
+- **`size < 0`**：Java 不拼 LIMIT（全量）並跳過 count（`total` 恆為 0）。Rust 的
+  **刻意偏離**：全量最多取 `MAX_PAGE_SIZE = 10_000` 行（`/api/history/get/list`
+  這類幾十萬行的表，無防護的負數 size 會把行程記憶體打爆），`total` 始終是真實
+  總數。負數 size 就是「全量不分頁」，`current` 也不參與偏移——Java 在該分支
+  根本不拼分頁 SQL，若按 `(current-1)*10000` 計算會靜默跳過若干萬行甚至返回
+  空頁。回應裏的 `size` 原樣回顯請求值（Java `PageListVo.size =
+  Page.getSize()`）；公告列表例外，`size` 是當前頁的記錄數。
+- **超過 `MAX_PAGE_SIZE` 的正數**：按 10000 行取（Java 無上限——登記偏離）。
+- **分類列表的 `typeIdList`**（對齊 `IconTypeService.listIconType` /
+  `ItemTypeService.listItemType`）：非 null 時陣列**原樣**進 `IN (...)`——
+  `icon_type` 與 `tag_type` 按 `parent_id`，`item_type`（`self = 0`）按 `id`。
+  `[-1, 5]` 同時返回根分類與 5 的子級（此前濾掉非正數後只剩 5 的子級）；
+  `item_type` `self = 0` 傳 `[-1]` 是空頁（此前跳過過濾返回全表）。空陣列返回
+  空頁且不發查詢（Java 拼出 `IN ()` 的非法 SQL → 500，不複刻）。`item_type`
+  `self = 1` 保留自指頂層擴充（PR #104）。`self` 其他取值（只認 0 / 1）在
+  Java 兩個分支都不進，返回 `new Page<>()` 的空頁（`total` 0、`size` 10）；
+  `self = 0` 且列表為 null / 空時同樣回 `size` 10（不是請求值）。
+  `tag_type` 列表與之同口徑。
+- **排序鍵**（對齊 `PgsqlUtils.toSortConfigurations`）：`sort` 按 Java
+  `List<String>` 解析——數字 / 布林純量強轉為文字、null 元素跳過；未註冊的鍵、
+  不帶 `+` / `-` 後綴的鍵一律忽略（此前 `userList` / `actionLog` / `history` /
+  `item` / `notice` / `device` 列表對未知鍵或數字元素直接 400；`invitation`
+  列表在改走同一解析器之前也一樣）；全部合法鍵按
+  順序生效（`item` 列表此前只用第一個鍵）。`actionLog` 列表的 `createTime±`
+  被忽略——Java 的 SortConfig 沒有註冊它。
+- 登記：裝置 / 日誌 / 邀請列表的 Java DTO 沒有欄位缺省值，缺參時
+  `new Page<>(null, null)` 拆箱 NPE（HTTP 500）；Rust 不複刻該崩潰，同樣回落
+  第 1 頁 10 條。
+
+### 執行與測試
+
+- **CI `DB integration` job 現在跑十個二進位目標**（一次呼叫、按字母序、同一個
+  庫）：`api_db`、`marker_create_validation`、`oauth_client_db`、
+  `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
+  `user_db`、`write_integrity_db`、`write_validation`。
+- **同庫順序執行時的兩條規則**：① 以自增 id 播種前先把序列對齊到 `max(id) + 1`
+  ——`api_db` 用顯式 id 播種 `sys_user` / `marker` 且不推進序列，緊隨其後的自增
+  插入會撞主鍵（`write_validation` 與 `marker_create_validation` 都這樣做）；
+  ② 不要依賴其他套件建好的表（`redis_cache_db` 用的是 `api_db` 建的 `area`
+  表）。
+- 本地重現：每次都重建獨佔 schema 並 `FLUSHALL` 獨佔 Redis——套件會留下行、序列
+  狀態和帶 epoch 的結果快取，同庫連跑第二輪可能假失敗（CI 每次都是全新庫，不受
+  影響）。
+- 各測試目標的用途見 `tests/rust/Cargo.toml` 裏每個 `[[test]]` 的註釋；新增的
+  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要資料庫。
+
 ## 跟進事項
 
 - 上述差距項排入迭代 backlog（見根目錄 `PLAN.md`），
 
 隨 master-based PR 流程逐項合入。
+
+2026-12-09 第二波留下的待辦：線上確認 Java 閘道（Nacos）對 `/api/res/**` 的
+角色組；確認測試伺服器 Java 容器的 `TZ`；`transformer=Unity` 富文字轉換；圖片
+bucket 可設定化；登入存取策略（單獨 PR）。

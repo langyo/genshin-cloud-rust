@@ -135,3 +135,26 @@ The default local endpoints are `127.0.0.1:5432` (Postgres) and
 database `1`, hard-coded — see `packages/database/src/lib.rs`); MinIO
 defaults to `http://localhost:9000` — see
 `dev.compose.yml` for the matching docker-compose stack.
+
+## Configuration switches
+
+Boolean environment switches are parsed by one truth table
+(`packages/utils/src/env_flags.rs`). A switch that is off by default
+(`REDIS_REQUIRED`, `SKIP_ACCESS_POLICY`, `JWT_ACCEPT_HS256`,
+`TRUST_PROXY_HEADERS`) turns on only for `1` / `true` / `yes` / `on`, trimmed
+and case-insensitive; the switch that is on by default (`WS_AUTH_REQUIRED`)
+turns off only for `0` / `false` / `no` / `off`. Any other spelling keeps the
+default, so `REDIS_REQUIRED=TRUE` cannot silently stay off and
+`TRUST_PROXY_HEADERS=false` cannot silently trust spoofable headers.
+
+With `TRUST_PROXY_HEADERS` on, the client address is read from `X-Real-IP`
+and then `X-Forwarded-For`; a value that is not an IP address is ignored and
+the next candidate is tried, falling back to the connection address.
+
+Image URL rewriting (`ICON_PROXY_BASE`) lives in
+`functions/src/functions/api/mod.rs`. It is applied when a response is built
+— icon list / single VOs, the `icon_doc` and `tag_doc` archives, the tag
+single / list VOs and the uploaded `fileUrl` — never to stored values, and
+it is idempotent: an address that already goes through `/cdn/img-proxy` is
+unwrapped to its source first, so resubmitting a proxied address cannot
+nest a second layer.

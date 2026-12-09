@@ -10,8 +10,7 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{IpRegionVo, SysUserDeviceVo, wrapper::CommonResponse},
-    types::DeviceSort,
+    models::{IpRegionVo, PageWindow, SysUserDeviceVo, wrapper::CommonResponse},
 };
 
 /// ip2region v2 xdb 文件头长度（字节）。
@@ -118,9 +117,8 @@ pub async fn do_list(
     device_id: Option<String>,
     ipv4: Option<String>,
     status: Option<i32>,
-    sort: Option<Vec<DeviceSort>>,
-    size: u64,
-    current: u64,
+    sort: Option<Vec<String>>,
+    window: PageWindow,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let Some(user_id) = user_id else {
         return Err(DomainError::Business("用户ID不能为空".into()).into());
@@ -139,22 +137,26 @@ pub async fn do_list(
         query = query.filter(device_model::Column::Status.eq(s));
     }
 
-    // 排序：显式枚举映射，变体重命名会变成编译错误而非静默忽略排序键。
+    // 排序（Java SysUserDeviceService.listPage 的 SortConfig 注册了 id /
+    // deviceId / ipv4 / status / lastLoginTime / updateTime）。wire 形态为
+    // "字段+" / "字段-"：`PgsqlUtils.toSortConfigurations` 对未知键、无
+    // +/- 后缀的串一律忽略（不报错），这里同样 continue。
     if let Some(sorts) = sort {
         for s in sorts {
-            let (column, desc) = match s {
-                DeviceSort::DeviceId => (device_model::Column::DeviceId, false),
-                DeviceSort::DeviceIdReverse => (device_model::Column::DeviceId, true),
-                DeviceSort::Id => (device_model::Column::Id, false),
-                DeviceSort::IdReverse => (device_model::Column::Id, true),
-                DeviceSort::Ipv4 => (device_model::Column::Ipv4, false),
-                DeviceSort::Ipv4Reverse => (device_model::Column::Ipv4, true),
-                DeviceSort::LastLoginTime => (device_model::Column::LastLoginTime, false),
-                DeviceSort::LastLoginTimeReverse => (device_model::Column::LastLoginTime, true),
-                DeviceSort::Status => (device_model::Column::Status, false),
-                DeviceSort::StatusReverse => (device_model::Column::Status, true),
-                DeviceSort::UpdateTime => (device_model::Column::UpdateTime, false),
-                DeviceSort::UpdateTimeReverse => (device_model::Column::UpdateTime, true),
+            let (column, desc) = match s.as_str() {
+                "deviceId+" => (device_model::Column::DeviceId, false),
+                "deviceId-" => (device_model::Column::DeviceId, true),
+                "id+" => (device_model::Column::Id, false),
+                "id-" => (device_model::Column::Id, true),
+                "ipv4+" => (device_model::Column::Ipv4, false),
+                "ipv4-" => (device_model::Column::Ipv4, true),
+                "lastLoginTime+" => (device_model::Column::LastLoginTime, false),
+                "lastLoginTime-" => (device_model::Column::LastLoginTime, true),
+                "status+" => (device_model::Column::Status, false),
+                "status-" => (device_model::Column::Status, true),
+                "updateTime+" => (device_model::Column::UpdateTime, false),
+                "updateTime-" => (device_model::Column::UpdateTime, true),
+                _ => continue,
             };
             query = if desc {
                 query.order_by(column, sea_orm::Order::Desc)
@@ -165,8 +167,11 @@ pub async fn do_list(
     }
 
     let total = query.clone().count(db).await?;
-    let offset = current.saturating_sub(1).saturating_mul(size);
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query
+        .limit(window.limit)
+        .offset(window.offset)
+        .all(db)
+        .await?;
     let record: Vec<SysUserDeviceVo> = items
         .into_iter()
         .map(|d| {
@@ -192,7 +197,7 @@ pub async fn do_list(
 
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
-        "size": size as i64,
+        "size": window.size,
         "record": record,
     }))))
 }

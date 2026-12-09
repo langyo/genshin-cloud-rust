@@ -17,9 +17,9 @@ use _utils::{
     jwt::AuthInfo,
     // SysUserListVo = Java `SysUserVo` 的完整 12 字段（列表端点与 do_get_info
     // 共用）；`SysUserVO` 仍作为 JWT/Redis 会话载荷在别处使用。
-    models::{CommonResponse, Pagination, SysUserListVo},
+    models::{CommonResponse, PageWindow, Pagination, SysUserListVo},
     text::escape_like,
-    types::{AccessPolicyItemEnum, SystemUserRole, UserSort},
+    types::{AccessPolicyItemEnum, SystemUserRole},
 };
 
 // 业务处理函数
@@ -502,7 +502,7 @@ pub async fn do_list(
     pagination: Pagination,
     nickname: Option<String>,
     role_ids: Option<Vec<SystemUserRole>>,
-    sort: Option<Vec<UserSort>>,
+    sort: Option<Vec<String>>,
     username: Option<String>,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
@@ -529,22 +529,25 @@ pub async fn do_list(
         query = query.filter(sys_user_model::Column::RoleId.is_in(rids));
     }
 
-    // 排序：显式枚举映射（用户列表的 wire 契约是 serde rename，业务层按
-    // 枚举变体匹配——变体重命名会变成编译错误，而非静默忽略排序键）。
+    // 排序（Java SysUserDao.searchPage 的 SortConfig 注册了 id / nickname /
+    // createTime / updateTime 四组，SysUserDao.java:88-91；NULL 视序由数据库
+    // 决定，与 Java 一致）。wire 形态为 "字段+" / "字段-"：`PgsqlUtils
+    // .toSortConfigurations` 对未知键、无 +/- 后缀的串一律忽略（不报错），
+    // 这里同样 continue —— 数字字符串排序（Jackson 强转为文本后查表未命中）
+    // 不再 400。
     if let Some(sorts) = sort {
         use sea_orm::QueryOrder;
         for s in sorts {
-            let (column, desc) = match s {
-                UserSort::CreateTime => (sys_user_model::Column::CreateTime, false),
-                UserSort::CreateTimeReverse => (sys_user_model::Column::CreateTime, true),
-                UserSort::Id => (sys_user_model::Column::Id, false),
-                UserSort::IdReverse => (sys_user_model::Column::Id, true),
-                UserSort::Nickname => (sys_user_model::Column::Nickname, false),
-                UserSort::NicknameReverse => (sys_user_model::Column::Nickname, true),
-                // Java SysUserDao.searchPage 的 SortConfig 注册了 updateTime
-                //（SysUserDao.java:91），NULL 视序由数据库决定，与 Java 一致
-                UserSort::UpdateTime => (sys_user_model::Column::UpdateTime, false),
-                UserSort::UpdateTimeReverse => (sys_user_model::Column::UpdateTime, true),
+            let (column, desc) = match s.as_str() {
+                "createTime+" => (sys_user_model::Column::CreateTime, false),
+                "createTime-" => (sys_user_model::Column::CreateTime, true),
+                "id+" => (sys_user_model::Column::Id, false),
+                "id-" => (sys_user_model::Column::Id, true),
+                "nickname+" => (sys_user_model::Column::Nickname, false),
+                "nickname-" => (sys_user_model::Column::Nickname, true),
+                "updateTime+" => (sys_user_model::Column::UpdateTime, false),
+                "updateTime-" => (sys_user_model::Column::UpdateTime, true),
+                _ => continue,
             };
             query = if desc {
                 query.order_by(column, sea_orm::Order::Desc)
@@ -554,12 +557,12 @@ pub async fn do_list(
         }
     }
 
-    let size = pagination.size.unwrap_or(10).min(200) as u64;
-    let current = pagination.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java SysUserSearchDto：current=0、size=10；MyBatis-Plus `size<0`
+    // 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win: PageWindow = pagination.resolve();
 
     let total = query.clone().count(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     // 记录形态 = Java `SysUserVo` 全字段（含 version / updaterId / updateTime）。
     // Java `SysUserController.getUserList` 不追加 `users`。
@@ -578,7 +581,7 @@ pub async fn do_list(
         })
         .collect();
     Ok(CommonResponse::new(Ok(
-        serde_json::json!({"total": total, "size": size as i64, "record": vos}),
+        serde_json::json!({"total": total, "size": win.size, "record": vos}),
     )))
 }
 

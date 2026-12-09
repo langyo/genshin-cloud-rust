@@ -18,10 +18,12 @@ pub mod jackson {
 
     use crate::types::HiddenFlag;
 
-    /// 文本 → i64：空串 / `null`（大小写不敏感）→ None；否则按十进制整数解析。
+    /// 文本 → i64：空串 / 小写 `null` → None；否则按十进制整数解析。
+    /// `null` 必须全小写：Jackson `_hasTextualNull` 是 `"null".equals(value)`，
+    /// `"NULL"` 走数字解析失败 → 400（不能宽松成大小写不敏感）。
     fn text_to_i64(text: &str) -> Result<Option<i64>, String> {
         let text = text.trim();
-        if text.is_empty() || text.eq_ignore_ascii_case("null") {
+        if text.is_empty() || text == "null" {
             return Ok(None);
         }
         text.parse::<i64>().map(Some).map_err(|_| text.to_string())
@@ -98,7 +100,7 @@ pub mod jackson {
                 .ok_or_else(|| n.to_string()),
             Value::String(s) => {
                 let text = s.trim();
-                if text.is_empty() || text.eq_ignore_ascii_case("null") {
+                if text.is_empty() || text == "null" {
                     Ok(None)
                 } else {
                     text.parse::<f64>()
@@ -408,20 +410,6 @@ impl MarkerByIdRequest {
     }
 }
 
-/// `MarkerAddRequest.position` 的缺省坐标（Java blankToDefault(position, "0,0")）。
-fn default_position() -> String {
-    "0,0".into()
-}
-
-/// 点位坐标：显式 `null` 与字段缺省同样落到 [`default_position`]（专用函数，
-/// 不能用 `jackson::null_to_default`——那里取的是 `String::default()`）。
-fn position_or_default<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_position))
-}
-
 /// 点位添加请求模型（Java `MarkerVo`：字段全部可空，显式 null 等价于缺省）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -448,9 +436,12 @@ pub struct MarkerAddRequest {
     pub picture: Option<String>,
     /// 点位图片上传者
     pub picture_creator_id: Option<i64>,
-    /// 点位坐标（缺省 / null → "0,0"）
-    #[serde(default = "default_position", deserialize_with = "position_or_default")]
-    pub position: String,
+    /// 点位坐标。新增路径要求必填且为「x,y」两个数字（库列 `marker.position`
+    /// NOT NULL，Java 侧缺坐标的插入必然失败）；格式校验在
+    /// `marker::do_add_single` 里做，模型层保持 Jackson 的宽容语义
+    /// （数字 / 布尔强转为文本）。
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub position: Option<String>,
     /// 刷新时间，+ 正数是毫秒
     /// + 0是不刷新
     /// + -1是次日4点
@@ -703,7 +694,7 @@ mod tests {
         assert_eq!(p.ids, Some(vec![5, 6, 7]));
 
         let p = probe(serde_json::json!({
-            "optI64": "", "i64Zero": "null", "optI32": "NULL", "optF64": "",
+            "optI64": "", "i64Zero": "null", "optI32": "null", "optF64": "",
             "optFlag": "", "ids": [null], "flag": "3",
         }));
         assert_eq!(p.opt_i64, None);
@@ -713,6 +704,15 @@ mod tests {
         assert_eq!(p.opt_flag, None);
         assert_eq!(p.ids, Some(vec![]));
         assert_eq!(p.flag, HiddenFlag::Suprise);
+
+        // 只有全小写 "null" 是文本 null（Jackson `_hasTextualNull` 的大小写
+        // 敏感性）：其它拼写走数字解析 → 反序列化失败（Spring 400）。
+        for spelling in [r#""NULL""#, r#""Null""#, r#""nUlL""#] {
+            assert!(
+                serde_json::from_value::<Probe>(serde_json::json!({ "optI32": spelling })).is_err(),
+                "{spelling} must be rejected like Jackson"
+            );
+        }
 
         // 枚举名与整数同样可用；未知枚举名 / 越界等级保持失败
         let p = probe(serde_json::json!({"optFlag": "Hidden", "flag": 1}));
@@ -751,7 +751,8 @@ mod tests {
     }
 
     /// 点位新增（Java MarkerVo）：字段缺省 / null 都按落库默认值处理，
-    /// 提取器不再给出 422。
+    /// 提取器不再给出 422。position 保持 Jackson 宽容解析（缺省 / null →
+    /// None，由函数层校验必填与格式）。
     #[test]
     fn marker_add_request_treats_nulls_as_defaults() {
         for body in [
@@ -767,7 +768,7 @@ mod tests {
             assert!(req.item_list.is_empty(), "{body}");
             assert_eq!(req.marker_creator_id, 0, "{body}");
             assert_eq!(req.marker_title, "", "{body}");
-            assert_eq!(req.position, "0,0", "{body}");
+            assert_eq!(req.position, None, "{body}");
             assert_eq!(req.refresh_time, None, "{body}");
         }
         let req: MarkerAddRequest = serde_json::from_value(serde_json::json!({
@@ -779,6 +780,18 @@ mod tests {
         assert_eq!(req.marker_creator_id, 9);
         assert_eq!(req.refresh_time, Some(1500));
         assert_eq!(req.item_list.len(), 1);
+
+        // position 的 Jackson 标量强转：数字 / 布尔按文本接受，对象 / 数组拒绝
+        let req: MarkerAddRequest =
+            serde_json::from_value(serde_json::json!({"position": 12.5})).expect("number coerce");
+        assert_eq!(req.position.as_deref(), Some("12.5"));
+        let req: MarkerAddRequest =
+            serde_json::from_value(serde_json::json!({"position": true})).expect("bool coerce");
+        assert_eq!(req.position.as_deref(), Some("true"));
+        assert!(
+            serde_json::from_value::<MarkerAddRequest>(serde_json::json!({"position": {}}))
+                .is_err()
+        );
     }
 
     /// 点位更新（Java MarkerVo）：id / version / markerTitle / position /

@@ -176,13 +176,11 @@ pub async fn do_list(
     // 10 条。此前仅当 current 与 size 同时给出才分页 —— body 为空会返回全量
     // 图标，却仍标 `size: 10`。Java 侧没有 ORDER BY，这里同样不加隐式排序，
     // 无参请求取到的行集才与 Java 一致。
-    let current = payload.page.current.unwrap_or(1).max(1);
-    let size = payload.page.size.unwrap_or(10).min(200);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
+    let win = payload.page.resolve();
 
     let items = query
-        .limit(size as u64)
-        .offset(offset)
+        .limit(win.limit)
+        .offset(win.offset)
         .all(&db.pg_conn)
         .await?;
     let type_map = icon_type_map(&db.pg_conn).await?;
@@ -196,7 +194,7 @@ pub async fn do_list(
     let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
     let resp = IconListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     Ok(CommonResponse::new(Ok(resp)).with_users(users))
@@ -447,7 +445,9 @@ fn icon_to_vo(
         tag: it.tag.clone(),
         type_id_list: type_map.get(&it.id).cloned().unwrap_or_default(),
         url: super::rewrite_image_url(&it.url),
-        url_variants: it.url_variants.clone(),
+        // urlVariants 与主 url 按同一规则改写（每个字符串值独立判定，
+        // 已是代理地址的不二次包裹）。
+        url_variants: super::rewrite_image_url_value(it.url_variants.clone()),
         description: it.description.clone(),
     }
 }
@@ -491,6 +491,7 @@ fn merge_url_variants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::api::IMAGE_PROXY_TRIGGER_HOST;
 
     /// 拒绝文案按「物品 → 物品分类 → 地区」的固定顺序列出非零项。
     #[test]
@@ -520,5 +521,77 @@ mod tests {
             }
             .is_empty()
         );
+    }
+
+    fn sample_icon(url: &str, url_variants: Option<serde_json::Value>) -> icon_model::Model {
+        icon_model::Model {
+            id: 1,
+            version: 1,
+            create_time: chrono::NaiveDateTime::default(),
+            update_time: Some(chrono::NaiveDateTime::default()),
+            creator_id: Some(1),
+            updater_id: Some(1),
+            del_flag: false,
+            tag: "宝箱".into(),
+            description: String::new(),
+            url: url.into(),
+            url_variants,
+        }
+    }
+
+    /// icon_to_vo 的改写接线：主 url 与 urlVariants 的字符串值都过代理改写
+    /// （历史缺陷只改 url、漏掉 urlVariants），已包裹地址不二次包裹。
+    #[test]
+    fn icon_vo_rewrites_url_and_variants() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().expect("env lock");
+        unsafe { std::env::set_var("ICON_PROXY_BASE", "https://icon-proxy.example.com") };
+
+        let type_map = std::collections::HashMap::new();
+        // 图床地址由触发 host 常量拼出——测试不再各写一遍真实 host。
+        let source = |path: &str| format!("https://{IMAGE_PROXY_TRIGGER_HOST}{path}");
+        let x = source("/images/x.png");
+        let x2 = source("/images/x@2x.png");
+        let y = source("/images/y.png");
+
+        // 前端提交链路：上传返回的代理地址被原样存库，读回必须保持可用
+        // （不动点），而不是再次包裹。
+        let submitted = format!(
+            "https://icon-proxy.example.com/cdn/img-proxy?u={}",
+            urlencoding::encode(&x)
+        );
+        let vo = icon_to_vo(
+            &sample_icon(
+                &submitted,
+                Some(serde_json::json!({ "2x": x2.clone(), "1x": submitted })),
+            ),
+            &type_map,
+        );
+        let inner = urlencoding::encode(&x);
+        assert_eq!(
+            vo.url,
+            format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}")
+        );
+        assert_eq!(
+            vo.url_variants,
+            Some(serde_json::json!({
+                "2x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={}",
+                    urlencoding::encode(&x2)),
+                "1x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}"),
+            }))
+        );
+
+        // 库中源站直链 → 包裹；urlVariants 为 SQL NULL 时保持 None。
+        let vo = icon_to_vo(&sample_icon(&y, None), &type_map);
+        assert_eq!(
+            vo.url,
+            format!(
+                "https://icon-proxy.example.com/cdn/img-proxy?u={}",
+                urlencoding::encode(&y)
+            )
+        );
+        assert_eq!(vo.url_variants, None);
+
+        unsafe { std::env::remove_var("ICON_PROXY_BASE") };
     }
 }
