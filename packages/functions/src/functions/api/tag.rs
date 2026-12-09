@@ -395,10 +395,21 @@ pub async fn do_delete_by_name(
         .ok_or_else(|| DomainError::Business("无删除的标签".into()))?;
     // Java deleteTag：先删 tag_type_link 再删 tag，避免悬空关联；两步同一事务。
     let txn = pg.begin().await?;
+    // 关联行软删也是修改：审计列（updater_id / update_time）一并刷新——
+    // 此前只翻 del_flag，审计列停在创建时的值。update_time 以
+    // Option<NaiveDateTime> 绑定（与可空列定义对齐，值恒为 Some）。
     ttl_model::Entity::update_many()
         .col_expr(
             ttl_model::Column::DelFlag,
             sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            ttl_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            ttl_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(Utc::now().naive_utc())),
         )
         .filter(ttl_model::Column::TagName.eq(&tag_name))
         .exec(&txn)

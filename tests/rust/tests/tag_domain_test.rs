@@ -34,11 +34,12 @@ use _functions::functions::api::{
     cache as cache_fns, tag as tag_fns, tag_doc, tag_type as tag_type_fns,
 };
 use _utils::{
+    db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        Pagination, SysUserVO, TagAddRequest, TagListRequest, TagTypeListRequest,
-        TagTypeUpdateRequest, TagUpdateRequest,
+        Pagination, SysUserVO, TagAddRequest, TagListRequest, TagTypeBaseRequest,
+        TagTypeListRequest, TagTypeUpdateRequest, TagUpdateRequest, TagUpdateTypeRequest,
     },
     types::SystemUserRole,
 };
@@ -725,6 +726,260 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
         .exec(db)
         .await?;
     Ok(())
+}
+
+async fn seed_icon(
+    db: &sea_orm::DatabaseConnection,
+    now: chrono::NaiveDateTime,
+    id: i64,
+    url: &str,
+) -> anyhow::Result<()> {
+    icon_model::Entity::insert(icon_model::ActiveModel {
+        version: Set(1),
+        id: Set(id),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        tag: Set(format!("w2tag-icon-{id}")),
+        description: Set(String::new()),
+        url: Set(url.to_string()),
+        url_variants: Set(None),
+    })
+    .exec(db)
+    .await?;
+    Ok(())
+}
+
+/// 写路径全流程：add（信封）→ tag_type add（父级末端标志联动）→ updateType
+/// 建关联 → 列表 typeIdList/url → get_single url → 乐观锁冲突与成功更新
+/// （改名联动 tag_type_link）→ 部分更新 → 按名删除（关联跟随软删 +
+/// 审计列）→ tag_type 级联软删。
+#[tokio::test]
+async fn tag_domain_write_roundtrip_on_real_db() {
+    let _serial = DB_TEST_SERIAL.lock().await;
+    let Some(map) = test_db_map().await else {
+        return;
+    };
+    let db = &map.pg_conn;
+    ensure_tables(db).await.expect("ensure tables");
+    cleanup(db).await.expect("cleanup");
+
+    let main_auth = auth(7, SystemUserRole::MapManager);
+    let now = chrono::Utc::now().naive_utc();
+
+    // (a) do_add 带统一信封（裸 {"id"} 形态没有 data 槽位）
+    let added = tag_fns::do_add(
+        &map,
+        main_auth.clone(),
+        TagAddRequest {
+            tag: "w2tag_roundtrip".into(),
+            icon_id: 0,
+        },
+    )
+    .await
+    .expect("tag add");
+    let added_wire = serde_json::to_value(&added).expect("serialize add response");
+    assert_eq!(
+        added_wire["error"],
+        json!(false),
+        "add envelope: {added_wire}"
+    );
+    let tag_id = added_wire["data"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("add envelope carries the new id in data: {added_wire}"));
+    assert!(tag_id > 0);
+
+    // (b) tag_type 新增：父级（根哨兵 -1）之外无联动
+    let tt_added = tag_type_fns::do_add(
+        &map,
+        main_auth.clone(),
+        TagTypeBaseRequest {
+            name: "w2ttype_rt".into(),
+            parent_id: -1,
+            is_final: true,
+        },
+    )
+    .await
+    .expect("tag_type add");
+    let tt_id = tt_added.data.expect("tag_type add returns the new id");
+
+    // (c) 建关联（用另一个操作者建链：删除时的 updater_id 变化才可断言）
+    tag_fns::do_update_type(
+        &map,
+        auth(8, SystemUserRole::MapManager),
+        TagUpdateTypeRequest {
+            tag: "w2tag_roundtrip".into(),
+            type_id_list: vec![tt_id],
+        },
+    )
+    .await
+    .expect("updateType");
+
+    // (d) 列表按 typeIdList 过滤能命中，且 VO 带上 typeIdList
+    let list = tag_fns::do_list(
+        &map,
+        main_auth.clone(),
+        TagListRequest {
+            type_id_list: Some(vec![tt_id]),
+            ..tag_list_request()
+        },
+    )
+    .await
+    .expect("tag list");
+    let wire = serde_json::to_value(&list).expect("serialize list envelope");
+    let record = wire["data"]["record"].as_array().expect("record array");
+    assert_eq!(
+        record.len(),
+        1,
+        "typeIdList filter hits the linked tag: {wire}"
+    );
+    assert_eq!(record[0]["id"], json!(tag_id));
+    assert_eq!(record[0]["typeIdList"], json!([tt_id]));
+    assert_eq!(
+        record[0]["url"], "",
+        "icon 0 has no row: url falls back to empty"
+    );
+
+    // (e) 绑定图标后列表与 get/single 都带出 url
+    seed_icon(db, now, 987_001, "https://example.com/w2tag-icon.png")
+        .await
+        .expect("seed icon");
+    tag_fns::do_update_by_name(&map, main_auth.clone(), "w2tag_roundtrip".into(), 987_001)
+        .await
+        .expect("update by name");
+    let single = tag_fns::do_get_single(&map, main_auth.clone(), "w2tag_roundtrip".into())
+        .await
+        .expect("get single");
+    let single = single.data.expect("single VO");
+    assert_eq!(single.url, "https://example.com/w2tag-icon.png");
+    assert_eq!(single.type_id_list, vec![tt_id]);
+
+    // (f) 乐观锁：过期版本拒绝（业务错误文案），当前版本成功并 +1
+    let stale: TagUpdateRequest = serde_json::from_value(json!({
+        "id": tag_id,
+        "version": single.version + 3,
+        "tag": "w2tag_roundtrip",
+        "iconId": 987_001
+    }))
+    .expect("deserialize stale update");
+    let err = tag_fns::do_update(&map, main_auth.clone(), stale)
+        .await
+        .expect_err("stale version conflicts");
+    assert_eq!(business_message(err), "数据已更新，请刷新后重试");
+
+    let fresh: TagUpdateRequest = serde_json::from_value(json!({
+        "id": tag_id,
+        "version": single.version,
+        "tag": "w2tag_roundtrip2",
+        "iconId": 987_001
+    }))
+    .expect("deserialize fresh update");
+    let updated = tag_fns::do_update(&map, main_auth.clone(), fresh)
+        .await
+        .expect("matching version updates");
+    assert_eq!(updated.data, Some(true));
+    // 改名后 tag_type_link 跟随新名字
+    let links = ttl_model::Entity::find_safety()
+        .filter(ttl_model::Column::TypeId.eq(tt_id))
+        .all(db)
+        .await
+        .expect("links after rename");
+    assert_eq!(
+        links
+            .iter()
+            .map(|l| l.tag_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["w2tag_roundtrip2"],
+        "links follow the rename"
+    );
+    let row = tag_model::Entity::find_safety_by_id(tag_id)
+        .one(db)
+        .await
+        .expect("tag row")
+        .expect("live tag");
+    assert_eq!(row.version, single.version + 1, "version increments");
+    assert_eq!(row.updater_id, Some(7), "updater_id stamped");
+
+    // (g) 部分更新：只带 iconId → tag 保持
+    let partial: TagUpdateRequest =
+        serde_json::from_value(json!({"id": tag_id, "iconId": 0})).expect("partial body");
+    tag_fns::do_update(&map, main_auth.clone(), partial)
+        .await
+        .expect("partial update");
+    let row = tag_model::Entity::find_safety_by_id(tag_id)
+        .one(db)
+        .await
+        .expect("tag row")
+        .expect("live tag");
+    assert_eq!(row.tag, "w2tag_roundtrip2", "absent tag keeps its value");
+    assert_eq!(row.icon_id, 0, "present iconId written");
+
+    // (h) 按名删除：关联行跟随软删，且审计列刷新（updater_id 换成本次
+    // 操作者、update_time 前进——此前只翻 del_flag）
+    let links_before = ttl_model::Entity::find()
+        .filter(ttl_model::Column::TypeId.eq(tt_id))
+        .all(db)
+        .await
+        .expect("links before delete");
+    assert!(!links_before.is_empty());
+    assert!(
+        links_before.iter().all(|l| l.updater_id == Some(8)),
+        "links created by user 8: {:?}",
+        links_before
+            .iter()
+            .map(|l| l.updater_id)
+            .collect::<Vec<_>>()
+    );
+    tag_fns::do_delete_by_name(&map, main_auth.clone(), "w2tag_roundtrip2".into())
+        .await
+        .expect("delete by name");
+    assert!(
+        tag_model::Entity::find_safety_by_id(tag_id)
+            .one(db)
+            .await
+            .expect("tag lookup")
+            .is_none(),
+        "tag soft-deleted"
+    );
+    let links_after = ttl_model::Entity::find()
+        .filter(ttl_model::Column::TypeId.eq(tt_id))
+        .all(db)
+        .await
+        .expect("links after delete");
+    assert!(
+        links_after.iter().all(|l| l.del_flag),
+        "links follow the tag into soft delete"
+    );
+    assert!(
+        links_after.iter().all(|l| l.updater_id == Some(7)),
+        "link deletion stamps the deleting user: {:?}",
+        links_after.iter().map(|l| l.updater_id).collect::<Vec<_>>()
+    );
+    assert!(
+        links_after.iter().all(|l| l.update_time
+            > links_before
+                .iter()
+                .find(|b| b.id == l.id)
+                .and_then(|b| b.update_time)),
+        "link deletion advances update_time"
+    );
+
+    // (i) tag_type 删除 → 行软删
+    tag_type_fns::do_delete(&map, main_auth.clone(), tt_id)
+        .await
+        .expect("tag_type delete");
+    assert!(
+        tag_type_model::Entity::find_safety_by_id(tt_id)
+            .one(db)
+            .await
+            .expect("tag_type lookup")
+            .is_none(),
+        "tag_type soft-deleted"
+    );
+
+    cleanup(db).await.expect("cleanup");
 }
 
 /// `DELETE /api/cache/icon_tag` 必须真的清掉进程内（与 Redis）的 tag_doc
