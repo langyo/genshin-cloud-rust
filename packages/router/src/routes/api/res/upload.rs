@@ -18,17 +18,20 @@ const ALLOWED_IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "
 /// minio `stream(is, -1, 10485760)` 等效约 10 MiB 上限，刻意放宽并登记）。
 const MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Java `@ModelAttribute ResourceUploadVo` 同时绑定 query string：
-/// multipart 表单字段之外，`?filePath=` 也生效（表单字段优先）。
-#[derive(Debug, Default, Deserialize)]
+/// Java `@ModelAttribute ResourceUploadVo` 绑定的是请求参数：multipart 表单
+/// 字段之外，`?filePath=` 同样生效。两个通道都带值时 Rust 取表单字段
+/// （见 [`resolve_file_path`]）。
+#[derive(Debug, Deserialize)]
 pub struct UploadImageQuery {
     #[serde(rename = "filePath")]
     pub file_path: Option<String>,
 }
 
-/// filePath 的取值优先级（Java `@ModelAttribute`：multipart 表单字段与
-/// query 参数都进绑定模型；两者都缺省时为 null → 业务校验报
-/// 「文件路径不能为空」）。表单字段非空白时优先，否则回落 query 参数。
+/// filePath 的取值：Java `@ModelAttribute` 把 multipart 表单字段与 query
+/// 参数都绑进模型，任一通道有值即生效；两者都缺省时为 null → 业务校验报
+/// 「文件路径不能为空」。两通道同时有值时取表单字段——Java 在该情形下的
+/// 绑定结果不构成可依赖的契约，前端也只走一个通道。表单字段空白时回落
+/// query 参数。
 fn resolve_file_path(form: Option<&str>, query: Option<&str>) -> Option<String> {
     if let Some(v) = form.map(str::trim).filter(|v| !v.is_empty()) {
         return Some(v.to_string());
@@ -137,7 +140,7 @@ pub async fn upload_image(
 mod tests {
     use super::resolve_file_path;
 
-    /// 表单字段优先；query 参数仅作回退（Java `@ModelAttribute` 双通道绑定）。
+    /// 表单字段优先；query 参数仅作回退（Java `@ModelAttribute` 两个通道都绑定）。
     #[test]
     fn file_path_form_field_wins_over_query() {
         assert_eq!(

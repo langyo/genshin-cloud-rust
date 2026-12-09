@@ -13,13 +13,26 @@
 //! 执行（edition 2024 的 `set_var` 为 unsafe，二进制内没有其他测试触碰
 //! 该变量，锁仅为串行化同一变量的读写）。期望值不借助被测函数生成，
 //! 编码用测试本地的 [`enc`] 手工展开，避免循环论证。
+//!
+//! 夹具里的源站地址从被测常量 [`IMAGE_PROXY_TRIGGER_HOST`] 拼出，不在
+//! 测试里再抄一份图床域名；「触发 host 必须在 img-proxy 白名单内」的契约
+//! 在 router 的 `routes::cdn` 单测里断言（白名单常量在那边）。
 
 use _functions::functions::api::{
     IMAGE_PROXY_TRIGGER_HOST, rewrite_image_url, rewrite_image_url_value,
     rewrite_image_url_with_base,
 };
 
-const SOURCE: &str = "https://ddns.minemc.top/images/2025-09-09/abc.png";
+/// 源站直链夹具。
+fn source() -> String {
+    format!("https://{IMAGE_PROXY_TRIGGER_HOST}/images/2025-09-09/abc.png")
+}
+
+/// 触发 host 上任意 path / query 的地址（伪装、畸形形态夹具）。
+fn at_trigger_host(tail: &str) -> String {
+    format!("https://{IMAGE_PROXY_TRIGGER_HOST}{tail}")
+}
+
 const BASE: &str = "https://icon-proxy.example.com";
 /// 单层代理地址（`url` 为**未编码**形态，内部先编码再拼进 `u=`）。
 fn wrapped(url: &str, base: &str) -> String {
@@ -57,9 +70,10 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 /// 未设置 base：源站地址、代理形态地址、垃圾输入全部原样返回。
 #[test]
 fn unset_base_returns_input_unchanged() {
+    let source = source();
     for input in [
-        SOURCE,
-        wrapped(SOURCE, BASE).as_str(),
+        source.as_str(),
+        wrapped(&source, BASE).as_str(),
         "",
         "%",
         "https://",
@@ -72,23 +86,24 @@ fn unset_base_returns_input_unchanged() {
 /// 设置 base：源站地址包裹为代理地址；非触发 host 的地址原样返回。
 #[test]
 fn source_url_is_wrapped_and_foreign_untouched() {
+    let source = source();
     assert_eq!(
-        rewrite_image_url_with_base(SOURCE, Some(BASE)),
-        format!("{BASE}/cdn/img-proxy?u={}", enc(SOURCE))
+        rewrite_image_url_with_base(&source, Some(BASE)),
+        format!("{BASE}/cdn/img-proxy?u={}", enc(&source))
     );
     // 尾斜杠的 base 规范化后等价。
     assert_eq!(
-        rewrite_image_url_with_base(SOURCE, Some("https://icon-proxy.example.com/")),
-        format!("{BASE}/cdn/img-proxy?u={}", enc(SOURCE))
+        rewrite_image_url_with_base(&source, Some("https://icon-proxy.example.com/")),
+        format!("{BASE}/cdn/img-proxy?u={}", enc(&source))
     );
     // 不含触发 host 的地址（即使 path 与代理路由同名）不包裹。
     let foreign = "https://assets.example.com/cdn/img-proxy?u=x.png";
     assert_eq!(rewrite_image_url_with_base(foreign, Some(BASE)), foreign);
     // 触发 host 出现在 query 子串也触发（与既有部署语义一致：子串匹配）。
-    let query_hit = "https://assets.example.com/i.png?from=ddns.minemc.top";
+    let query_hit = format!("https://assets.example.com/i.png?from={IMAGE_PROXY_TRIGGER_HOST}");
     assert_eq!(
-        rewrite_image_url_with_base(query_hit, Some(BASE)),
-        wrapped(query_hit, BASE)
+        rewrite_image_url_with_base(&query_hit, Some(BASE)),
+        wrapped(&query_hit, BASE)
     );
 }
 
@@ -96,7 +111,7 @@ fn source_url_is_wrapped_and_foreign_untouched() {
 /// fileUrl 直接当 icon url 提交）不再二次包裹。
 #[test]
 fn already_wrapped_url_is_a_fixpoint() {
-    let once = wrapped(SOURCE, BASE);
+    let once = wrapped(&source(), BASE);
     let twice = rewrite_image_url_with_base(&once, Some(BASE));
     assert_eq!(once, twice, "rewrite(rewrite(x)) must equal rewrite(x)");
 }
@@ -104,7 +119,7 @@ fn already_wrapped_url_is_a_fixpoint() {
 /// 历史缺陷产生的双层包裹收敛回单层（读路径自愈）。
 #[test]
 fn double_wrapped_history_collapses_to_single_wrap() {
-    let once = wrapped(SOURCE, BASE);
+    let once = wrapped(&source(), BASE);
     let double = wrapped(&once, BASE);
     let healed = rewrite_image_url_with_base(&double, Some(BASE));
     assert_eq!(
@@ -119,16 +134,17 @@ fn double_wrapped_history_collapses_to_single_wrap() {
 /// （≥5 层的病态嵌套）原样返回、不再叠加。
 #[test]
 fn nested_wraps_heal_within_limit_and_stop_beyond() {
-    let single = wrapped(SOURCE, BASE);
+    let source = source();
+    let single = wrapped(&source, BASE);
     // 4 层嵌套仍收敛为恰好一层。
-    let mut url = SOURCE.to_string();
+    let mut url = source.clone();
     for _ in 0..4 {
         url = wrapped(&url, BASE);
     }
     assert_eq!(rewrite_image_url_with_base(&url, Some(BASE)), single);
 
     // 5 层起超出解包上限：原样返回（已是代理地址，不再叠加包裹）。
-    let mut url = SOURCE.to_string();
+    let mut url = source;
     for _ in 0..5 {
         url = wrapped(&url, BASE);
     }
@@ -138,18 +154,23 @@ fn nested_wraps_heal_within_limit_and_stop_beyond() {
 /// 伪装成代理路由的垃圾输入不 panic、不产生多层嵌套。
 #[test]
 fn malformed_proxy_shapes_do_not_panic() {
-    for input in [
-        "https://ddns.minemc.top/cdn/img-proxy",         // 无 query
-        "https://ddns.minemc.top/cdn/img-proxy?other=1", // 无 u=
-        "https://ddns.minemc.top/cdn/img-proxy?u=",      // 空 u=
-        "https://ddns.minemc.top/cdn/img-proxy?u=%ZZ",   // 非法 pct 编码
-        "https://ddns.minemc.top/not-cdn/img-proxy?u=x", // path 不同
-        "https:///cdn/img-proxy?u=x",                    // 空 host
-        "://ddns.minemc.top/cdn/img-proxy?u=x",          // 无 scheme
-        "",                                              // 空串
-        "\u{0}\u{7}",                                    // 控制字符
-    ] {
-        let out = rewrite_image_url_with_base(input, Some(BASE));
+    let mut inputs = [
+        "/cdn/img-proxy",         // 无 query
+        "/cdn/img-proxy?other=1", // 无 u=
+        "/cdn/img-proxy?u=",      // 空 u=
+        "/cdn/img-proxy?u=%ZZ",   // 非法 pct 编码
+        "/not-cdn/img-proxy?u=x", // path 不同
+    ]
+    .map(at_trigger_host)
+    .to_vec();
+    // 无 scheme；空串；控制字符。
+    inputs.extend([
+        format!("://{IMAGE_PROXY_TRIGGER_HOST}/cdn/img-proxy?u=x"),
+        String::new(),
+        "\u{0}\u{7}".to_string(),
+    ]);
+    for input in inputs {
+        let out = rewrite_image_url_with_base(&input, Some(BASE));
         // 不 panic 即达意；有触发 host 的输入允许被包裹，但绝不能多层嵌套。
         let layers = out.matches("/cdn/img-proxy?u=").count();
         assert!(
@@ -166,10 +187,11 @@ fn url_variants_values_are_rewritten_like_main_url() {
     let _guard = env_lock();
     unsafe { std::env::set_var("ICON_PROXY_BASE", BASE) };
 
+    let source = source();
     let input = serde_json::json!({
-        "2x": SOURCE,
+        "2x": source,
         "1x": "https://assets.example.com/keep.png",
-        "nested": {"deep": SOURCE},
+        "nested": {"deep": source},
         "num": 3,
         "null": null,
     });
@@ -177,24 +199,24 @@ fn url_variants_values_are_rewritten_like_main_url() {
     assert_eq!(
         out,
         serde_json::json!({
-            "2x": wrapped(SOURCE, BASE),
+            "2x": wrapped(&source, BASE),
             "1x": "https://assets.example.com/keep.png",
-            "nested": {"deep": SOURCE},
+            "nested": {"deep": source},
             "num": 3,
             "null": null,
         })
     );
 
     // 已包裹的变体值幂等。
-    let once = rewrite_image_url_value(Some(serde_json::json!({ "2x": SOURCE })))
+    let once = rewrite_image_url_value(Some(serde_json::json!({ "2x": source })))
         .expect("object maps to object");
     let twice = rewrite_image_url_value(Some(once.clone())).expect("object maps to object");
     assert_eq!(once, twice);
 
     // 非对象与 None 原样保留。
     assert_eq!(
-        rewrite_image_url_value(Some(serde_json::json!([SOURCE]))),
-        Some(serde_json::json!([SOURCE]))
+        rewrite_image_url_value(Some(serde_json::json!([source]))),
+        Some(serde_json::json!([source]))
     );
     assert_eq!(rewrite_image_url_value(None), None);
 
@@ -207,7 +229,7 @@ fn url_variants_pass_through_without_base() {
     let _guard = env_lock();
     unsafe { std::env::remove_var("ICON_PROXY_BASE") };
 
-    let raw = serde_json::json!({ "2x": SOURCE, "num": 1 });
+    let raw = serde_json::json!({ "2x": source(), "num": 1 });
     assert_eq!(rewrite_image_url_value(Some(raw.clone())), Some(raw));
     assert_eq!(rewrite_image_url_value(None), None);
 
@@ -220,9 +242,10 @@ fn url_variants_pass_through_without_base() {
 fn env_entry_matches_explicit_base() {
     let _guard = env_lock();
 
+    let source = source();
     unsafe { std::env::set_var("ICON_PROXY_BASE", BASE) };
-    assert_eq!(rewrite_image_url(SOURCE), wrapped(SOURCE, BASE));
-    let once = rewrite_image_url(SOURCE);
+    assert_eq!(rewrite_image_url(&source), wrapped(&source, BASE));
+    let once = rewrite_image_url(&source);
     assert_eq!(
         rewrite_image_url(&once),
         once,
@@ -235,16 +258,8 @@ fn env_entry_matches_explicit_base() {
 
     // 空白值视同未设置。
     unsafe { std::env::set_var("ICON_PROXY_BASE", "  ") };
-    assert_eq!(rewrite_image_url(SOURCE), SOURCE);
+    assert_eq!(rewrite_image_url(&source), source);
 
     unsafe { std::env::remove_var("ICON_PROXY_BASE") };
-    assert_eq!(rewrite_image_url(SOURCE), SOURCE);
-}
-
-/// 触发 host 常量即 cdn.rs `IMG_PROXY_ALLOWED_HOSTS` 中的开发 MinIO host：
-/// 改写与白名单必须面向同一 host，漂移会让改写结果被 img-proxy 403。
-/// （白名单常量定义在 router 的函数体里无法导入，这里钉住字面值作契约。）
-#[test]
-fn trigger_host_is_the_dev_minio_host_from_the_cdn_whitelist() {
-    assert_eq!(IMAGE_PROXY_TRIGGER_HOST, "ddns.minemc.top");
+    assert_eq!(rewrite_image_url(&source), source);
 }
