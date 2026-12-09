@@ -477,8 +477,18 @@ async fn user_list_supports_the_update_time_sort_key() {
         .await
         .expect("stamp newer user");
 
-    let sort: Vec<String> = serde_json::from_str(r#"["updateTime-", 7, "role+", "createTime"]"#)
-        .expect("sort array accepts numeric scalars and unknown keys (Java List<String>)");
+    // The wire layer parses the sort array like Java `List<String>`: numeric
+    // scalars become text, unknown keys are ignored by the business layer.
+    #[derive(serde::Deserialize)]
+    struct SortProbe(
+        #[serde(deserialize_with = "_utils::models::wrapper::optional_string_list")]
+        Option<Vec<String>>,
+    );
+    let sort: Vec<String> =
+        serde_json::from_str::<SortProbe>(r#"["updateTime-", 7, "role+", "createTime"]"#)
+            .expect("sort array accepts numeric scalars and unknown keys (Java List<String>)")
+            .0
+            .expect("sort array");
     let resp = user_fns::do_list(
         map,
         auth(older, SystemUserRole::Admin),

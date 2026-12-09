@@ -240,3 +240,12 @@ path = "tests/score_parity_test.rs"
 [[test]]
 name = "icon_proxy_test"
 path = "tests/icon_proxy_test.rs"
+
+# Pagination and list-filter parity (wave 2 T2): the shared page window
+# (defaults, negative / zero / oversize / numeric-string sizes, page-one
+# offsets), the verbatim typeIdList lists of icon_type / item_type and the
+# lenient sort keys of the user / action-log lists, asserted against scripted
+# sea-orm mocks. No database.
+[[test]]
+name = "pagination_test"
+path = "tests/pagination_test.rs"

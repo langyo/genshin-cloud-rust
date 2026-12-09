@@ -5,11 +5,6 @@ use crate::{
     types::{HistoryEditType, HistoryOperationType},
 };
 
-/// 历史记录排序（Java `HistoryService.listPage` 的 SortConfig 只注册
-/// updateTime，wire 形态 `"updateTime+" / "updateTime-"`；未知键由业务层忽略
-/// 而非 400）—— 请求模型里按 Jackson `List<String>` 解析（数字 / 布尔标量
-/// 强转为文本）。
-
 /// Java `java.sql.Timestamp` 的查询参数口径（`HistorySearchVo.createTimeStart` /
 /// `createTimeEnd` 的字段类型是 `Timestamp`）。Jackson `StdDeserializer._parseDate`
 /// 只接受三种形态：整数与全数字字符串按**毫秒**解析（必须落在 int64 内），
@@ -87,7 +82,9 @@ pub struct HistoryListRequest {
     pub edit_type: Option<HistoryEditType>,
     /// 类型下的 ID (配合记录类型使用)
     pub id: Option<Vec<i64>>,
-    /// 排序
+    /// 排序（Java `HistoryService.listPage` 的 SortConfig 只注册 updateTime，
+    /// wire 形态 `"updateTime+" / "updateTime-"`；未知键由业务层忽略而非 400）
+    /// —— 按 Jackson `List<String>` 解析（数字 / 布尔标量强转为文本）
     #[serde(
         default,
         deserialize_with = "crate::models::wrapper::optional_string_list"
