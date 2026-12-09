@@ -173,6 +173,8 @@ pub async fn do_list(
     // 列表 VO 与 get/single、tag_doc 档案同契约：typeIdList（tag_type_link 按
     // tag_name 反查）与图标 url 恒有值——此前恒为空数组 / 空串，调用方拿到的
     // 行无法渲染图标与分类。批量反查当前页涉及的 tag_name 与 icon_id。
+    // 关联按 tag_name 反查，同页里同名的多行共用同一份 typeIdList（map 只读，
+    // 不消费）。
     let tag_names: std::collections::BTreeSet<String> =
         items.iter().map(|t| t.tag.clone()).collect();
     let mut type_map: std::collections::HashMap<String, Vec<i64>> =
@@ -222,7 +224,7 @@ pub async fn do_list(
             creator_id: t.creator_id,
             updater_id: t.updater_id,
             tag: t.tag.clone(),
-            type_id_list: type_map.remove(&t.tag).unwrap_or_default(),
+            type_id_list: type_map.get(&t.tag).cloned().unwrap_or_default(),
             icon_id: t.icon_id,
             url: url_map.get(&t.icon_id).cloned().unwrap_or_default(),
         })
