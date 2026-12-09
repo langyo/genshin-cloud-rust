@@ -41,7 +41,9 @@ docker pull "$IMAGE" 2>&1 | tail -2
 if [[ "$FORCE" != "1" ]] && docker compose ps -q gcs-backend >/dev/null 2>&1; then
   CUR_IMG_ID=$(docker inspect --format '{{.Image}}' gcs-backend 2>/dev/null || true)
   NEW_IMG_ID=$(docker inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null || true)
-  if [[ -n "$CUR_IMG_ID" && "$CUR_IMG_ID" == "$NEW_IMG_ID" ]] && docker compose ps gcs-backend | grep -q healthy; then
+  # `grep -q` reads from a process substitution, not a pipe: under pipefail an
+  # early-exiting grep could otherwise fail the pipeline with SIGPIPE.
+  if [[ -n "$CUR_IMG_ID" && "$CUR_IMG_ID" == "$NEW_IMG_ID" ]] && grep -q healthy < <(docker compose ps gcs-backend); then
     echo "[INFO] 镜像 digest 未变化且服务健康，跳过重建。"
     exit 0
   fi
@@ -67,7 +69,7 @@ case "$HOST_PORT" in
 esac
 ok=0
 for _ in $(seq 1 30); do
-  if docker compose ps gcs-backend | grep -q healthy; then
+  if grep -q healthy < <(docker compose ps gcs-backend); then
     echo "[OK] gcs-backend 已就绪：${ACCESS_URL}"
     echo "     健康检查：curl -s ${ACCESS_URL}/.well-known/jwks.json"
     echo "     日志：docker compose logs -f gcs-backend"
