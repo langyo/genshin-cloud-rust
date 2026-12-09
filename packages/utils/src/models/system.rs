@@ -247,6 +247,19 @@ pub struct SysUserDeviceVo {
     pub last_login_time: Option<f64>,
 }
 
+/// 登录策略判定路径（Java `AccessPathVo`，AccessPathVo.java:14-20：恰好
+/// `policy` / `passed` 两键）。随登录日志的 `extraData.accessPaths` 逐策略
+/// 追加（Java `SysUserDeviceService.checkDeviceAccessPolicies:113-120`），
+/// 形态如 `{"accessPaths":[{"policy":"ip:same_last_ip","passed":false}, …]}`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessPathVo {
+    /// 策略标记（Java `AccessPolicyEnum.code`，如 `"ip:same_last_ip"`）
+    pub policy: String,
+    /// 此策略是否通过
+    pub passed: bool,
+}
+
 /// 操作日志 VO（对齐 Java `SysActionLogVo` 的 12 个字段；时间字段为毫秒时间戳）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
