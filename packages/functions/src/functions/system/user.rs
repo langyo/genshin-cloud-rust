@@ -39,6 +39,13 @@ fn non_blank(text: Option<String>) -> Option<String> {
     text.filter(|v| !v.trim().is_empty())
 }
 
+/// Java `StrUtil.isEmpty`（UserUtils.checkPasswordParamEmpty 用它）：null /
+/// 空串 → None。注意与 [`non_blank`] 不同：纯空白串不是「空」，照 Java 一样
+/// 放行到后续校验（旧密码比对 / 弱密码策略）。
+fn non_empty(text: Option<String>) -> Option<String> {
+    text.filter(|v| !v.is_empty())
+}
+
 /// Java `UserUtils.checkRegisterQQParam`：`[1-9]\d{4,10}`（纯 ASCII 数字，
 /// 5–11 位，首位非 0）。
 fn is_valid_qq(qq: &str) -> bool {
@@ -139,12 +146,21 @@ pub async fn verify_qq_portrait(fetcher: &dyn QqPortraitFetcher, qq: &str) -> Re
     Ok(nickname.to_string())
 }
 
+/// 管理员注册（`POST /system/user/register`，Java `SysUserController.registerUser`
+/// → `SysUserService.register`）。
+///
+/// 请求字段面对齐 Java `SysUserRegisterVo`（只有 `username` / `password`，
+/// SysUserRegisterVo.java:13-25；Jackson 忽略未知字段）：`accessPolicy` /
+/// `logo` / `remark` 一律**忽略**——注册通道不能给人预置风控策略或资料；
+/// `remark` 落 NULL（Java 插入时该列没有值）。`roleId` 同样忽略、恒 MAP_USER。
+/// `creatorId` / `updaterId` 记调用者（Java `MybatisPlusMetaObjectHandler`
+/// insertFill 把 header `userId` 填入，MybatisPlusMetaObjectHandler.java:30-38）。
 pub async fn do_register(
     db: &DatabaseConnectionMap,
-    _auth: AuthInfo,
-    access_policy: Option<Vec<AccessPolicyItemEnum>>,
-    logo: Option<String>,
-    remark: Option<String>,
+    auth: AuthInfo,
+    _access_policy: Option<Vec<AccessPolicyItemEnum>>,
+    _logo: Option<String>,
+    _remark: Option<String>,
     username: Option<String>,
     password: Option<String>,
 ) -> Result<CommonResponse<i64>> {
@@ -172,12 +188,12 @@ pub async fn do_register(
     let am = sys_user_model::ActiveModel {
         version: Set(1),
         id: NotSet,
-        // 审计字段：新增时 create/update 两组全部设置；自助注册/邀请码消费时尚无
-        // 操作者行（新用户 ID 插入前不存在，FK 不接受 0）——记 NULL 表示系统/匿名
+        // 审计字段：新增时 create/update 两组全部设置。操作者是调用本接口的
+        // 管理员（Java insertFill 用 header userId）。
         create_time: Set(now),
         update_time: Set(Some(now)),
-        creator_id: Set(None),
-        updater_id: Set(None),
+        creator_id: Set(Some(auth.info.id)),
+        updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
 
         username: Set(username),
@@ -185,13 +201,13 @@ pub async fn do_register(
         nickname: Set(None),
         qq: Set(None),
         phone: Set(None),
-        logo: Set(logo),
-        // Java SysUserService.registerUser 恒以 MAP_USER 落库：注册接口虽归
+        logo: Set(None),
+        // Java SysUserService.register 恒以 MAP_USER 落库（:54-57）：注册接口虽归
         // MAP_MANAGER 使用，但管理员也不能借注册直接造出高权账号（越权面）。
         // 请求中的 roleId 一律忽略；提权只能走 /system/user/update（仅 Admin）。
         role_id: Set(SystemUserRole::MapUser),
-        access_policy: Set(access_policy.map(_utils::types::AccessPolicyList)),
-        remark: Set(Some(remark.unwrap_or_default())),
+        access_policy: Set(None),
+        remark: Set(None),
     };
 
     let res = sys_user_model::Entity::insert(am).exec(db).await?;
@@ -420,8 +436,8 @@ pub async fn do_update_password(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     user_id: i64,
-    old_password: String,
-    new_password: String,
+    old_password: Option<String>,
+    new_password: Option<String>,
 ) -> Result<CommonResponse<bool>> {
     // 权限校验先行：仅本人可凭旧密码改密（Java SysUserController.updatePassword
     // SysUserController.java:93-94：`!updateVo.getUserId().equals(headerUserId)`
@@ -430,6 +446,17 @@ pub async fn do_update_password(
     if auth.info.id != user_id {
         return Err(DomainError::Business("无法更改其他用户的密码！".into()).into());
     }
+    // Java checkPasswordParamEmpty(updateVo, true)（UserUtils.java:48-54，控制器
+    // SysUserController.java:96-98）：password 或 oldPassword 任一为 null / 空串
+    // → 业务错误「密码不允许为空」（HTTP 200 + errorStatus 500）。请求缺字段
+    //（Jackson → null）与空串同文案；置于用户查询（「用户不存在」）与弱密码
+    // 策略之前。
+    let Some(old_password) = non_empty(old_password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
+    let Some(new_password) = non_empty(new_password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
     // 密码最小强度：400（客户端输入错误，先于库查询与旧密码校验拒绝弱密码）。
     // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
     // 该端点「弱密码 → 真实 400」的原有契约。
@@ -463,9 +490,16 @@ pub async fn do_update_password(
 pub async fn do_update_password_by_admin(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
-    password: String,
+    password: Option<String>,
     user_id: i64,
 ) -> Result<CommonResponse<bool>> {
+    // Java checkPasswordParamEmpty(updateVo, false)（UserUtils.java:48-54，控制器
+    // SysUserController.java:105-107）：password 为 null / 空串 → 业务错误
+    // 「密码不允许为空」，先于用户查询（「用户不存在」）。该通道不校验旧密码
+    //（checkOldPassword=false），与 Java 一致。
+    let Some(password) = non_empty(password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
     // 密码最小强度：管理员重置同样不得落库弱密码（该通道无旧密码校验，
     // 弱密码会直接成为该账号的唯一凭据）
     ensure_password_policy(&password)?;

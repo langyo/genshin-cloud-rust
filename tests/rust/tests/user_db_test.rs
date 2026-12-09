@@ -164,8 +164,8 @@ async fn user_db_round_trip() {
         map,
         stub_auth(),
         id,
-        "wrong_old_pw".into(),
-        "new_pw_123456".into(),
+        Some("wrong_old_pw".into()),
+        Some("new_pw_123456".into()),
     )
     .await;
     let err = wrong_pw.expect_err("updating the password with a wrong old password must fail");
@@ -179,8 +179,8 @@ async fn user_db_round_trip() {
         map,
         stub_auth(),
         id,
-        "init_pw".into(),
-        "new_pw_123456".into(),
+        Some("init_pw".into()),
+        Some("new_pw_123456".into()),
     )
     .await
     .expect("update password with correct old password");

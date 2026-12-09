@@ -14,18 +14,22 @@ use _utils::{
     types::{AccessPolicyItemEnum, SystemUserRole},
 };
 
+/// 管理员注册请求体。Java `SysUserRegisterVo` 只有 `username` / `password`
+/// （SysUserRegisterVo.java:13-25），其余键被 Jackson 当未知属性丢弃；这里照样
+/// 接受（保持请求体可解析）但**在业务层全部忽略**——注册通道不得预置风控策略 /
+/// 头像 / 备注，`roleId` 也只落到 MAP_USER。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserRegisterParams {
-    /// 权限策略
+    /// 权限策略（忽略：Java 的注册 VO 没有该字段）
     pub access_policy: Option<Vec<AccessPolicyItemEnum>>,
-    /// 头像链接
+    /// 头像链接（忽略）
     #[serde(default, deserialize_with = "jackson::optional_string")]
     pub logo: Option<String>,
-    /// 备注
+    /// 备注（忽略，落 NULL）
     #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
-    /// 角色列表
+    /// 角色列表（忽略，恒 MAP_USER）
     pub role_id: Option<SystemUserRole>,
     /// 用户名（缺省 / null 交由业务层按 Java 文案拒绝）
     #[serde(default, deserialize_with = "jackson::optional_string")]
@@ -90,8 +94,9 @@ pub struct UserUpdatePasswordParams {
     pub user_id: i64,
     /// 头像链接
     pub logo: Option<String>,
-    /// 旧密码
-    pub old_password: String,
+    /// 旧密码（缺省 / null 与空串一样按 Java 文案拒绝——Jackson 把缺字段解码成
+    /// null，`checkPasswordParamEmpty` 的 `StrUtil.isEmpty` 对 null / "" 同判）
+    pub old_password: Option<String>,
     /// 新密码
     pub new_password: Option<String>,
     /// 新密码（前端兼容字段，与 new_password 二选一）
@@ -105,8 +110,8 @@ pub struct UserUpdatePasswordParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserUpdatePasswordByAdminParams {
-    /// 新密码
-    pub password: String,
+    /// 新密码（缺省 / null 交由业务层按 Java 文案拒绝，与空串同文案）
+    pub password: Option<String>,
     /// 用户 ID
     pub user_id: i64,
 }
@@ -254,10 +259,10 @@ pub async fn update_password(
     ExtractMapUser(auth): ExtractMapUser,
     Json(payload): Json<UserUpdatePasswordParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
+    // 缺 / 空的密码与旧密码都落在业务错误「密码不允许为空」
+    //（Java checkPasswordParamEmpty：缺字段 → Jackson null → isEmpty），
+    // 不在反序列化层以英文 400 拒绝。
     let new_pw = payload.new_password.or(payload.password);
-    let Some(new_pw) = new_pw else {
-        return Err(crate::routes::route_error("new password is required"));
-    };
     Ok(Json(
         do_update_password(
             db.as_ref(),

@@ -391,8 +391,8 @@ async fn user_info_enforces_java_authorization() {
         // 本人改密（越过权限判定）才会走到 getUserNotNull
         auth(missing, SystemUserRole::MapUser),
         missing,
-        "old_password_1".into(),
-        "new_password_1".into(),
+        Some("old_password_1".into()),
+        Some("new_password_1".into()),
     )
     .await
     .expect_err("changing the password of a missing user must be reported");
@@ -400,7 +400,7 @@ async fn user_info_enforces_java_authorization() {
     let err = user_fns::do_update_password_by_admin(
         map,
         auth(manager, SystemUserRole::MapManager),
-        "new_password_1".into(),
+        Some("new_password_1".into()),
         missing,
     )
     .await
@@ -429,8 +429,8 @@ async fn user_info_enforces_java_authorization() {
         map,
         auth(manager, SystemUserRole::MapManager),
         plain,
-        "old_password_1".into(),
-        "new_password_1".into(),
+        Some("old_password_1".into()),
+        Some("new_password_1".into()),
     )
     .await
     .expect_err("even an admin cannot change another user's password here");
