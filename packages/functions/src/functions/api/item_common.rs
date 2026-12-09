@@ -42,16 +42,17 @@ pub async fn do_get_list(
 ) -> Result<CommonResponse<ItemAreaPublicListResponse>> {
     let db = &db.pg_conn;
 
-    let size = payload.size.unwrap_or(10).min(200) as u64;
-    let current = payload.current.unwrap_or(1).max(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java ItemSearchDto 继承 PageSearchDto：current=0、size=10；
+    // MyBatis-Plus `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限
+    // 封顶，登记偏离）。
+    let win = payload.resolve();
 
     let total = iap_model::Entity::find_safety().clone().count(db).await?;
     // Java ItemCommonService.listCommonItem：分页查询没有 ORDER BY，取到当前页
     // 后在内存里按 id 升序排。此前 Rust 侧按 id 倒序取页，行集与 Java 不同。
     let links = iap_model::Entity::find_safety()
-        .limit(size)
-        .offset(offset)
+        .limit(win.limit)
+        .offset(win.offset)
         .all(db)
         .await?;
 
@@ -102,7 +103,7 @@ pub async fn do_get_list(
 
     let resp = ItemAreaPublicListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     Ok(CommonResponse::new(Ok(resp)))

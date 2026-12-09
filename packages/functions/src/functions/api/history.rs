@@ -129,12 +129,11 @@ pub async fn do_get_list(
 
     // 分页（Java HistorySearchDto 继承 PageSearchDto：current=0、size=10）：
     // 未传分页参数即取第 1 页 10 条 —— 同时避免无参请求把 40 万行以上的
-    // history 表整表读出。size 上限 200 为 Rust 侧的资源保护。
+    // history 表整表读出。MyBatis-Plus 对 `size<0` 不拼 LIMIT（全量且跳过
+    // count），Rust 用 MAX_PAGE_SIZE 防护上限封顶（登记偏离）。
     let mut select = query;
-    let current = payload.page.current.unwrap_or(1).max(1);
-    let size = payload.page.size.unwrap_or(10).min(200);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
-    select = select.limit(size as u64).offset(offset);
+    let win = payload.page.resolve();
+    select = select.limit(win.limit).offset(win.offset);
 
     let items = select.all(&db.pg_conn).await?;
     // Java HistoryController：对当前页记录各调一次 appendUser（creatorId、
@@ -162,8 +161,8 @@ pub async fn do_get_list(
 
     let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
     Ok(CommonResponse::new(Ok(HistoryListResponse {
-        total: total as usize,
-        size: size as usize,
+        total: total as i64,
+        size: win.size,
         items: arr,
     }))
     .with_users(users))

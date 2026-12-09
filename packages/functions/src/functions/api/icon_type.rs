@@ -165,11 +165,11 @@ pub async fn do_list(
     // Java 侧没有 ORDER BY（PageAndTypeSearchDto：current=0、size=10）：不加
     // 隐式排序，无参请求取到的行集才与 Java 一致。
     let total = query.clone().count(db).await? as i64;
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1).max(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
     // Java IconTypeController.listIconType：对当前页记录各调一次 appendUser
     //（creatorId、updaterId）。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
@@ -193,7 +193,7 @@ pub async fn do_list(
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(IconTypeListResponse {
         total,
-        size: size as i64,
+        size: win.size,
         items: arr,
     }))
     .with_users(users))

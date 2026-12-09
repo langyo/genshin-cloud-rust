@@ -163,12 +163,12 @@ pub async fn do_list(
         query = query.filter(tag_model::Column::Tag.is_in(tag_names));
     }
 
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageSearchDto：current=0、size=10；MyBatis-Plus `size<0` 不拼
+    // LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await? as i64;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     // 列表 VO 与 get/single、tag_doc 档案同契约：typeIdList（tag_type_link 按
     // tag_name 反查）与图标 url 恒有值——此前恒为空数组 / 空串，调用方拿到的

@@ -291,11 +291,15 @@ pub async fn do_get_notice_list(
 
     // Java PgsqlUtils.paginateWrapper：current/size 缺省为 1/10；`size` 回的是
     // **当前页的记录数**（`list.size()`），不是请求的页大小 —— 与其它分页域不同。
+    // 分页窗口统一走 Pagination::resolve（负数 size = 全量，Java hutool
+    // `CollUtil.sub` 对负数 size 的怪异切片不复刻）。
     let total = rows.len();
-    let size = payload.page.size.unwrap_or(10).min(200) as usize;
-    let current = payload.page.current.unwrap_or(1).max(1) as usize;
-    let offset = current.saturating_sub(1).saturating_mul(size);
-    let items: Vec<notice_model::Model> = rows.into_iter().skip(offset).take(size).collect();
+    let win = payload.page.resolve();
+    let items: Vec<notice_model::Model> = rows
+        .into_iter()
+        .skip(win.offset as usize)
+        .take(win.limit as usize)
+        .collect();
 
     // Java `NoticeController.listNotice`：对当前页记录调 `appendUser`，取 id 的
     // getter 是 `NoticeVo::getCreatorId` / `NoticeVo::getUpdaterId`——而

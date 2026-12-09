@@ -442,13 +442,12 @@ pub async fn do_get_list(
     }
     select = select.order_by(item_model::Column::Id, sea_orm::Order::Asc);
 
-    let size_raw = payload.page.size.unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    // `ExprTrait` 在本模块处于作用域内，`Ord::max` 需显式消歧。
-    let current = Ord::max(payload.page.current.unwrap_or(1), 1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java ItemSearchDto 继承 PageSearchDto：current=0、size=10；
+    // MyBatis-Plus `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限
+    // 封顶，登记偏离）。
+    let win = payload.page.resolve();
 
-    let items = select.limit(size).offset(offset).all(db).await?;
+    let items = select.limit(win.limit).offset(win.offset).all(db).await?;
     let type_map = type_id_map(db).await?;
     let count_map = visible_marker_count_map(db, &allowed).await?;
     let mut arr = Vec::with_capacity(items.len());
@@ -461,7 +460,7 @@ pub async fn do_get_list(
     }
     let resp = ItemListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     // Java ItemController.listItemIdByType：对当前页记录各调一次 appendUser

@@ -1251,9 +1251,9 @@ pub async fn do_get_page(
     let db = &db.pg_conn;
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
 
-    let size = payload.size.unwrap_or(10).min(200) as u64;
-    let current = payload.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageSearchDto：current=0、size=10；MyBatis-Plus `size<0` 不拼
+    // LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.resolve();
 
     // 可见性（Java selectPageFilterByHiddenFlag：valid_id_list 联表 + 点位自身的
     // hidden_flag / del_flag 谓词）：分页与计数同口径过滤，与 list_byid 一致。
@@ -1266,7 +1266,7 @@ pub async fn do_get_page(
         .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
         .filter(marker_model::Column::HiddenFlag.is_in(allowed));
     let total = query.clone().count(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     let ids: Vec<i64> = items.iter().map(|m| m.id).collect();
     let item_map = marker_item_map(db, &ids).await?;
@@ -1280,7 +1280,7 @@ pub async fn do_get_page(
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(MarkerListResponse {
         total: total as usize,
-        size: Some(size as i64),
+        size: Some(win.size),
         items: arr,
     }))
     .with_users(users))

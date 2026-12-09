@@ -267,7 +267,7 @@ pub async fn do_get_list(
             return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
                 total: 0,
                 items: vec![],
-                size: Ord::min(payload.page.size.unwrap_or(10), 200) as i64,
+                size: payload.page.resolve().size,
             })));
         }
         // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
@@ -300,13 +300,12 @@ pub async fn do_get_list(
         query = query.filter(item_type_model::Column::Id.is_in(type_list));
     }
 
-    let size_raw = payload.page.size.unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await?;
-    let mut items = query.limit(size).offset(offset).all(db).await?;
+    let mut items = query.limit(win.limit).offset(win.offset).all(db).await?;
     // Java ItemTypeService.listItemType：取到当页记录后按 sortIndex 降序排
     // （内存排序，发生在分页之后，不改变分页结果）。
     items.sort_by_key(|it| std::cmp::Reverse(it.sort_index));
@@ -337,7 +336,7 @@ pub async fn do_get_list(
     let body = ItemTypeListResponse {
         total: total as i64,
         items: items_val,
-        size: size as i64,
+        size: win.size,
     };
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(body)).with_users(users))

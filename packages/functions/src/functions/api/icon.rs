@@ -176,13 +176,11 @@ pub async fn do_list(
     // 10 条。此前仅当 current 与 size 同时给出才分页 —— body 为空会返回全量
     // 图标，却仍标 `size: 10`。Java 侧没有 ORDER BY，这里同样不加隐式排序，
     // 无参请求取到的行集才与 Java 一致。
-    let current = payload.page.current.unwrap_or(1).max(1);
-    let size = payload.page.size.unwrap_or(10).min(200);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size as u64);
+    let win = payload.page.resolve();
 
     let items = query
-        .limit(size as u64)
-        .offset(offset)
+        .limit(win.limit)
+        .offset(win.offset)
         .all(&db.pg_conn)
         .await?;
     let type_map = icon_type_map(&db.pg_conn).await?;
@@ -196,7 +194,7 @@ pub async fn do_list(
     let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
     let resp = IconListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     Ok(CommonResponse::new(Ok(resp)).with_users(users))

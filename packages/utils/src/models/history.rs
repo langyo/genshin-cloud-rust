@@ -133,9 +133,9 @@ pub struct HistoryItemVO {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListResponse {
-    pub total: usize,
-    /// 每页大小（Java `PageListVo.size` 契约，默认 10）
-    pub size: usize,
+    pub total: i64,
+    /// 每页大小（Java `PageListVo.size` 契约，默认 10；请求负数时原样回显负值）
+    pub size: i64,
     #[serde(rename = "record")]
     pub items: Vec<HistoryItemVO>,
 }

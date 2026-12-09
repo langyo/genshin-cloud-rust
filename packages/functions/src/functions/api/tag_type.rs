@@ -178,12 +178,12 @@ pub async fn do_list(
         },
     }
 
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await? as i64;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     let list: Vec<TagTypeVO> = items
         .into_iter()
@@ -205,7 +205,7 @@ pub async fn do_list(
     Ok(CommonResponse::new(Ok(TagTypeListResponse {
         total,
         list,
-        size: size as i64,
+        size: win.size,
     })))
 }
 
