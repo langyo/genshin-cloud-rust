@@ -481,7 +481,7 @@ pub async fn do_get_single(
         .map(|l| l.type_id)
         .collect();
 
-    // url 与 icon.rs / tag_doc 同口径：经图片代理改写（ICON_PROXY_BASE 生效时）
+    // 单个 tag 的 icon url 与 tag_doc 档案 / icon 响应同一规则过代理改写。
     let url = icon_model::Entity::find_safety_by_id(t.icon_id)
         .one(db)
         .await?

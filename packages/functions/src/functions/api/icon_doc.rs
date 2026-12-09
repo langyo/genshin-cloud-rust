@@ -94,8 +94,13 @@ async fn icon_result(db: &DatabaseConnectionMap) -> Result<ResultEntry> {
                 update_time: i.update_time.map(|dt| dt.and_utc().timestamp_millis()),
                 tag: i.tag,
                 type_id_list: type_map.remove(&i.id).unwrap_or_default(),
-                url: i.url,
-                url_variants: i.url_variants,
+                // 与 icon 响应、tag_doc 档案同一规则：url 与 urlVariants 的
+                // 每个字符串值过一遍 `ICON_PROXY_BASE` 代理改写（幂等——
+                // 已是代理地址的原样保留）。注意改写发生在 blob 构建期，
+                // 结果随档案缓存（moka/Redis 各 1h）：改 base 后旧 md5 最长
+                // 滞留一个 TTL 或到下一次图标写路径失效为止。
+                url: super::rewrite_image_url(&i.url),
+                url_variants: super::rewrite_image_url_value(i.url_variants),
                 description: i.description,
             })
             .collect();

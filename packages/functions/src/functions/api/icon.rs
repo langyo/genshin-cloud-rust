@@ -447,7 +447,9 @@ fn icon_to_vo(
         tag: it.tag.clone(),
         type_id_list: type_map.get(&it.id).cloned().unwrap_or_default(),
         url: super::rewrite_image_url(&it.url),
-        url_variants: it.url_variants.clone(),
+        // urlVariants 与主 url 按同一规则改写（每个字符串值独立判定，
+        // 已是代理地址的不二次包裹）。
+        url_variants: super::rewrite_image_url_value(it.url_variants.clone()),
         description: it.description.clone(),
     }
 }
@@ -520,5 +522,77 @@ mod tests {
             }
             .is_empty()
         );
+    }
+
+    fn sample_icon(url: &str, url_variants: Option<serde_json::Value>) -> icon_model::Model {
+        icon_model::Model {
+            id: 1,
+            version: 1,
+            create_time: chrono::NaiveDateTime::default(),
+            update_time: Some(chrono::NaiveDateTime::default()),
+            creator_id: Some(1),
+            updater_id: Some(1),
+            del_flag: false,
+            tag: "宝箱".into(),
+            description: String::new(),
+            url: url.into(),
+            url_variants,
+        }
+    }
+
+    /// icon_to_vo 的改写接线：主 url 与 urlVariants 的字符串值都过代理改写
+    /// （历史缺陷只改 url、漏掉 urlVariants），已包裹地址不二次包裹。
+    #[test]
+    fn icon_vo_rewrites_url_and_variants() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().expect("env lock");
+        unsafe { std::env::set_var("ICON_PROXY_BASE", "https://icon-proxy.example.com") };
+
+        let type_map = std::collections::HashMap::new();
+        // 前端提交链路：上传返回的代理地址被原样存库，读回必须保持可用
+        // （不动点），而不是再次包裹。
+        let submitted = format!(
+            "https://icon-proxy.example.com/cdn/img-proxy?u={}",
+            urlencoding::encode("https://ddns.minemc.top/images/x.png")
+        );
+        let vo = icon_to_vo(
+            &sample_icon(
+                &submitted,
+                Some(serde_json::json!({
+                    "2x": "https://ddns.minemc.top/images/x@2x.png",
+                    "1x": submitted,
+                })),
+            ),
+            &type_map,
+        );
+        let inner = "https%3A%2F%2Fddns.minemc.top%2Fimages%2Fx.png";
+        assert_eq!(
+            vo.url,
+            format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}")
+        );
+        assert_eq!(
+            vo.url_variants,
+            Some(serde_json::json!({
+                "2x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={}",
+                    urlencoding::encode("https://ddns.minemc.top/images/x@2x.png")),
+                "1x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}"),
+            }))
+        );
+
+        // 库中源站直链 → 包裹；urlVariants 为 SQL NULL 时保持 None。
+        let vo = icon_to_vo(
+            &sample_icon("https://ddns.minemc.top/images/y.png", None),
+            &type_map,
+        );
+        assert_eq!(
+            vo.url,
+            format!(
+                "https://icon-proxy.example.com/cdn/img-proxy?u={}",
+                urlencoding::encode("https://ddns.minemc.top/images/y.png")
+            )
+        );
+        assert_eq!(vo.url_variants, None);
+
+        unsafe { std::env::remove_var("ICON_PROXY_BASE") };
     }
 }
