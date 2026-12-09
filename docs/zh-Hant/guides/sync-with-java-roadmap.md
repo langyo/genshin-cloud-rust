@@ -886,7 +886,8 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 - **排序鍵**（對齊 `PgsqlUtils.toSortConfigurations`）：`sort` 按 Java
   `List<String>` 解析——數字 / 布林純量強轉為文字、null 元素跳過；未註冊的鍵、
   不帶 `+` / `-` 後綴的鍵一律忽略（此前 `userList` / `actionLog` / `history` /
-  `item` / `notice` / `device` 列表對未知鍵或數字元素直接 400）；全部合法鍵按
+  `item` / `notice` / `device` 列表對未知鍵或數字元素直接 400；`invitation`
+  列表在改走同一解析器之前也一樣）；全部合法鍵按
   順序生效（`item` 列表此前只用第一個鍵）。`actionLog` 列表的 `createTime±`
   被忽略——Java 的 SortConfig 沒有註冊它。
 - 登記：裝置 / 日誌 / 邀請列表的 Java DTO 沒有欄位缺省值，缺參時

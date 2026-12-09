@@ -920,7 +920,8 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 - **排序键**（对齐 `PgsqlUtils.toSortConfigurations`）：`sort` 按 Java
   `List<String>` 解析——数字 / 布尔标量强转为文本、null 元素跳过；未注册的键、
   不带 `+` / `-` 后缀的键一律忽略（此前 `userList` / `actionLog` / `history` /
-  `item` / `notice` / `device` 列表对未知键或数字元素直接 400）；全部合法键按
+  `item` / `notice` / `device` 列表对未知键或数字元素直接 400；`invitation`
+  列表在改走同一解析器之前也一样）；全部合法键按
   顺序生效（`item` 列表此前只用第一个键）。`actionLog` 列表的 `createTime±`
   被忽略——Java 的 SortConfig 没有注册它。
 - 登记：设备 / 日志 / 邀请列表的 Java DTO 没有字段缺省值，缺参时

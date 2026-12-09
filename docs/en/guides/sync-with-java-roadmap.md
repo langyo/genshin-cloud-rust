@@ -1194,7 +1194,8 @@ frontend's 500-row full sync requests.
   parsed like Java `List<String>` — numbers and booleans coerce to text, null
   elements are skipped; unregistered keys and keys without a `+` / `-` suffix
   are ignored (the `userList` / `actionLog` / `history` / `item` / `notice` /
-  `device` lists used to answer 400 for an unknown key or a numeric element);
+  `device` lists used to answer 400 for an unknown key or a numeric element;
+  the `invitation` list did too until it was routed through the same parser);
   every valid key applies in order (the `item` list used to apply only the
   first one). `createTime±` on the `actionLog` list is ignored — Java's
   SortConfig never registered it.
