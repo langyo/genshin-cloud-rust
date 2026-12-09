@@ -491,6 +491,7 @@ fn merge_url_variants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::api::IMAGE_PROXY_TRIGGER_HOST;
 
     /// 拒绝文案按「物品 → 物品分类 → 地区」的固定顺序列出非零项。
     #[test]
@@ -547,23 +548,26 @@ mod tests {
         unsafe { std::env::set_var("ICON_PROXY_BASE", "https://icon-proxy.example.com") };
 
         let type_map = std::collections::HashMap::new();
+        // 图床地址由触发 host 常量拼出——测试不再各写一遍真实 host。
+        let source = |path: &str| format!("https://{IMAGE_PROXY_TRIGGER_HOST}{path}");
+        let x = source("/images/x.png");
+        let x2 = source("/images/x@2x.png");
+        let y = source("/images/y.png");
+
         // 前端提交链路：上传返回的代理地址被原样存库，读回必须保持可用
         // （不动点），而不是再次包裹。
         let submitted = format!(
             "https://icon-proxy.example.com/cdn/img-proxy?u={}",
-            urlencoding::encode("https://ddns.minemc.top/images/x.png")
+            urlencoding::encode(&x)
         );
         let vo = icon_to_vo(
             &sample_icon(
                 &submitted,
-                Some(serde_json::json!({
-                    "2x": "https://ddns.minemc.top/images/x@2x.png",
-                    "1x": submitted,
-                })),
+                Some(serde_json::json!({ "2x": x2.clone(), "1x": submitted })),
             ),
             &type_map,
         );
-        let inner = "https%3A%2F%2Fddns.minemc.top%2Fimages%2Fx.png";
+        let inner = urlencoding::encode(&x);
         assert_eq!(
             vo.url,
             format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}")
@@ -572,21 +576,18 @@ mod tests {
             vo.url_variants,
             Some(serde_json::json!({
                 "2x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={}",
-                    urlencoding::encode("https://ddns.minemc.top/images/x@2x.png")),
+                    urlencoding::encode(&x2)),
                 "1x": format!("https://icon-proxy.example.com/cdn/img-proxy?u={inner}"),
             }))
         );
 
         // 库中源站直链 → 包裹；urlVariants 为 SQL NULL 时保持 None。
-        let vo = icon_to_vo(
-            &sample_icon("https://ddns.minemc.top/images/y.png", None),
-            &type_map,
-        );
+        let vo = icon_to_vo(&sample_icon(&y, None), &type_map);
         assert_eq!(
             vo.url,
             format!(
                 "https://icon-proxy.example.com/cdn/img-proxy?u={}",
-                urlencoding::encode("https://ddns.minemc.top/images/y.png")
+                urlencoding::encode(&y)
             )
         );
         assert_eq!(vo.url_variants, None);
