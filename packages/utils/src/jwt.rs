@@ -339,7 +339,16 @@ pub async fn generate_token(
         token_type: Some(token_type.to_string()),
     };
 
-    encode(&Header::new(jwt_alg()), &claims, encoding_key()).context("Failed to encode token")
+    let mut header = Header::new(jwt_alg());
+    // RFC 7515 §4.1.4：本仓库的 `/.well-known/jwks.json` 每把 RSA 钥匙都带
+    // `kid`（当前签名钥恒为 v1），签发头必须携带同一把钥匙的 kid，外部校验方
+    // 才能按 kid 选钥（Spring 生态的校验端忽略 kid，多出的头参数不影响）。
+    // HS256 模式不发布 JWKS（HMAC 共享密钥不入 JWKS），头不带 kid。
+    if is_rsa_signing() {
+        header.kid = Some(rsa_kid(0));
+    }
+
+    encode(&header, &claims, encoding_key()).context("Failed to encode token")
 }
 
 pub async fn verify_token(token: &str) -> Result<Claims> {
@@ -362,4 +371,35 @@ pub async fn verify_token(token: &str) -> Result<Claims> {
         "Invalid token: {}",
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HS256 模式（未配置 RSA）：JWKS 为空集、头不带 `kid`
+    ///（HMAC 共享密钥不入 JWKS，没有可供引用的 kid）。
+    /// 本用例所在进程未设 `JWT_RSA_PRIVATE_KEY_PEM`，JWT_KEYS 首次访问即在
+    /// 此形态下初始化——因此同进程不能有其他触及 JWT_KEYS 的用例。
+    #[tokio::test]
+    async fn hs256_tokens_carry_no_kid() {
+        // SAFETY: 单线程测试进程，JWT_KEYS 首次访问前设置环境变量。
+        unsafe {
+            std::env::set_var("JWT_SECRET", "jwt-kid-test-secret-0123456789abcd");
+        }
+        let token = generate_token(
+            Utc::now(),
+            7,
+            Uuid::new_v4(),
+            "access",
+            chrono::Duration::days(1),
+        )
+        .await
+        .expect("sign hs256 token");
+        let header = jsonwebtoken::decode_header(&token).expect("decode header");
+        assert_eq!(header.alg, Algorithm::HS256);
+        assert_eq!(header.kid, None, "HS256 mode publishes no JWKS, no kid");
+        let claims = verify_token(&token).await.expect("verify hs256 token");
+        assert_eq!(claims.sub, 7);
+    }
 }
