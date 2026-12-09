@@ -189,6 +189,20 @@ async fn ensure_marker_table(db: &sea_orm::DatabaseConnection) {
             .await
             .expect("create table on the fly");
     }
+    // 其他 DB 套件（api_db）以显式 id 播种 sys_user 而不推进序列；CI 的 DB
+    // integration job 在同一个库里按字母序先跑 api_db，紧接其后的自增插入会撞
+    // sys_user_pkey。这里把序列对齐到 max(id) + 1（marker 同理）。
+    for table in ["sys_user", "marker"] {
+        db.execute_unprepared(&format!(
+            r#"SELECT setval(
+                pg_get_serial_sequence('"{schema}"."{table}"', 'id'),
+                COALESCE((SELECT MAX(id) FROM "{schema}"."{table}"), 0) + 1,
+                false
+            ) WHERE pg_get_serial_sequence('"{schema}"."{table}"', 'id') IS NOT NULL"#
+        ))
+        .await
+        .expect("align the id sequence");
+    }
 }
 
 /// 用例内部自清理：只删本用例以 `mkcreate_` 前缀创建的行（marker 按标题前缀
