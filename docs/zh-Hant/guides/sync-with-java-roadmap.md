@@ -544,6 +544,45 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   省略 null 鍵——見上文 2026-12-08 節）；md5 **只在同一實作內穩定**，
   不能跨實作當快取鍵。
 
+### 登入存取策略
+
+對照 `SysUserDeviceService.checkDeviceAccess` 與 `AccessPolicyTester` 逐行走查後
+的修正。`sys_user_device` 的欄位不變，改的是寫進去的值。
+
+- **裝置列以 `(user_id, ipv4, device_id)` 鍵控**：每對 `(IP, UA)` 一列（Java
+  行為）。已存在的列不再用新 IP 覆寫；新列 `status = 0`、`last_login_time` 為
+  null。列已存在時，登入只寫 `last_login_time`。管理端裝置面板因此會比以前多出
+  卡片；舊資料（按 user + UA 建、IP 被反覆覆寫的列）就是普通歷史列，無需遷移。
+- **`status` 是 Java 的三態**：0 未知 / 1 有效（只有 `pass_allow_*` 把它算作白名單
+  命中）/ 2 禁用（`block_disallow_*` 唯一的攔截對象）。此前 Rust 把所有非零狀態都
+  當禁用，`pass_allow_*` 則完全沒生效。
+- **聚合按 Java 的單變數順序折疊**：OR 型 `previous | passed`、AND 型
+  `previous & passed`，AND 失敗立即返回。這是 Java 原樣的順序敏感語意（AND 通過後
+  再來一個 OR 失敗仍折出 true），不做「重新解釋」。`accessPaths` 記錄每條已判定的
+  策略 `{policy, passed}`，在第一個失敗的 AND 策略處截斷。
+- **空策略列表直接放行**（Java `CollUtil.isEmpty` 提前返回）。
+- **`lastLoginDevice`** 取 `last_login_time` 非空且最新的列；並列取 id 較小者
+  （Java 按 id 升冪 + 穩定排序）。
+- **登入稽核**：`is_error` 的含義是「裝置策略未通過」，不是「密碼錯誤」；
+  `extraData.accessPaths` 帶逐策略結果。密碼錯誤 / 限流 / 使用者不存在的失敗登入仍
+  寫一列 `is_error = true` 的 LOGIN 日誌——這是 Rust 的稽核加固，Java 沒有。
+- **改密**（`checkPasswordParamEmpty`）：`password` / `oldPassword` 為 null、
+  空字串或缺省 → 業務錯誤「密码不允许为空」，在權限校驗之後、弱密碼策略之前判定。
+  管理員重設通道同樣先判空再查使用者。註冊（`/system/user/register/qq`）忽略請求
+  裏的 `accessPolicy` / `logo` / `remark`，`remark` 落 NULL，`creatorId` /
+  `updaterId` 記操作者，對齊 Java `registerQQ`。
+- **登記差異**：三個地區策略（`ip:same_last_region` / `ip:pass_allow_region` /
+  `ip:block_disallow_region`）未實作、繼續放行（需要 ip2region 庫與 MD5 地區
+  hash）；User-Agent 沒有 Java 的 500 字元截斷；IPv6 來源位址原樣入庫（Java 校驗
+  點分四段、否則記 `N/A`）；裝置列登記失敗不攔截登入（記 warn）；未知使用者的稽核
+  列 `creator_id = 0`。
+- **refresh**：Rust 只做策略判定（影響回應 `message`），不登記裝置列、不寫 LOGIN
+  稽核列。Java 的 refresh 是否也走 token enhancer 離線無法定讞（本地沒有
+  spring-security-oauth2 的 jar）。`refresh_only_judges_without_registering` 鎖定
+  當前行為；線上若確認 Java 也寫，該測試隨實作一起改。
+- 新增 `login_policy_db` 套件（真庫，12 個用例）覆蓋策略鏈、三態 status、
+  `(IP, UA)` 鍵控、稽核 `accessPaths`、refresh 只判定與空密碼文案。
+
 ### 執行與測試
 
 - **`DB_HOST` / `REDIS_HOST` 預設值從 `localhost` 改爲 `127.0.0.1`**：
@@ -665,7 +704,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   `updateTime-`**（Java `SysUserDao.searchPage` 的 SortConfig 註冊了 id /
   nickname / createTime / updateTime 四組；此前 Rust 反序列化 400）。
 
-## 2026-12-09 第二波修復（配置陷阱 / 標籤域 / 積分演算法 / 點位與物品 / 資源上傳）
+## 2026-12-09 第二波修復（配置陷阱 / 標籤域 / 積分演算法 / 點位與物品 / 資源上傳 / 登入存取策略）
 
 對照第二輪評測（2026-12-08）逐項核實 Java 凍結倉原始碼後的修復，以及 Java 自身
 行為有誤或 Rust 另有加固時的登記。tag 域在 Java 側不存在，它的一致性基準是相鄰域
@@ -907,10 +946,11 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 
 ### 執行與測試
 
-- **CI `DB integration` job 現在跑十個二進位目標**（一次呼叫、按字母序、同一個
-  庫）：`api_db`、`marker_create_validation`、`oauth_client_db`、
-  `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
-  `user_db`、`write_integrity_db`、`write_validation`。
+- **CI `DB integration` job 現在跑十一個二進位目標**（一次呼叫、按字母序、同一個
+  庫）：`api_db`、`login_policy_db`、`marker_create_validation`、
+  `oauth_client_db`、`redis_cache_db`、`score_parity_test`、
+  `system_contract_db`、`tag_domain`、`user_db`、`write_integrity_db`、
+  `write_validation`。
 - **同庫順序執行時的兩條規則**：① 以自增 id 播種前先把序列對齊到 `max(id) + 1`
   ——`api_db` 用顯式 id 播種 `sys_user` / `marker` 且不推進序列，緊隨其後的自增
   插入會撞主鍵（`write_validation` 與 `marker_create_validation` 都這樣做）；
@@ -920,7 +960,8 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
   狀態和帶 epoch 的結果快取，同庫連跑第二輪可能假失敗（CI 每次都是全新庫，不受
   影響）。
 - 各測試目標的用途見 `tests/rust/Cargo.toml` 裏每個 `[[test]]` 的註釋；新增的
-  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要資料庫。
+  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要資料庫，
+  `login_policy_db` 是真庫套件（`res_db` 因需要 MinIO 不進 CI）。
 
 ## 跟進事項
 
@@ -930,4 +971,6 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 
 2026-12-09 第二波留下的待辦：線上確認 Java 閘道（Nacos）對 `/api/res/**` 的
 角色組；確認測試伺服器 Java 容器的 `TZ`；`transformer=Unity` 富文字轉換；圖片
-bucket 可設定化；登入存取策略（單獨 PR）。
+bucket 可設定化；Java 的 refresh 是否也登記裝置列並寫 LOGIN 日誌（離線無法
+定讞）；三個地區策略（`ip:same_last_region` / `ip:pass_allow_region` /
+`ip:block_disallow_region`）目前仍放行。

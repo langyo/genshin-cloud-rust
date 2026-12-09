@@ -887,7 +887,7 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   `SysUserDao.searchPage` registers id / nickname / createTime / updateTime;
   Rust used to answer 400).
 
-## 2026-12-09 second fix wave (config traps / tag domain / scoring / marker and item / resources)
+## 2026-12-09 second fix wave (config traps / tag domain / scoring / marker and item / resources / login access policy)
 
 Fixes made after checking each finding of the second evaluation round
 (2026-12-08) against the frozen Java sources, plus the registrations for cases
@@ -1215,13 +1215,69 @@ frontend's 500-row full sync requests.
   `new Page<>(null, null)` on an unboxing NPE (HTTP 500); Rust does not
   replicate the crash and falls back to page 1 of 10.
 
+### Login access policy
+
+Corrections made by walking `SysUserDeviceService.checkDeviceAccess` and
+`AccessPolicyTester` step by step. `sys_user_device` keeps its columns; only the
+values written to them change.
+
+- **The device row is keyed by `(user_id, ipv4, device_id)`**: every `(IP, UA)`
+  pair gets its own row (Java behaviour). An existing row is not overwritten
+  with the new IP; a new row starts as `status = 0` with a null
+  `last_login_time`. `last_login_time` is the only field a login writes after
+  the row exists. The admin device panel therefore shows more cards than
+  before; pre-existing rows (keyed by user + UA, with the IP overwritten on
+  every login) stay as ordinary history rows and need no migration.
+- **`status` is the Java three-state value**: 0 unknown / 1 valid (only
+  `pass_allow_*` counts these as a whitelist hit) / 2 blocked (the only rows
+  `block_disallow_*` blocks). Rust used to treat every non-zero status as
+  blocked and every `pass_allow_*` policy as a no-op.
+- **Folding follows the Java single-variable order**: OR policies fold with
+  `previous | passed`, AND policies with `previous & passed`, and an AND
+  failure returns immediately. This is order-sensitive exactly as in Java (an
+  OR failure after an AND pass still folds to true); it is not "reinterpreted".
+  `accessPaths` records every evaluated policy `{policy, passed}` and truncates
+  at the failing AND policy.
+- **An empty policy list admits the login** (Java `CollUtil.isEmpty` returns
+  early).
+- **`lastLoginDevice`** is the row with the newest non-null `last_login_time`;
+  ties go to the smaller id (Java's id-ordered list plus a stable sort).
+- **Login audit**: `is_error` means "the device policy did not pass", not
+  "wrong password"; `extraData.accessPaths` carries the per-policy results.
+  Failed logins (wrong password / rate limit / unknown user) still write an
+  `is_error = true` LOGIN row — a Rust hardening Java does not have.
+- **Password changes** (`checkPasswordParamEmpty`): a null, empty or missing
+  `password` / `oldPassword` answers the business error 「密码不允许为空」,
+  checked after the permission check and before the weak-password policy. The
+  admin reset path checks the same way, before the user lookup. Registration
+  (`/system/user/register/qq`) ignores the request's `accessPolicy` / `logo` /
+  `remark`, stores a null `remark`, and records the operator as
+  `creatorId` / `updaterId`, matching Java `registerQQ`.
+- **Registered differences**: the three region policies (`ip:same_last_region`
+  / `ip:pass_allow_region` / `ip:block_disallow_region`) are not implemented
+  and keep admitting the login (they need the ip2region database plus the MD5
+  region hash); the user agent is not truncated to 500 characters; an IPv6
+  source address is stored as-is (Java validates four dotted segments and
+  otherwise stores `N/A`); a device-row registration failure does not abort the
+  login (it logs a warning); an unknown user's audit row uses `creator_id = 0`.
+- **Refresh**: Rust only evaluates the policy (it decides the response
+  `message`) and does not register a device row or write a LOGIN audit row.
+  Whether Java's refresh also goes through the token enhancer could not be
+  settled offline (the local tree has no spring-security-oauth2 jar).
+  `refresh_only_judges_without_registering` pins the current behaviour; if the
+  live service shows Java writes too, that test changes with the
+  implementation.
+- The new `login_policy_db` suite (real database, twelve cases) covers the
+  policy chain, the three-state status, the `(IP, UA)` keying, the audit
+  `accessPaths`, the refresh-only path and the empty-password messages.
+
 ### Running and testing
 
-- **The CI `DB integration` job now runs ten binaries** (one invocation,
-  alphabetical, same database): `api_db`, `marker_create_validation`,
-  `oauth_client_db`, `redis_cache_db`, `score_parity_test`,
-  `system_contract_db`, `tag_domain`, `user_db`, `write_integrity_db`,
-  `write_validation`.
+- **The CI `DB integration` job now runs eleven binaries** (one invocation,
+  alphabetical, same database): `api_db`, `login_policy_db`,
+  `marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
+  `score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
+  `write_integrity_db`, `write_validation`.
 - **Two rules for running in that shared order**: ① before seeding through an
   auto-increment id, align the sequence to `max(id) + 1` — `api_db` seeds
   `sys_user` / `marker` with explicit ids and never advances the sequence, so
@@ -1235,7 +1291,8 @@ frontend's 500-row full sync requests.
   fail spuriously (CI starts from a fresh database and is not affected).
 - The purpose of every test target is in its `[[test]]` comment in
   `tests/rust/Cargo.toml`; the new `config_traps_test`, `icon_proxy_test` and
-  `pagination_test` need no database.
+  `pagination_test` need no database, and `login_policy_db` is a DB suite
+  (the twelfth `--test` target is `res_db`, kept out of CI for MinIO).
 
 ## Follow-ups
 
@@ -1246,5 +1303,7 @@ land through the master-based PR flow.
 Left open by the 2026-12-09 second fix wave: confirm the role group the live
 Java gateway (Nacos) applies to `/api/res/**`; confirm the `TZ` of the Java
 container on the test server; the `transformer=Unity` rich-text conversion;
-making the image bucket configurable; the login access policies (separate
-PR).
+making the image bucket configurable; whether Java's refresh also registers
+a device row and writes a LOGIN log (offline undecidable); the three
+region-based policies (`ip:same_last_region` / `ip:pass_allow_region` /
+`ip:block_disallow_region`), which currently stay open.

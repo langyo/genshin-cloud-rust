@@ -139,8 +139,8 @@ instance** (BinaryMD5 results live in hard-coded Redis DB `1` under
 `binmd5:result:{epoch}:…`, see `packages/database/src/lib.rs`). On Windows,
 keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 
-The CI `DB integration` job runs ten DB-backed binaries in one invocation,
-alphabetically, against the same database (`api_db`,
+The CI `DB integration` job runs eleven DB-backed binaries in one invocation,
+alphabetically, against the same database (`api_db`, `login_policy_db`,
 `marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
 `score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
 `write_integrity_db`, `write_validation`). Two rules keep a suite sound in
@@ -162,7 +162,7 @@ GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
 | Workflow | What it does |
 | --- | --- |
 | `rust.yml` | On push/PR to `master`: `Build & Check` (`cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --release`) plus `MSRV check` against the `rust-version` declared in the root `Cargo.toml`. Uses `dtolnay/rust-toolchain` + `sccache`. |
-| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres + Redis (`GCS_TEST_DB=1 GCS_TEST_REDIS=1`, explicit `DB_HOST` / `REDIS_HOST = 127.0.0.1`, running `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
+| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres + Redis (`GCS_TEST_DB=1 GCS_TEST_REDIS=1`, explicit `DB_HOST` / `REDIS_HOST = 127.0.0.1`, running eleven binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`, `score_parity_test`, `marker_create_validation`, `login_policy_db` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
 | `commit-msg-lint.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); lints a PR's commits by PR number with `celestia-devtools`. |
 | `pr-title-check.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); checks PR title gitmoji format on demand. |
 | `deny.yml` | `cargo-deny` advisories/licenses/sources check on push/PR plus a weekly scheduled sweep for newly disclosed advisories. |
