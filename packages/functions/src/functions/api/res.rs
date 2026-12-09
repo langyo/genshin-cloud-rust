@@ -1,8 +1,10 @@
 //! Resource (image) upload endpoints.
 //!
-//! Images are stored in MinIO (`images` bucket, `uploads/` prefix) and served
-//! back as public URLs — the bucket is provisioned with an anonymous-read
-//! policy at startup (see `build_minio_conn` in the database crate).
+//! Images are stored in the MinIO `images` bucket under the **client-provided
+//! `filePath` object key**（对齐 Java `ResourceService.uploadImage`：同路径
+//! 复用、重复上传显式报错；bucket 由 Rust 启动期自动建好并挂匿名读策略，
+//! 见 `build_minio_conn` in the database crate —— Java 侧等价配置是
+//! `image.minio.bucket`，Rust 固定 `images`）。
 //!
 //! Two MinIO addresses are involved: `MINIO_BASE_URL` is the *internal*
 //! endpoint the backend talks to for uploads, while the URLs returned to
@@ -11,7 +13,7 @@
 //! CDN or reverse proxy rewrites the address between the backend and the
 //! public internet.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
 use _database::DatabaseConnectionMap;
 use _utils::{errors::DomainError, jwt::AuthInfo, models::wrapper::CommonResponse};
@@ -42,8 +44,9 @@ pub struct UploadedFile {
 }
 
 /// 客户端提供的对象键安全校验（Java 无此防御；Rust 侧加固）：
-/// 允许 `2025-09-09/abcdefg.png` 形式的相对子路径（字母/数字/`._-/`），
-/// 拒绝绝对路径、`..` 穿越、反斜杠、控制字符与空键。返回规范化键。
+/// 允许 `2025-09-09/abcdefg.png` 形式的相对子路径（字母/数字/`._-/`）。
+/// 前导 `/` 剥离（规范化为相对键）而非拒绝；`..` 穿越、反斜杠、控制
+/// 字符、空键与超长键一律拒绝。返回规范化键。
 fn sanitize_object_key(raw: &str) -> Option<String> {
     let key = raw.trim().trim_start_matches('/');
     if key.is_empty() || key.len() > 512 {
@@ -89,21 +92,25 @@ pub async fn do_get(
         return Ok(CommonResponse::new(Ok(ResourceUploadVo::default())));
     };
     let client = db.minio_conn.clone().ok_or_else(|| {
-        DomainError::Business(
-            "MinIO is not configured (set MINIO_BASE_URL, MINIO_ACCESS_KEY, MINIO_SECRET_KEY)"
-                .into(),
-        )
+        // Java `getResource`：bucket 探测失败 → 业务文案「存储空间不存在，
+        // 无法读取文件」。Rust 的 MinIO 未配置等价于 bucket 必然不可达，
+        // 沿用同一文案（细节进日志供运维定位，不回显给客户端）。
+        tracing::error!(
+            "res get refused: MinIO is not configured (set MINIO_BASE_URL, MINIO_ACCESS_KEY, MINIO_SECRET_KEY)"
+        );
+        DomainError::Business("存储空间不存在，无法读取文件".into())
     })?;
     let public_base = std::env::var("MINIO_PUBLIC_BASE_URL").unwrap_or_else(|_| {
         std::env::var("MINIO_BASE_URL").unwrap_or_else(|_| "http://localhost:9000".into())
     });
 
-    // 对象不存在（S3 NoSuchKey / 404）→ 未命中；其他错误（网络/凭据）
-    // 按业务错误上抛，前端降级为直接上传。
+    // 对象不存在（S3 NoSuchKey / 404）→ 未命中；bucket 缺失按 Java
+    // `BucketNotFoundException` 文案；其他错误（网络/凭据）按业务错误
+    // 上抛，前端降级为直接上传。
     let stat = client
         .stat_object("images", &key)
         .map_err(|e| anyhow!("stat build failed: {e}"))?;
-    let exists = stat_build_send(stat).await?;
+    let exists = stat_build_send(stat, "存储空间不存在，无法读取文件").await?;
 
     let body = if exists {
         ResourceUploadVo {
@@ -136,7 +143,19 @@ fn magic_matches_content_type(content_type: &str, bytes: &[u8]) -> bool {
 
 /// `stat_object(...)?` 后的 builder 需要 S3Api trait 在作用域内才能
 /// `build().send()`；两处调用共用的小封装，返回对象是否存在。
-async fn stat_build_send(stat: minio::s3::builders::StatObjectBldr) -> anyhow::Result<bool> {
+///
+/// 错误分类对齐 Java：
+/// - 对象不存在（S3 NoSuchKey / 404）→ `Ok(false)`（Java `objectExists`
+///   对一切异常返回 false）；
+/// - bucket 缺失（NoSuchBucket）→ Java `BucketNotFoundException` 的
+///   业务文案（`bucket_missing`，读/上传两路径文案不同）；
+/// - 其余（网络 / 凭据）→ 显式业务错误。Java 会静默吞掉继续往下走
+///   （get 返回未命中、upload 直接覆盖写），Rust 选择停在探测一步并
+///   报错——这是刻意偏离，避免瞬时故障演变成重复上传/静默覆盖。
+async fn stat_build_send(
+    stat: minio::s3::builders::StatObjectBldr,
+    bucket_missing: &str,
+) -> anyhow::Result<bool> {
     use minio::s3::types::S3Api;
     match stat.build().send().await {
         Ok(_) => Ok(true),
@@ -144,6 +163,8 @@ async fn stat_build_send(stat: minio::s3::builders::StatObjectBldr) -> anyhow::R
             let msg = format!("{e}").to_lowercase();
             if msg.contains("nosuchkey") || msg.contains("not found") || msg.contains("404") {
                 Ok(false)
+            } else if msg.contains("nosuchbucket") || msg.contains("bucket does not exist") {
+                Err(DomainError::Business(bucket_missing.into()).into())
             } else {
                 Err(DomainError::Business(format!("读取文件失败：{e}")).into())
             }
@@ -166,11 +187,13 @@ pub async fn do_upload_image(
 ) -> Result<CommonResponse<ResourceUploadVo>> {
     auth.require_non_anonymous()?;
 
-    // 配置缺失属内部故障而非业务文案，保持 anyhow（router 层兜底原文返回）。
-    // 注：旧关键字方案会把本文案（含 "minio"）收敛为「请求失败」；现仅含
-    // 环境变量名、无密钥值，原文返回可接受且更利于运维定位。
+    // 配置缺失对齐 Java `uploadImage` 的「服务器参数错误，无法上传图片」
+    // 业务文案（HTTP 200 + errorStatus 500）；细节进日志供运维定位。
     let client = db.minio_conn.clone().ok_or_else(|| {
-        anyhow!("MinIO is not configured (set MINIO_BASE_URL, MINIO_ACCESS_KEY, MINIO_SECRET_KEY)")
+        tracing::error!(
+            "res upload refused: MinIO is not configured (set MINIO_BASE_URL, MINIO_ACCESS_KEY, MINIO_SECRET_KEY)"
+        );
+        DomainError::Business("服务器参数错误，无法上传图片".into())
     })?;
     // Public base for the URLs returned to clients. Distinct from the
     // internal `MINIO_BASE_URL` used for the upload itself: a CDN may
@@ -179,14 +202,18 @@ pub async fn do_upload_image(
         std::env::var("MINIO_BASE_URL").unwrap_or_else(|_| "http://localhost:9000".into())
     });
 
+    // Java `@RequestParam("file")`：只认名为 file 的文件字段，缺文件报
+    // 「请上传有效图片文件」（router 层已按字段名过滤，这里兜底空载荷）。
     let f = payload
         .into_iter()
         .next()
-        .ok_or_else(|| DomainError::Business("no file uploaded".into()))?;
+        .ok_or_else(|| DomainError::Business("请上传有效图片文件".into()))?;
 
+    // MIME 白名单（含魔数校验）是 Rust 侧安全加固：对象存储域名下直出
+    // HTML / SVG 会成为存储型 XSS，Java 无任何类型限制。刻意偏离，保留。
     if !magic_matches_content_type(&f.content_type, &f.bytes) {
         return Err(DomainError::Business(format!(
-            "uploaded file content does not match declared content type: {}",
+            "上传文件内容与声明的类型不符：{}",
             f.content_type
         ))
         .into());
@@ -208,13 +235,16 @@ pub async fn do_upload_image(
 
     // 同路径已存在 → 显式拒绝（Java「当前文件已存在，请更换文件路径」）。
     // 前端依赖该报错兜底 `GET /res/get` 未命中后的并发/重试重复上传。
+    // bucket 缺失对齐 Java `BucketNotFoundException` 文案。
     let stat = client
         .stat_object("images", &key)
         .map_err(|e| anyhow!("stat build failed: {e}"))?;
-    if stat_build_send(stat).await? {
+    if stat_build_send(stat, "存储空间不存在，无法上传文件").await? {
         return Err(DomainError::Business("当前文件已存在，请更换文件路径".into()).into());
     }
 
+    // 落盘失败对齐 Java `ObjectPutException` 缺省文案「文件上传失败」
+    // （MinIO 错误细节进日志，不回显给客户端）。
     client
         .put_object_content("images", &key, f.bytes)
         .map_err(|e| anyhow!("upload build failed: {e}"))?
@@ -222,7 +252,10 @@ pub async fn do_upload_image(
         .build()
         .send()
         .await
-        .context("upload to MinIO failed")?;
+        .map_err(|e| {
+            tracing::error!("res upload to MinIO failed for key '{key}': {e}");
+            DomainError::Business("文件上传失败".into())
+        })?;
 
     let file_url = super::rewrite_image_url(&public_url(&public_base, "images", &key));
     Ok(CommonResponse::new(Ok(ResourceUploadVo {
@@ -240,5 +273,40 @@ mod tests {
     fn resource_upload_vo_default_has_empty_strings() {
         let wire = serde_json::to_value(ResourceUploadVo::default()).expect("serialize vo");
         assert_eq!(wire, serde_json::json!({"filePath": "", "fileUrl": ""}));
+    }
+
+    /// 对象键清洗（Rust 加固，无 Java 基线）：前端形态 `YYYY-MM-DD/hash.png`
+    /// 直通；穿越 / 反斜杠 / 控制字符 / 空白与超长键拒绝；前导 `/` 规范化。
+    #[test]
+    fn sanitize_object_key_accepts_relative_paths_only() {
+        // 直通形态。
+        assert_eq!(
+            sanitize_object_key("2025-09-09/abcdefg.png").as_deref(),
+            Some("2025-09-09/abcdefg.png")
+        );
+        assert_eq!(
+            sanitize_object_key(" a_b-c.png ").as_deref(),
+            Some("a_b-c.png")
+        );
+        // 前导 / 规范化为相对键（不是拒绝条件）。
+        assert_eq!(sanitize_object_key("/abs.png").as_deref(), Some("abs.png"));
+        // 拒绝形态。
+        for bad in [
+            "",
+            "   ",
+            "/",
+            "a/../b.png",
+            "..",
+            "a\\b.png",
+            "a\u{0}b.png",
+            "a b.png",
+            "键.png",
+            &"x".repeat(513),
+        ] {
+            assert!(
+                sanitize_object_key(bad).is_none(),
+                "key {bad:?} must be rejected"
+            );
+        }
     }
 }
