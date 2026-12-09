@@ -368,7 +368,8 @@ fn diff_pair(
         }
     }
     // 2) 文本差异（Java DiffUtils.Levenshtein 距离，作用于 DTO 强转后的
-    //    字符串值——与 fields 共用同一份归一结果）
+    //    字符串值——与 fields 共用同一份归一结果）。Java 对每对相邻记录
+    //    无条件 `compute`（距离 0 也落键写 0），逐字对齐。
     for field in ["markerTitle", "content"] {
         let b = normalized_field(
             field,
@@ -379,10 +380,8 @@ fn diff_pair(
             after_obj.get(field).unwrap_or(&serde_json::Value::Null),
         );
         let d = levenshtein(b.as_str().unwrap_or(""), a.as_str().unwrap_or(""));
-        if d > 0 {
-            let e = chars.entry(field.to_string()).or_insert(0.into());
-            *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + d as i64);
-        }
+        let e = chars.entry(field.to_string()).or_insert(0.into());
+        *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + d as i64);
     }
 }
 
@@ -759,6 +758,39 @@ mod tests {
         let (mut fields, mut chars) = (serde_json::Map::new(), serde_json::Map::new());
         diff_pair(before, after, &mut fields, &mut chars);
         (fields, chars)
+    }
+
+    /// Java 每对相邻记录无条件累加 chars（`compute`，距离 0 也落键写 0）：
+    /// 生成的每行 content 必含 chars.markerTitle / chars.content。
+    #[test]
+    fn diff_pair_writes_zero_distance_chars_keys() {
+        // 文本完全不变：距离 0 也要落键（修复前 chars 为空对象）。
+        let before: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"a","content":"b"}"#).unwrap();
+        let after: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"a","content":"b"}"#).unwrap();
+        let (fields, chars) = run_diff_pair(&before, &after);
+        assert!(fields.is_empty());
+        assert_eq!(
+            chars,
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                r#"{"markerTitle":0,"content":0}"#
+            )
+            .unwrap(),
+            "zero distance must still land both chars keys"
+        );
+
+        // 非零距离正常累加，且零距离键与非零距离键并存。
+        let after: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"ab","content":"b"}"#).unwrap();
+        let (_, chars) = run_diff_pair(&before, &after);
+        assert_eq!(
+            chars,
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                r#"{"markerTitle":1,"content":0}"#
+            )
+            .unwrap()
+        );
     }
 
     #[test]
