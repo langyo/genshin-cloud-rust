@@ -161,8 +161,9 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
   `null` 保持原值；携带与库中不同的 `version` 返回业务错误
   `数据已更新，请刷新后重试`，缺省 / `null` 不校验。`POST /api/tag/get/list`
   的 `typeIdList`（按 `tag_type_link` 反查）与 `url`（经 `ICON_PROXY_BASE`
-  改写）为真实值。`POST /api/tag_type/get/list`：`typeIdList` 优先
-  （`[-1]` = 根、`[id]` = 直接子级），`parentId` 为单值回退，都缺省 = 根。
+  改写）为真实值。`POST /api/tag_type/get/list`：`typeIdList` 优先且原样过滤
+  （`[-1]` = 根、`[id]` = 直接子级、`[-1, 5]` = 根与 5 的子级），`parentId` 为
+  单值回退，都缺省 = 根，空数组 = 空页。
   tag 域在 Java 侧不存在。
 - `PUT /api/res/upload/image`：`filePath` 取 multipart 表单字段或 `?filePath=`
   查询参数（同时有值取表单字段）；只有名为 `file` 的文件字段参与上传。失败
@@ -409,8 +410,15 @@ axum 拒绝文案只写入服务端日志（WARN，target `genshin_cloud::framew
   **创建者 ∪ 最后编辑者**，且**含软删用户**（Java `selectUserWithDelete`）。
 
 - 列表端点的 `data` 为 Java `PageListVo`：`{"record": [], "total": 0,
-  "size": 10}`。未传分页参数即第 1 页 10 条，`size` 是每页条数（上限
-  200）；公告列表例外，`size` 是当前页的记录数。
+  "size": 10}`。未传分页参数即第 1 页 10 条；`current` / `size` 按 Java
+  `Long` 解析（数字字符串强转、浮点截断，其余形态 400）。`size < 0` 为全量
+  （Java 不拼 LIMIT 且 `total` 为 0；Rust 最多取 10000 行并返回真实 `total`
+  ——登记偏离），`size = 0` 为空页，`current <= 1` 的偏移为 0；`size` 原样
+  回显。公告列表例外，`size` 是当前页的记录数。`sort` 按 Java
+  `List<String>` 解析：数字 / 布尔标量强转为文本，未知排序键与不带 `+` / `-`
+  后缀的键忽略（不再 400），全部合法键按顺序生效。分类列表（`icon_type`、
+  `item_type`、`tag_type`）的 `typeIdList` 非 null 时原样过滤：`[-1, 5]`
+  同时返回根分类与 5 的子级，空数组返回空页。
 
 | 填充 `users` 的端点 | 取数记录 |
 | --- | --- |

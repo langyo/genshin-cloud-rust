@@ -159,6 +159,9 @@ fn area_entity_table_name_matches_java() {
 
 `update_safety` / `delete_safety`)
 
+- [ ] Paginated endpoints take their window from `Pagination::resolve()` — no
+  per-endpoint `size` clamp or offset arithmetic; sort keys parse like Java
+  `List<String>` with unknown keys ignored
 - [ ] DB-backed cases hold in the shared-schema CI order: align the id sequence
   before seeding through an auto-increment id, and create every table the case
   relies on instead of counting on an earlier binary

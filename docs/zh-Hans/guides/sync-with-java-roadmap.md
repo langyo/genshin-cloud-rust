@@ -387,10 +387,11 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
 
 查权限掩码表）。
 
-本波次未处理、留待跟进：各分页域 200 条的 `size` 上限会截断前端按 500 条/页
-发起的全量同步（Java 无上限）；邀请列表的 `code` / `username` 在 Java 侧是模糊
+本波次未处理、留待跟进：邀请列表的 `code` / `username` 在 Java 侧是模糊
 匹配；公告的 `transformer`（HTML → Unity 富文本）尚未实现。（`item_type` /
-`area` 列表的 `users` 字典与用户列表的 `username` 模糊搜索已补齐。）
+`area` 列表的 `users` 字典与用户列表的 `username` 模糊搜索已补齐；~~各分页域
+200 条的 `size` 上限会截断前端按 500 条/页发起的全量同步~~ ——2026-12-09
+第二波闭合：上限改为登记在案的 10000 行防护上限，见下文「分页与列表过滤」。）
 
 ## 2026-12-01 业务层线协议对齐波次
 
@@ -754,10 +755,11 @@ Java 侧没有这两个域；以下是把它们拉到与 icon / icon_type 相同
   （图标地址，经 `ICON_PROXY_BASE` 改写）现在有真实值，此前恒为空数组 / 空串；
   `typeIdList` 过滤的命中集为空时同样过滤（返回空页）；同页里同名的标签行共用同一
   份 `typeIdList`。**`POST /api/tag/get/single/{name}`** 的 `url` 同样改写。
-- **`POST /api/tag_type/get/list`** 的父级条件只有一个来源：`typeIdList` 优先
-  （`[-1]` = 根分类、`[id]` = 该节点的直接子级，非正值忽略），`parentId` 是单值
-  回退，两者都缺省 = 根分类。此前两个条件会 AND 成恒空的谓词。`isTraverse` 接受
-  但忽略（Java `listIconType` 同样没有这个字段）。
+- **`POST /api/tag_type/get/list`** 的父级条件只有一个来源：`typeIdList` 优先且
+  原样过滤（`[-1]` = 根分类、`[id]` = 该节点的直接子级、`[-1, 5]` = 根分类与 5 的
+  子级，`[0]` 不命中任何行），`parentId` 是单值回退，两者都缺省 = 根分类，空数组
+  = 空页。此前两个条件会 AND 成恒空的谓词。`isTraverse` 接受但忽略（Java
+  `listIconType` 同样没有这个字段）。
 - **`DELETE /api/cache/iconTag`**（含 `/icon_tag` 别名）现在真正失效二进制档案的
   进程内缓存与 Redis 结果缓存——此前只广播 WS 事件，客户端在 TTL 到期前一直拿到
   旧的 `tag_doc` md5。`tags` 参数只能整体失效（blob 是整包）。
@@ -882,6 +884,43 @@ Java 侧没有这两个域；以下是把它们拉到与 icon / icon_type 相同
   是幂等的 PUT）。
 
 
+### 分页与列表过滤
+
+所有分页端点统一经 `Pagination::resolve()`（`packages/utils/src/models/wrapper.rs`）
+求解窗口，此前各端点各写一套、并把 `size` 截到 200——前端按 500 条 / 页发起的
+全量同步因此被截断。
+
+- **字段解析**（对齐 Jackson `Long`）：`current` / `size` 接受整数与数字字符串
+  （`"50"`、`"-1"`），空串 / `"null"` 视为缺省，浮点截断取整（`1.5` → 1）；其余
+  形态（布尔、数组、对象、非数字文本、越界数值）返回真实 400。与其它请求模型
+  的整数字段共用同一个解析器（`jackson::optional_i64`）。
+- **窗口规则**（对齐 MyBatis-Plus `Page` + `PaginationInnerInterceptor`）：缺省
+  第 1 页 10 条（`PageSearchDto`）；`current <= 1` 偏移为 0，否则
+  `(current - 1) × limit`；`size = 0` 为空页（`LIMIT 0`）。
+- **`size < 0`**：Java 不拼 LIMIT（全量）并跳过 count（`total` 恒为 0）。Rust 的
+  **刻意偏离**：全量最多取 `MAX_PAGE_SIZE = 10_000` 行（`/api/history/get/list`
+  这类几十万行的表，无防护的负数 size 会把进程内存打爆），`total` 始终是真实
+  总数；`size < 0` 且 `current > 1` 时仍以 10000 行为页长计算偏移（Java 此时
+  完全不分页）。响应里的 `size` 原样回显请求值（Java `PageListVo.size =
+  Page.getSize()`）；公告列表例外，`size` 是当前页的记录数。
+- **超过 `MAX_PAGE_SIZE` 的正数**：按 10000 行取（Java 无上限——登记偏离）。
+- **分类列表的 `typeIdList`**（对齐 `IconTypeService.listIconType` /
+  `ItemTypeService.listItemType`）：非 null 时数组**原样**进 `IN (...)`——
+  `icon_type` 与 `tag_type` 按 `parent_id`，`item_type`（`self = 0`）按 `id`。
+  `[-1, 5]` 同时返回根分类与 5 的子级（此前滤掉非正数后只剩 5 的子级）；
+  `item_type` `self = 0` 传 `[-1]` 是空页（此前跳过过滤返回全表）。空数组返回
+  空页且不发查询（Java 拼出 `IN ()` 的非法 SQL → 500，不复刻）。`item_type`
+  `self = 1` 保留自指顶层扩展（PR #104）。`tag_type` 列表与之同口径。
+- **排序键**（对齐 `PgsqlUtils.toSortConfigurations`）：`sort` 按 Java
+  `List<String>` 解析——数字 / 布尔标量强转为文本、null 元素跳过；未注册的键、
+  不带 `+` / `-` 后缀的键一律忽略（此前 `userList` / `actionLog` / `history` /
+  `item` / `notice` / `device` 列表对未知键或数字元素直接 400）；全部合法键按
+  顺序生效（`item` 列表此前只用第一个键）。`actionLog` 列表的 `createTime±`
+  被忽略——Java 的 SortConfig 没有注册它。
+- 登记：设备 / 日志 / 邀请列表的 Java DTO 没有字段缺省值，缺参时
+  `new Page<>(null, null)` 拆箱 NPE（HTTP 500）；Rust 不复刻该崩溃，同样回落
+  第 1 页 10 条。
+
 ### 运行与测试
 
 - **CI `DB integration` job 现在跑十个二进制**（一次调用、按字母序、同一个库）：
@@ -896,7 +935,7 @@ Java 侧没有这两个域；以下是把它们拉到与 icon / icon_type 相同
   状态和带 epoch 的结果缓存，同库连跑第二轮可能假失败（CI 每次都是全新库，不受
   影响）。
 - 各测试目标的用途见 `tests/rust/Cargo.toml` 里每个 `[[test]]` 的注释；新增的
-  `config_traps_test`、`icon_proxy_test` 不需要数据库。
+  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要数据库。
 
 ## 跟进事项
 

@@ -492,12 +492,14 @@ and invitation list records carry the full Java `SysUserVo` /
 
 frontend's `RoleTypeEnum` looks its permission mask up by this string).
 
-Not in this wave, tracked as follow-ups: the 200-row `size` cap of every
-paginated domain truncates the frontend's 500-row full sync requests (Java has
-no cap); the invitation list's `code` / `username` are fuzzy matches in Java;
-the notice `transformer` (HTML → Unity rich text) is not implemented. (`users`
-maps on `item_type` / `area` lists and fuzzy `username` search on the user list
-have since been closed.)
+Not in this wave, tracked as follow-ups: the invitation list's `code` /
+`username` are fuzzy matches in Java; the notice `transformer` (HTML → Unity
+rich text) is not implemented. (`users` maps on `item_type` / `area` lists and
+fuzzy `username` search on the user list have since been closed; ~~the 200-row
+`size` cap of every paginated domain truncates the frontend's 500-row full sync
+requests (Java has no cap)~~ — closed on 2026-12-09 by the second fix wave: the
+cap is now a registered guard of 10,000 rows, see "Pagination and list
+filters" below.)
 
 ## 2026-12-01 business-layer wire-parity wave
 
@@ -962,11 +964,12 @@ contract as icon / icon_type.
   (an empty page); same-name tag rows on one page share one `typeIdList`. The
   `url` of **`POST /api/tag/get/single/{name}`** is rewritten the same way.
 - **`POST /api/tag_type/get/list`** has one source of truth for the parent
-  condition: `typeIdList` wins (`[-1]` = roots, `[id]` = the direct children of
-  that node, non-positive values are ignored), `parentId` is the single-value
-  fallback, both absent = the root layer. The two conditions used to AND into
-  an always-empty predicate. `isTraverse` is accepted and ignored (Java
-  `listIconType` has no such field either).
+  condition: `typeIdList` wins and filters verbatim (`[-1]` = roots, `[id]` =
+  the direct children of that node, `[-1, 5]` = the roots together with the
+  children of 5, `[0]` matches nothing), `parentId` is the single-value
+  fallback, both absent = the root layer, an empty array = an empty page. The
+  two conditions used to AND into an always-empty predicate. `isTraverse` is
+  accepted and ignored (Java `listIconType` has no such field either).
 - **`DELETE /api/cache/iconTag`** (and the `/icon_tag` alias) now really
   invalidates the in-process cache and the Redis result cache of the binary
   archive — it only broadcast the WS event, so clients kept the stale
@@ -1142,6 +1145,59 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   is an idempotent PUT).
 
 
+### Pagination and list filters
+
+Every paginated endpoint now resolves its window through
+`Pagination::resolve()` (`packages/utils/src/models/wrapper.rs`). Each endpoint
+used to do its own arithmetic and clamp `size` to 200, which truncated the
+frontend's 500-row full sync requests.
+
+- **Field parsing** (Jackson `Long` alignment): `current` / `size` accept
+  integers and numeric strings (`"50"`, `"-1"`), an empty string or `"null"`
+  counts as absent, floats truncate (`1.5` → 1); every other shape (boolean,
+  array, object, non-numeric text, out-of-range numbers) answers a real 400.
+  The page fields share the parser of the other integer request fields
+  (`jackson::optional_i64`).
+- **Window rules** (MyBatis-Plus `Page` + `PaginationInnerInterceptor`
+  alignment): the default is page 1 of 10 rows (`PageSearchDto`); `current <= 1`
+  gives offset 0, otherwise `(current - 1) × limit`; `size = 0` is an empty page
+  (`LIMIT 0`).
+- **`size < 0`**: Java emits no LIMIT (a full fetch) and skips the count
+  (`total` stays 0). **Deliberate deviation in Rust**: a full fetch returns at
+  most `MAX_PAGE_SIZE = 10_000` rows (tables such as
+  `/api/history/get/list` hold hundreds of thousands of rows, and an unguarded
+  negative size would exhaust the process memory), and `total` is always the
+  real count; with `size < 0` and `current > 1` the offset is still computed
+  with a page length of 10,000 (Java does not paginate at all there). The
+  response `size` echoes the request (Java `PageListVo.size =
+  Page.getSize()`); the notice list is the exception — its `size` is the number
+  of records on the current page.
+- **A positive size above `MAX_PAGE_SIZE`**: 10,000 rows are returned (Java has
+  no cap — registered deviation).
+- **`typeIdList` of the category lists** (`IconTypeService.listIconType` /
+  `ItemTypeService.listItemType` alignment): a non-null list goes into
+  `IN (...)` **verbatim** — by `parent_id` for `icon_type` and `tag_type`, by
+  `id` for `item_type` (`self = 0`). `[-1, 5]` returns the roots together with
+  the children of 5 (the non-positive ids used to be dropped first, leaving only
+  the children of 5); `item_type` with `self = 0` and `[-1]` is an empty page
+  (the filter used to be skipped and the whole table returned). An empty array
+  answers an empty page without running a query (Java builds the invalid SQL
+  `IN ()` → 500; the crash is not replicated). `item_type` with `self = 1`
+  keeps the self-referencing-root extension (PR #104). The `tag_type` list
+  follows the same rule.
+- **Sort keys** (`PgsqlUtils.toSortConfigurations` alignment): `sort` is
+  parsed like Java `List<String>` — numbers and booleans coerce to text, null
+  elements are skipped; unregistered keys and keys without a `+` / `-` suffix
+  are ignored (the `userList` / `actionLog` / `history` / `item` / `notice` /
+  `device` lists used to answer 400 for an unknown key or a numeric element);
+  every valid key applies in order (the `item` list used to apply only the
+  first one). `createTime±` on the `actionLog` list is ignored — Java's
+  SortConfig never registered it.
+- Registered: the Java DTOs of the device / action-log / invitation lists have
+  no field defaults, so a request without page parameters dies in
+  `new Page<>(null, null)` on an unboxing NPE (HTTP 500); Rust does not
+  replicate the crash and falls back to page 1 of 10.
+
 ### Running and testing
 
 - **The CI `DB integration` job now runs ten binaries** (one invocation,
@@ -1161,8 +1217,8 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   epoch-keyed result caches behind, and a second round in the same database can
   fail spuriously (CI starts from a fresh database and is not affected).
 - The purpose of every test target is in its `[[test]]` comment in
-  `tests/rust/Cargo.toml`; the new `config_traps_test` and `icon_proxy_test`
-  need no database.
+  `tests/rust/Cargo.toml`; the new `config_traps_test`, `icon_proxy_test` and
+  `pagination_test` need no database.
 
 ## Follow-ups
 

@@ -461,8 +461,9 @@ Behaviour notes per endpoint:
   the business error `数据已更新，请刷新后重试`, an absent / `null` one skips the
   check. `POST /api/tag/get/list` fills `typeIdList` (from `tag_type_link`)
   and `url` (rewritten through `ICON_PROXY_BASE`) with real values.
-  `POST /api/tag_type/get/list`: `typeIdList` wins (`[-1]` = roots, `[id]` =
-  direct children), `parentId` is the single-id fallback, both absent = roots.
+  `POST /api/tag_type/get/list`: `typeIdList` wins and filters verbatim
+  (`[-1]` = roots, `[id]` = direct children, `[-1, 5]` = both), `parentId` is
+  the single-id fallback, both absent = roots, an empty array = an empty page.
   The tag domain does not exist on the Java side.
 - `PUT /api/res/upload/image`: `filePath` is read from the multipart form
   field or the `?filePath=` query parameter (the form field wins when both
@@ -624,9 +625,29 @@ users** (Java `selectUserWithDelete`).
 
 `{"record": [], "total": 0, "size": 10}`. A body-less request is page 1 of
 
-10 and `size` is the page size (capped at 200); the notice list is the
+10 rows. `current` / `size` parse like Java `Long` (numeric strings coerce,
 
-exception — its `size` is the number of records on the current page.
+floats truncate, every other shape is 400). `size < 0` is a full fetch (Java
+
+emits no LIMIT and reports `total` 0; Rust returns at most 10,000 rows with
+
+the real `total` — registered deviation), `size = 0` is an empty page, and
+
+`current <= 1` gives offset 0; `size` echoes the request. The notice list is
+
+the exception — its `size` is the number of records on the current page.
+
+`sort` parses like Java `List<String>`: numbers and booleans coerce to text,
+
+unknown keys and keys without a `+` / `-` suffix are ignored (no more 400),
+
+and every valid key applies in order. A non-null `typeIdList` of the category
+
+lists (`icon_type`, `item_type`, `tag_type`) filters verbatim: `[-1, 5]`
+
+returns the roots together with the children of 5, an empty array is an
+
+empty page.
 
 | Endpoints that fill `users` | Records used |
 | --- | --- |
