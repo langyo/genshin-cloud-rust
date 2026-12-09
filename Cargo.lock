@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "_database"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "_utils",
  "anyhow",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "_functions"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "_database",
  "_utils",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "_migration"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "_database",
  "anyhow",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "_router"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "_database",
  "_functions",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "_utils"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "genshin-cloud-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "_database",
  "_functions",
