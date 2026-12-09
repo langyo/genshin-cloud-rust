@@ -60,8 +60,10 @@ jobs:
         run: cargo test --workspace --tests --no-fail-fast
 
   # DB-backed integration tests. Provisions Postgres + Redis services and runs
-  # user_db / api_db / redis_cache_db / write_integrity_db / write_validation /
-  # oauth_client_db with GCS_TEST_DB=1 and GCS_TEST_REDIS=1 (both fail closed:
+  # the ten binaries listed below (user_db, api_db, redis_cache_db,
+  # write_integrity_db, write_validation, oauth_client_db, system_contract_db,
+  # tag_domain, score_parity_test, marker_create_validation) with GCS_TEST_DB=1
+  # and GCS_TEST_REDIS=1 (both fail closed:
   # Postgres or Redis connection failures panic instead of silently skipping).
   # `res_db` is intentionally excluded here because this job provisions no
   # MinIO service and `res_db` fails closed when MinIO is missing under

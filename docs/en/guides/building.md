@@ -144,9 +144,11 @@ alphabetically, against the same database (`api_db`,
 `marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
 `score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
 `write_integrity_db`, `write_validation`). Two rules keep a suite sound in
-that order: before seeding through an auto-increment id, align the sequence
-to `max(id) + 1` (`api_db` seeds `sys_user` / `marker` with explicit ids and
-never advances it), and never rely on a table another binary happens to
+that order: if your suite seeds through an auto-increment id after a suite
+that used explicit ids, align the sequence to `max(id) + 1` yourself
+(`write_validation` and `marker_create_validation` do this for `sys_user` /
+`marker`, the tables `api_db` seeds explicitly without advancing the
+sequence), and never rely on a table another binary happens to
 create (`redis_cache_db` uses the `area` table `api_db` creates) — create it
 yourself. Re-running in the same schema needs a fresh schema and a flushed
 Redis first: the suites leave rows, sequence state and epoch-keyed result

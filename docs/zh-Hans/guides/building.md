@@ -126,8 +126,9 @@ CI 的 `DB integration` job 在同一个库里按字母序一次调用运行十�
 （`api_db`、`marker_create_validation`、`oauth_client_db`、`redis_cache_db`、
 `score_parity_test`、`system_contract_db`、`tag_domain`、`user_db`、
 `write_integrity_db`、`write_validation`）。在这个顺序下要守住两条规则：用自增
-id 播种前先把序列对齐到 `max(id) + 1`（`api_db` 用显式 id 播种 `sys_user` /
-`marker` 且不推进序列）；不要依赖别的二进制恰好建好的表（`redis_cache_db` 用的
+id 播种、且前序套件用过显式 id 时，自己把序列对齐到 `max(id) + 1`（`write_validation`
+与 `marker_create_validation` 对 `sys_user` / `marker` 这样做——`api_db` 用显式
+id 播种这两张表且不推进序列）；不要依赖别的二进制恰好建好的表（`redis_cache_db` 用的
 是 `api_db` 建的 `area` 表），自己建。在同一个 schema 里重复运行前先重建 schema
 并清空 Redis——套件会留下行、序列状态和带 epoch 的结果缓存。
 

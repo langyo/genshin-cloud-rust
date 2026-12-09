@@ -84,7 +84,8 @@ zh-Hans 版逐條記錄）：
 - oauth token 補 GET 方法與 urlencoded body 通道。
 - 邀請碼查詢返回精簡 VO；`HistoryOperationType` 補 IconTag=5；
 
-marker 新增請求欄位放寬為 serde 缺省。
+marker 新增請求欄位放寬為 serde 缺省（`markerTitle/itemList/markerCreatorId/hiddenFlag`，
+不含 `position`；見 2026-12-09 第二波）。
 
 ## 2026-10 第二波（遺留項落實）
 
@@ -791,6 +792,9 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
   格式不正确」。兩條都在任何 SQL 之前拒絕、零寫入。Java 沒有這層校驗：缺座標的
   請求在 Java 上以 500 收場（空 body 在 `itemList.parallelStream()` 上 NPE；庫
   欄 `position NOT NULL` 無預設值），Java 契約裏不存在無座標落庫。
+  **上方 2026-10 波次「請求欄位放寬為 serde 缺省」條目裏的 `position` 一項
+  自本波起作廢**；其餘四個欄位（`markerTitle` / `itemList` /
+  `markerCreatorId` / `hiddenFlag`）不變。
 - **`PUT /api/item/add` 的 null 語義**（對齊 Jackson）：`defaultContent` 為
   `null` 或缺省落 NULL（此前提取器 400）；`defaultCount` 為 `null` 或缺省落 1
   （Java 落欄位預設值 1，此前 Rust 落 0）；`typeIdList` 為 `null` 或缺省不建
