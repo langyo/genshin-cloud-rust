@@ -284,34 +284,7 @@ pub async fn do_generate_score(
             let (fields, chars) = score
                 .entry(key)
                 .or_insert_with(|| (serde_json::Map::new(), serde_json::Map::new()));
-            // 1) 字段差异（Java DiffUtils.getFieldsDiff + getDiffConfig）
-            let mut keys: Vec<&String> = before_obj.keys().collect();
-            for k in after_obj.keys() {
-                if !before_obj.contains_key(k) {
-                    keys.push(k);
-                }
-            }
-            for k in keys {
-                if SCORE_IGNORED_FIELDS.contains(&k.as_str()) {
-                    continue;
-                }
-                let b = normalized_field(k, before_obj.get(k).unwrap_or(&serde_json::Value::Null));
-                let a = normalized_field(k, after_obj.get(k).unwrap_or(&serde_json::Value::Null));
-                if b != a {
-                    let e = fields.entry(k.clone()).or_insert(0.into());
-                    *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + 1);
-                }
-            }
-            // 2) 文本差异（Java DiffUtils.Levenshtein 距离）
-            for field in ["markerTitle", "content"] {
-                let b = before_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
-                let a = after_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
-                let d = levenshtein(b, a);
-                if d > 0 {
-                    let e = chars.entry(field.to_string()).or_insert(0.into());
-                    *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + d as i64);
-                }
-            }
+            diff_pair(&before_obj, &after_obj, fields, chars);
         }
     }
 
@@ -355,6 +328,46 @@ const SCORE_IGNORED_FIELDS: &[&str] = &[
     "pictureCreatorId",
     "itemList",
 ];
+
+/// 单对相邻记录的差分记账（Java `getHistoryFieldDiff` 的内层循环）：
+/// 1. 字段差异计入 `fields[field] += 1`（键取双方 content 的并集，忽略
+///    `SCORE_IGNORED_FIELDS`；值经 `normalized_field` 归一后比较）；
+/// 2. `chars.markerTitle / chars.content += Levenshtein(前值, 后值)`。
+fn diff_pair(
+    before_obj: &serde_json::Map<String, serde_json::Value>,
+    after_obj: &serde_json::Map<String, serde_json::Value>,
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    chars: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    // 1) 字段差异（Java DiffUtils.getFieldsDiff + getDiffConfig）
+    let mut keys: Vec<&String> = before_obj.keys().collect();
+    for k in after_obj.keys() {
+        if !before_obj.contains_key(k) {
+            keys.push(k);
+        }
+    }
+    for k in keys {
+        if SCORE_IGNORED_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        let b = normalized_field(k, before_obj.get(k).unwrap_or(&serde_json::Value::Null));
+        let a = normalized_field(k, after_obj.get(k).unwrap_or(&serde_json::Value::Null));
+        if b != a {
+            let e = fields.entry(k.clone()).or_insert(0.into());
+            *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + 1);
+        }
+    }
+    // 2) 文本差异（Java DiffUtils.Levenshtein 距离）
+    for field in ["markerTitle", "content"] {
+        let b = before_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
+        let a = after_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
+        let d = levenshtein(b, a);
+        if d > 0 {
+            let e = chars.entry(field.to_string()).or_insert(0.into());
+            *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + d as i64);
+        }
+    }
+}
 
 /// 字段值归一（Java `ActionsPre`）：hiddenFlag/refreshTime 按整数、
 /// 文本字段按字符串比较（数字 3 与 "3" 视为相等）。
