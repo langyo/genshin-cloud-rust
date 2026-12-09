@@ -1544,9 +1544,21 @@ async fn invitation_list_attaches_creator_and_updater_users() {
         ]]);
     let db = db_map(mock);
 
-    let resp = invitation::do_list(&db, auth(1, SystemUserRole::Admin), None, None, None, 10, 1)
-        .await
-        .expect("invitation list");
+    let window = _utils::models::PageWindow {
+        limit: 10,
+        offset: 0,
+        size: 10,
+    };
+    let resp = invitation::do_list(
+        &db,
+        auth(1, SystemUserRole::Admin),
+        None,
+        None,
+        None,
+        window,
+    )
+    .await
+    .expect("invitation list");
 
     let wire = serde_json::to_value(&resp).expect("serialize envelope");
     assert_success_envelope(&wire);
@@ -2248,4 +2260,79 @@ async fn res_get_unresolved_returns_empty_string_resource_upload_vo() {
         assert_eq!(wire["data"], json!({"filePath": "", "fileUrl": ""}));
         assert_eq!(keys_sorted(&wire["data"]), ["filePath", "fileUrl"]);
     }
+}
+
+/// 邀请列表的分页与排序走全仓统一的窗口与宽松排序（wave 2 收尾补齐）：
+/// - `sort` 是 Java `List<String>`——未知键、无 +/- 后缀的串忽略（修复前是
+///   `Vec<InvitationSort>` 严格反序列化，未知键直接 400）；注册键仍生效；
+/// - 窗口来自 `Pagination::resolve()`，`size < 0` 时回显请求值而不是夹紧后的
+///   10000，偏移由窗口给出（修复前业务层自算 `(current-1)*size`，`current = 0`
+///   时算出负偏移被 `saturating_sub` 兜成 0 但回显值仍是夹紧值）。
+#[tokio::test]
+async fn invitation_list_uses_the_shared_window_and_lenient_sorts() {
+    let run = |sort: Option<Vec<String>>, window: _utils::models::PageWindow| async move {
+        let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(0)]])
+            .append_query_results([Vec::<sys_user_invitation::Model>::new()]);
+        let db = db_map(mock);
+        let resp = invitation::do_list(
+            &db,
+            auth(1, SystemUserRole::Admin),
+            None,
+            None,
+            sort,
+            window,
+        )
+        .await
+        .expect("invitation list accepts lenient sort keys and the shared window");
+        let wire = serde_json::to_value(&resp).expect("serialize envelope");
+        let sql = sql_log(db);
+        assert_eq!(sql.len(), 2, "count + page: {sql:?}");
+        (wire, sql[1].clone())
+    };
+
+    let (wire, sql) = run(
+        Some(vec!["qq+".into(), "username".into(), "7".into()]),
+        _utils::models::PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
+    )
+    .await;
+    assert!(
+        !sql.contains("ORDER BY"),
+        "unknown keys must be skipped: {sql}"
+    );
+    assert_eq!(wire["data"]["size"], 10);
+
+    let (_, sql) = run(
+        Some(vec!["username-".into()]),
+        _utils::models::PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
+    )
+    .await;
+    assert!(
+        sql.contains(r#"ORDER BY "sys_user_invitation"."username" DESC"#),
+        "registered keys still apply: {sql}"
+    );
+
+    // size < 0 的窗口：全量读取上限 10000、真实总数、回显 -1（与其余列表一致）。
+    let (wire, sql) = run(
+        None,
+        _utils::models::PageWindow {
+            limit: 10_000,
+            offset: 0,
+            size: -1,
+        },
+    )
+    .await;
+    assert_eq!(wire["data"]["size"], -1, "the wire echoes the request size");
+    assert!(
+        sql.contains("LIMIT 10000 OFFSET 0"),
+        "the negative size fetches a full page under the guard: {sql}"
+    );
 }

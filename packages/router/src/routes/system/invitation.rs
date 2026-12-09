@@ -9,8 +9,8 @@ use axum::{
 
 use crate::middlewares::{ExtractAdmin, ExtractIP};
 use _utils::{
-    models::{marker::jackson, wrapper::Pagination},
-    types::{AccessPolicyItemEnum, InvitationSort},
+    models::{marker::jackson, wrapper::Pagination, wrapper::optional_string_list},
+    types::AccessPolicyItemEnum,
 };
 
 /// 获取用户邀请列表的请求参数
@@ -22,8 +22,10 @@ pub struct InvitationListRequest {
     pub code: Option<String>,
     #[serde(flatten)]
     pub pagination: Option<Pagination>,
-    /// 排序
-    pub sort: Option<Vec<InvitationSort>>,
+    /// 排序（Java `List<String>`：未知键 / 无 +/- 后缀的串忽略，数字 / 布尔
+    /// 强转文本，null 元素跳过）
+    #[serde(default, deserialize_with = "optional_string_list")]
+    pub sort: Option<Vec<String>>,
     /// 用户名
     #[serde(default, deserialize_with = "jackson::optional_string")]
     pub username: Option<String>,
@@ -92,12 +94,11 @@ pub async fn list(
     Json(payload): Json<InvitationListRequest>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     let default_pagination = Pagination::default();
-    let pagination = payload.pagination.as_ref().unwrap_or(&default_pagination);
-    let window = pagination.resolve();
-    // invitation 的业务层（functions/system/invitation.rs）内部按
-    // (current-1)*size 计算偏移：传 resolve 后的 limit 与夹到 ≥0 的 current，
-    // 偏移与窗口一致；注意该文件不在本流归属内，仅这里取分页参数。
-    let current = pagination.current.unwrap_or(0).max(0) as u64;
+    let window = payload
+        .pagination
+        .as_ref()
+        .unwrap_or(&default_pagination)
+        .resolve();
 
     match _functions::functions::system::invitation::do_list(
         db.as_ref(),
@@ -105,8 +106,7 @@ pub async fn list(
         payload.code,
         payload.username,
         payload.sort,
-        window.limit,
-        current,
+        window,
     )
     .await
     {
