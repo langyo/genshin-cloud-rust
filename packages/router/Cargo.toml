@@ -1,8 +1,9 @@
 [package]
-authors = ["langyo <langyo.china@gmail.com>"]
-edition = "2024"
+authors.workspace = true
+edition.workspace = true
 name = "_router"
-publish = false
+publish.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 # Keep `cargo bench --workspace` on the real [[bench]] targets: bin targets

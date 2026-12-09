@@ -2,7 +2,8 @@
 name = "genshin-cloud-tests"
 version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 
