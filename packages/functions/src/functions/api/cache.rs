@@ -3,9 +3,10 @@
 //! In the Java backend, these wire to `CacheService.clean*` which evicts
 //! Caffeine in-process cache entries. The Rust backend keeps the BinaryMD5
 //! `*_doc` pages in an in-process moka cache (see `binary_doc`), so the item /
-//! marker / marker-link refresh handlers flush it. The other domains
-//! (area / common_item / icon_tag / notice) have no in-process cache yet, so
-//! their handlers remain honest no-ops.
+//! marker / marker-link / icon_tag refresh handlers flush it (icon_tag's only
+//! cache IS the shared binary-doc blob: the tag domain serves `tag_doc` pages
+//! from it). The other domains (area / common_item / notice) have no
+//! in-process cache yet, so their handlers remain honest no-ops.
 
 use anyhow::Result;
 
@@ -45,14 +46,23 @@ pub async fn do_delete_common_item_cache(auth: AuthInfo) -> Result<CommonRespons
     Ok(CommonResponse::new(Ok(true)))
 }
 
-/// 清除图标标签缓存（历史路由别名，对应 Java `DELETE /api/cache/icon`）：
-/// Java `CacheService` 仅有四个 `*BinaryPurged` 事件，无 `IconTagBinaryPurged`，
-/// 此处对齐为广播 `IconBinaryPurged`。
+/// 清除图标标签缓存（历史路由别名，对应 Java `DELETE /api/cache/icon`）。
+///
+/// 进程内没有独立的「icon_tag 缓存」——标签域唯一的缓存就是 `tag_doc` 的
+/// BinaryMD5 档案（moka `tag:all` / `tag:result` + Redis 结果缓存，见
+/// `binary_doc`），所以这里的清除 = `invalidate_all`：进程内 moka 全量丢弃 +
+/// Redis epoch 自增让各副本的旧结果同时失效。此前只广播 WS、不失效缓存，
+/// 同一 TTL 窗口内客户端会一直拿到旧的 md5。`tags` 参数（要清除的 tag 名
+/// 列表）无法映射为部分失效——blob 是整包数据，只能整体重建。
+/// Java `CacheService` 仅有四个 `*BinaryPurged` 事件，无
+/// `IconTagBinaryPurged`，对齐为广播 `IconBinaryPurged`。
 pub async fn do_delete_icon_tag_cache(
+    db: &DatabaseConnectionMap,
     auth: AuthInfo,
     _tags: Vec<String>,
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
+    binary_doc::invalidate_all(db).await;
     purge_broadcast("IconBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
 }

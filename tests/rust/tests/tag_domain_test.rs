@@ -15,6 +15,12 @@
 //!   delete) and the `DELETE /api/cache/icon_tag` purge actually dropping the
 //!   in-process tag_doc blob.
 
+use std::sync::Arc;
+
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Schema,
+};
 use serde_json::json;
 
 use _database::{
@@ -24,7 +30,9 @@ use _database::{
         tag::{tag as tag_model, tag_type as tag_type_model, tag_type_link as ttl_model},
     },
 };
-use _functions::functions::api::{tag as tag_fns, tag_type as tag_type_fns};
+use _functions::functions::api::{
+    cache as cache_fns, tag as tag_fns, tag_doc, tag_type as tag_type_fns,
+};
 use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
@@ -645,4 +653,136 @@ fn tag_add_request_still_requires_tag_and_icon_id() {
     let ok: TagAddRequest =
         serde_json::from_value(json!({"tag": "x", "iconId": 2})).expect("full body");
     assert_eq!((ok.tag.as_str(), ok.icon_id), ("x", 2));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// real-DB tests (GCS_TEST_DB gated, serialized by one mutex)
+// ─────────────────────────────────────────────────────────────────────────────
+
+static DB_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `GCS_TEST_DB` 未设置时跳过；已设置时连库失败直接 panic（fail-closed）。
+async fn test_db_map() -> Option<Arc<DatabaseConnectionMap>> {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
+        return None;
+    }
+    Some(Arc::new(
+        _database::connect_db_map()
+            .await
+            .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+    ))
+}
+
+/// 与 api_db_test 相同的外键剥离建表语句，但带 `IF NOT EXISTS`。
+fn create_table_if_not_exists<E>(entity: E) -> String
+where
+    E: EntityTrait,
+{
+    let schema = Schema::new(sea_orm::DbBackend::Postgres);
+    let mut stmt = schema.create_table_from_entity(entity);
+    stmt.if_not_exists();
+    let sql = stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder);
+    regex_lite::Regex::new(
+        r#",(?:\s)*CONSTRAINT "fk-[^"]+" FOREIGN KEY \([^)]+\) REFERENCES (?:"[^"]+"\.)?"[^"]+" \([^)]+\)"#,
+    )
+    .expect("static regex")
+    .replace_all(&sql, "")
+    .into_owned()
+}
+
+async fn ensure_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    let schema = _database::default_schema();
+    db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+        .await?;
+    for ddl in [
+        create_table_if_not_exists(tag_model::Entity),
+        create_table_if_not_exists(tag_type_model::Entity),
+        create_table_if_not_exists(ttl_model::Entity),
+        create_table_if_not_exists(icon_model::Entity),
+    ] {
+        db.execute_unprepared(&ddl).await?;
+    }
+    Ok(())
+}
+
+/// 清掉本套件的 `w2tag*` / `w2ttype*` 行（硬删除，含软删行）。
+async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    tag_model::Entity::delete_many()
+        .filter(tag_model::Column::Tag.starts_with("w2tag"))
+        .exec(db)
+        .await?;
+    ttl_model::Entity::delete_many()
+        .filter(ttl_model::Column::TagName.starts_with("w2tag"))
+        .exec(db)
+        .await?;
+    tag_type_model::Entity::delete_many()
+        .filter(tag_type_model::Column::Name.starts_with("w2ttype"))
+        .exec(db)
+        .await?;
+    icon_model::Entity::delete_many()
+        .filter(icon_model::Column::Tag.starts_with("w2tag"))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// `DELETE /api/cache/icon_tag` 必须真的清掉进程内（与 Redis）的 tag_doc
+/// 档案缓存：预热 blob → 直插一行新标签（绕过域函数，不触发失效）→ 调清除
+/// 端点 → 重新读 md5 必须变化。此前清除端点只广播 WS、不失效缓存，同 TTL
+/// 窗口内客户端拿到旧 md5。
+#[tokio::test]
+async fn icon_tag_cache_purge_invalidates_tag_doc_blob() {
+    let _serial = DB_TEST_SERIAL.lock().await;
+    let Some(map) = test_db_map().await else {
+        return;
+    };
+    let db = &map.pg_conn;
+    ensure_tables(db).await.expect("ensure tables");
+    cleanup(db).await.expect("cleanup");
+
+    let auth = auth(7, SystemUserRole::MapManager);
+
+    // 预热：blob 计算并写入进程内 moka（+ Redis 结果缓存）
+    let first = tag_doc::do_all_bin_md5(&map, auth.clone(), serde_json::Value::Null)
+        .await
+        .expect("warm tag blob");
+    let md5_before = first.data.expect("md5 vo").md5;
+
+    // 绕过域函数直插一行：不触发任何缓存失效
+    tag_model::Entity::insert(tag_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(Some(chrono::Utc::now().naive_utc())),
+        creator_id: Set(Some(7)),
+        updater_id: Set(Some(7)),
+        del_flag: Set(false),
+        tag: Set("w2tagcache_probe".into()),
+        icon_id: Set(0),
+        hidden_flag: Set(Some(0)),
+        sort_index: Set(Some(0)),
+    })
+    .exec(db)
+    .await
+    .expect("raw tag insert");
+
+    // 被测端点：清「图标标签缓存」
+    cache_fns::do_delete_icon_tag_cache(&map, auth.clone(), vec![])
+        .await
+        .expect("icon_tag cache purge");
+
+    let second = tag_doc::do_all_bin_md5(&map, auth.clone(), serde_json::Value::Null)
+        .await
+        .expect("tag blob after purge");
+    let md5_after = second.data.expect("md5 vo").md5;
+
+    assert_ne!(
+        md5_before, md5_after,
+        "the purge must drop the in-process tag_doc blob (fresh md5 reflects the new tag)"
+    );
+
+    // 收尾：清数据 + 再失效一次，避免脏 blob 泄漏给其它用例
+    cleanup(db).await.expect("cleanup");
+    _functions::functions::api::binary_doc::invalidate_all(&map).await;
 }
