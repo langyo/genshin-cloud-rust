@@ -357,11 +357,18 @@ fn diff_pair(
             *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + 1);
         }
     }
-    // 2) 文本差异（Java DiffUtils.Levenshtein 距离）
+    // 2) 文本差异（Java DiffUtils.Levenshtein 距离，作用于 DTO 强转后的
+    //    字符串值——与 fields 共用同一份归一结果）
     for field in ["markerTitle", "content"] {
-        let b = before_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
-        let a = after_obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
-        let d = levenshtein(b, a);
+        let b = normalized_field(
+            field,
+            before_obj.get(field).unwrap_or(&serde_json::Value::Null),
+        );
+        let a = normalized_field(
+            field,
+            after_obj.get(field).unwrap_or(&serde_json::Value::Null),
+        );
+        let d = levenshtein(b.as_str().unwrap_or(""), a.as_str().unwrap_or(""));
         if d > 0 {
             let e = chars.entry(field.to_string()).or_insert(0.into());
             *e = serde_json::Value::from(e.as_i64().unwrap_or(0) + d as i64);
@@ -369,26 +376,45 @@ fn diff_pair(
     }
 }
 
-/// 字段值归一（Java `ActionsPre`）：hiddenFlag/refreshTime 按整数、
-/// 文本字段按字符串比较（数字 3 与 "3" 视为相等）。
+/// 字段值归一（Java `getDiffConfig` 的 ActionsPre，作用于 fastjson2 反序列化
+/// 成 `MarkerDto` 之后的字段值；键缺省与显式 null 同义）：
+/// - `hiddenFlag` / `refreshTime`：DTO 字段 Integer / Long，null / 缺省经
+///   intHandler / longHandler 归一为 0，数字字符串 / 浮点按 fastjson2 的
+///   数值强转语义收窄（`"5"` → 5、`1.5` → 1）；
+/// - `position` / `markerTitle` / `content` / `picture` / `videoPath`：DTO
+///   字段 String，null / 缺省经 strHandler（`StrUtil.emptyToDefault`）归一为
+///   空串，数字 / 布尔按 fastjson2 强转成字符串形态（`123` → `"123"`）；
+/// - 其余字段（creatorId / createTime / updaterId / updateTime / markerStamp /
+///   extra / linkageId）无 ActionsPre，且 `ignoreBeforeNull=false`——null 与
+///   值的比较就是要计差异，原样保留。
 fn normalized_field(key: &str, v: &serde_json::Value) -> serde_json::Value {
     match key {
         "hiddenFlag" | "refreshTime" => {
-            if let Some(n) = v.as_i64() {
-                return serde_json::Value::from(n);
-            }
-            if let Some(n) = v.as_str().and_then(|s| s.parse::<i64>().ok()) {
-                return serde_json::Value::from(n);
-            }
-            if let Some(f) = v.as_f64() {
-                return serde_json::Value::from(f as i64);
-            }
-            v.clone()
+            let n = if let Some(n) = v.as_i64() {
+                Some(n)
+            } else if let Some(s) = v.as_str() {
+                s.parse::<i64>().ok()
+            } else if let Some(f) = v.as_f64() {
+                Some(f as i64)
+            } else if let Some(b) = v.as_bool() {
+                Some(i64::from(b))
+            } else {
+                // 对象 / 数组在 Java 侧会让整个 DTO 反序列化失败（生成整体
+                // 失败，见登记 F6）；这里按「解析不出数值」回落 0，不复制崩溃。
+                None
+            };
+            serde_json::Value::from(n.unwrap_or(0))
         },
-        "position" | "markerTitle" | "content" | "picture" | "videoPath" => v
-            .as_str()
-            .map(serde_json::Value::from)
-            .unwrap_or_else(|| v.clone()),
+        "position" | "markerTitle" | "content" | "picture" | "videoPath" => {
+            let s = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => String::new(),
+                // fastjson2：数字 / 布尔 / 容器值强转成其字面字符串形态
+                // （容器形态 Java 会反序列化失败 → F6 登记，不复制崩溃）。
+                other => other.to_string(),
+            };
+            serde_json::Value::String(s)
+        },
         _ => v.clone(),
     }
 }
@@ -610,6 +636,119 @@ mod tests {
             normalized_field("markerTitle", &serde_json::json!("a")),
             serde_json::json!("a")
         );
+    }
+
+    /// Java 差分前的空值归一（`getDiffConfig` 的 ActionsPre + fastjson2 DTO
+    /// 反序列化强转）：handler 字段的 null / 键缺省归一为 0 / ""（与零值 /
+    /// 空串不计差异），数字 / 布尔强转成字符串形态；handler 之外的审计字段
+    /// （`ignoreBeforeNull=false`）null vs 值就是要计差异，原样保留。
+    #[test]
+    fn normalized_field_normalizes_java_diff_handler_nulls() {
+        // N1: hiddenFlag / refreshTime 的 null（及键缺省形态）↔ 0 不计差异。
+        assert_eq!(
+            normalized_field("hiddenFlag", &serde_json::Value::Null),
+            normalized_field("hiddenFlag", &serde_json::json!(0))
+        );
+        assert_eq!(
+            normalized_field("refreshTime", &serde_json::Value::Null),
+            normalized_field("refreshTime", &serde_json::json!(0))
+        );
+        // N2: 5 个文本字段 null ↔ "" 不计差异。
+        for key in ["position", "markerTitle", "content", "picture", "videoPath"] {
+            assert_eq!(
+                normalized_field(key, &serde_json::Value::Null),
+                normalized_field(key, &serde_json::json!("")),
+                "null must normalise to an empty string for {key}"
+            );
+        }
+        // N3: 数字 / 布尔 ↔ 字符串形态（fastjson2 强转）不计差异。
+        assert_eq!(
+            normalized_field("markerTitle", &serde_json::json!(123)),
+            normalized_field("markerTitle", &serde_json::json!("123"))
+        );
+        assert_eq!(
+            normalized_field("position", &serde_json::json!(1.5)),
+            normalized_field("position", &serde_json::json!("1.5"))
+        );
+        assert_eq!(
+            normalized_field("videoPath", &serde_json::json!(true)),
+            normalized_field("videoPath", &serde_json::json!("true"))
+        );
+        // N4: null vs 非零 / 非空值仍计差异。
+        assert_ne!(
+            normalized_field("hiddenFlag", &serde_json::Value::Null),
+            normalized_field("hiddenFlag", &serde_json::json!(2))
+        );
+        assert_ne!(
+            normalized_field("content", &serde_json::Value::Null),
+            normalized_field("content", &serde_json::json!("abc"))
+        );
+        // N5: 双方 null 相等。
+        assert_eq!(
+            normalized_field("markerStamp", &serde_json::Value::Null),
+            normalized_field("markerStamp", &serde_json::Value::Null)
+        );
+        // handler 之外的审计字段不做归一：null 保持 null、值保持原样
+        // （creatorId null vs 100 由 diff_pair 计差异）。
+        assert_eq!(
+            normalized_field("creatorId", &serde_json::Value::Null),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            normalized_field("extra", &serde_json::json!({"a": 1})),
+            serde_json::json!({"a": 1})
+        );
+    }
+
+    /// 差分对里的空值归一（报告 §1-N1）：「Java 形态缺键 / 显式 null」与
+    /// 「Rust 形态显式 0」的历史行互比不得产生 refreshTime / hiddenFlag
+    /// 幻影计数；数字 ↔ 字符串形态的文本值也不得计数。
+    #[test]
+    fn diff_pair_skips_null_normalised_handler_fields() {
+        // Java 时代 fastjson2 缺省不序列化 null → 缺键；Rust 写入显式 null。
+        let before: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"id":1,"markerTitle":"a","content":"","hiddenFlag":null,"refreshTime":null}"#,
+        )
+        .unwrap();
+        let after: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"id":1,"markerTitle":"a","content":"","hiddenFlag":0,"refreshTime":0}"#,
+        )
+        .unwrap();
+        let (fields, _) = run_diff_pair(&before, &after);
+        assert!(
+            fields.is_empty(),
+            "null vs 0 must not be counted after normalisation, got {fields:?}"
+        );
+
+        // 数字 ↔ 字符串形态（fastjson2 把 123 强转成 "123"）不计差异，
+        // Levenshtein 也作用于强转后的字符串（"123" vs "123" 距离 0；同值
+        // 的数字与字符串在 fields 里同样不得出现）。
+        let before: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":123,"content":45.5}"#).unwrap();
+        let after: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"123","content":"45.5"}"#).unwrap();
+        let (fields, _) = run_diff_pair(&before, &after);
+        assert!(fields.is_empty(), "numeric-string coercion, got {fields:?}");
+
+        // handler 之外的审计字段 null vs 值仍计差异（ignoreBeforeNull=false）。
+        let before: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"a","creatorId":null}"#).unwrap();
+        let after: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"markerTitle":"a","creatorId":100}"#).unwrap();
+        let (fields, _) = run_diff_pair(&before, &after);
+        assert_eq!(fields.get("creatorId").map(|v| v.as_i64()), Some(Some(1)));
+    }
+
+    fn run_diff_pair(
+        before: &serde_json::Map<String, serde_json::Value>,
+        after: &serde_json::Map<String, serde_json::Value>,
+    ) -> (
+        serde_json::Map<String, serde_json::Value>,
+        serde_json::Map<String, serde_json::Value>,
+    ) {
+        let (mut fields, mut chars) = (serde_json::Map::new(), serde_json::Map::new());
+        diff_pair(before, after, &mut fields, &mut chars);
+        (fields, chars)
     }
 
     #[test]
