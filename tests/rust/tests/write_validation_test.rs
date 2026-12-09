@@ -1551,7 +1551,7 @@ async fn area_marker_link_write_paths_against_db() {
     let m1 = add_marker(
         &map,
         &punctuate,
-        json!({"itemList": [{"itemId": item_id, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_id, "count": 1}]}),
     )
     .await;
     let m2 = add_marker(
@@ -1884,19 +1884,19 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     let m_live = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_live, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_live, "count": 1}]}),
     )
     .await;
     let m_del_item = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_del, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_del, "count": 1}]}),
     )
     .await;
     let m_hidden_area = add_marker(
         &map,
         &admin,
-        json!({"itemList": [{"itemId": item_beta_area, "count": 1}]}),
+        json!({"position": "1,2", "itemList": [{"itemId": item_beta_area, "count": 1}]}),
     )
     .await;
 

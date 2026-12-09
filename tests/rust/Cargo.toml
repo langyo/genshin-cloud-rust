@@ -207,3 +207,10 @@ path = "tests/system_contract_db_test.rs"
 [[test]]
 name = "tag_domain"
 path = "tests/tag_domain_test.rs"
+
+# Marker create-path validation parity (PUT /api/marker/single): the empty-body
+# junk-marker guard must reject before any query. Mock-based cases run
+# everywhere; the DB case is gated on GCS_TEST_DB like the other *_db suites.
+[[test]]
+name = "marker_create_validation"
+path = "tests/marker_create_validation_test.rs"
