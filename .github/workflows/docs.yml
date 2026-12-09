@@ -42,9 +42,10 @@ jobs:
           path: lagrange
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      # Family toolchain ledger pins pnpm 11: older pnpm rejects the webui
-      # workspace's settings (minimumReleaseAge gate), and bare corepack
-      # resolves a default that does too.
+      # pnpm 11 matches the GitHub-hosted sibling docs lanes (malkuth,
+      # celestia-devtools): older pnpm rejects the webui workspace's settings
+      # (minimumReleaseAge gate), and bare corepack resolves a default that
+      # does too.
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
