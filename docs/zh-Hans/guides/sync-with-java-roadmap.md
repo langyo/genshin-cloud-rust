@@ -97,8 +97,8 @@ Rust 后端的目标是与 Java 参考实现 `genshin-map-cloud` 功能对齐。
 
 - **`POST /api/marker/get/list_byid`**：接受双形态请求体 —— 裸 ID 数组
 
-（旧前端）与 `{"markerIdList":[…]}` 对象（Java `@RequestBody
-`MarkerSearchVo``，openapi 生成的新前端）。
+（旧前端）与 `{"markerIdList":[…]}` 对象（Java `@RequestBody`
+`MarkerSearchVo`，openapi 生成的新前端）。
 
 - **信封补齐**：`users` 映射补 qq/phone/logo/remark 全字段（去掉了多余
 
@@ -803,8 +803,8 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   生成时清不掉（clear 条件按 +08:00 窗口），宽区间查询会重复计数。切换时按前端的
   两天窗口 `[K, K+1]` 调一次 `POST /api/score/generate`，其中 `K` 是那一行
   `span_start_time` 的 UTC 日期（Java 的 DAY 桶是 `K 00:00:00Z ..
-  K 23:59:59Z`）：清除条件要求 ``span_start_time`` 不早于 `K-1 16:00Z`、
-  `span_end_time` 不晚于 `K 23:59:59Z`，正好罩住该行；Java 行被软删，Rust 按同一批
+  K 23:59:59Z`）：这次请求的清除窗口是
+  `[(K-1) 16:00Z, (K+1) 15:59:59Z]`，正好罩住该行；Java 行被软删，Rust 按同一批
   数据重写 +08:00 的桶。不要把窗口整体后移一天——起点会落在 Java 行之后，
   清不掉它。
   盘点 Java 行：

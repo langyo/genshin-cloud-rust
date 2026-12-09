@@ -129,15 +129,16 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
 
 ```sql
 -- 只读盘点：Java 写的行（本后端写的行 span_start_time 恒为 UTC 16:00:00）
-SELECT * FROM genshin_map.score_stat
+-- 非默认 DB_SCHEMA 时，把下面的 score_stat 换成你的 schema 名
+SELECT * FROM score_stat
 WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
   AND extract(hour FROM span_start_time) <> 16;
 ```
 
 对盘点出的每一行，取它 `span_start_time` 的日期 `K`（Java 的 DAY 桶是
 `K 00:00:00Z .. K 23:59:59Z`），按前端的两天窗口 `[K, K+1]` 调一次
-`POST /api/score/generate`。Rust 的清除条件是 `span_start_time >= K-1 16:00Z`
-且 `span_end_time <= K 23:59:59Z`，正好罩住这一行；该日期之后被软删，同一批
+`POST /api/score/generate`。该请求的清除窗口是
+`[(K-1) 16:00Z, (K+1) 15:59:59Z]`，正好罩住这一行；该日期之后被软删，同一批
 数据按 +08:00 重新写桶。不要用「盘点出的日期再加一天」去调——`[K+1, K+2]`
 的窗口起点在 Java 行之后，清不掉它。详见文档站的 Java 同步路线图
 （2026-12-09 第二波）。
