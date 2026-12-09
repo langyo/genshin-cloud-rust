@@ -14,7 +14,10 @@
 //! 3. **DB 层**（`GCS_TEST_DB` 门控，fail-closed）：合法坐标正常落库；非法
 //!    坐标不写任何行。行按 creator_id + 标题前缀硬删，不碰其他套件的数据。
 
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+};
 use serde_json::{Value, json};
 
 use _database::{
@@ -188,18 +191,21 @@ async fn ensure_marker_table(db: &sea_orm::DatabaseConnection) {
     }
 }
 
-/// 用例内部自清理：只删本用例创建的行（creator_id = STUB_ID 且标题带前缀），
-/// 不触碰其他 schema / 其他套件的数据。
-const STUB_ID: i64 = 990_042;
+/// 用例内部自清理：只删本用例以 `mkcreate_` 前缀创建的行（marker 按标题前缀
+/// + creator_id，sys_user 按用户名前缀），不触碰其他 schema / 其他套件的数据。
 const TITLE_PREFIX: &str = "mkcreate_";
 
 async fn cleanup(db: &sea_orm::DatabaseConnection) {
     marker_model::Entity::delete_many()
-        .filter(marker_model::Column::CreatorId.eq(STUB_ID))
         .filter(marker_model::Column::MarkerTitle.starts_with(TITLE_PREFIX))
         .exec(db)
         .await
         .expect("cleanup markers");
+    sys_user_model::Entity::delete_many()
+        .filter(sys_user_model::Column::Username.starts_with(TITLE_PREFIX))
+        .exec(db)
+        .await
+        .expect("cleanup users");
 }
 
 #[tokio::test]
@@ -215,11 +221,37 @@ async fn marker_create_gates_position_against_real_db() {
         redis_conn: None,
         minio_conn: None,
     };
-    let auth = stub_auth(STUB_ID, SystemUserRole::MapPunctuate);
+    // marker.creator_id 对 sys_user 有外键：落一行真实用户，auth 用它的 id。
+    let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(format!("{TITLE_PREFIX}stub")),
+        password: Set(
+            _utils::bcrypt::generate_storage_password("mkcreate-test-password")
+                .expect("hash test password"),
+        ),
+        nickname: Set(Some(TITLE_PREFIX.into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::MapPunctuate),
+        access_policy: Set(None),
+        remark: Set(None),
+    })
+    .exec(&db)
+    .await
+    .expect("seed user")
+    .last_insert_id;
+    let auth = stub_auth(user_id, SystemUserRole::MapPunctuate);
 
     let count = || async {
         marker_model::Entity::find()
-            .filter(marker_model::Column::CreatorId.eq(STUB_ID))
+            .filter(marker_model::Column::CreatorId.eq(user_id))
             .count(&db)
             .await
             .expect("count markers")

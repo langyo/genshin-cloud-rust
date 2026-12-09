@@ -105,6 +105,37 @@ where
         .expect("create table from entity");
 }
 
+/// `recreate_table` 的无外键变体（api_db 的 `ddl_without_foreign_keys` 同款）：
+/// sea-orm 会按 Relation 生成 FK 约束，而生产 schema（Java 侧）根本不声明
+/// 这些约束 —— `area.parent_id → area.id` 的自引用更是无法按任意顺序建表 /
+/// 灌数据。`item`（creator/updater/area 三个 FK）必须走本变体。
+async fn recreate_table_fklless<E>(db: &sea_orm::DatabaseConnection, entity: E, table: &str)
+where
+    E: sea_orm::EntityTrait,
+{
+    let schema_name = _database::default_schema();
+    db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema_name}""#))
+        .await
+        .expect("create schema");
+    db.execute_unprepared(&format!(
+        r#"DROP TABLE IF EXISTS "{schema_name}"."{table}" CASCADE"#
+    ))
+    .await
+    .expect("drop table");
+    let schema = Schema::new(sea_orm::DbBackend::Postgres);
+    let stmt: TableCreateStatement = schema.create_table_from_entity(entity);
+    let sql = stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder);
+    let stripped = regex_lite::Regex::new(
+        r#",(?:\s)*CONSTRAINT "fk-[^"]+" FOREIGN KEY \([^)]+\) REFERENCES (?:"[^"]+"\.)?"[^"]+" \([^)]+\)"#,
+    )
+    .expect("static regex")
+    .replace_all(&sql, "")
+    .into_owned();
+    db.execute_unprepared(&stripped)
+        .await
+        .expect("create table without foreign keys");
+}
+
 fn auth(id: i64, role: SystemUserRole) -> AuthInfo {
     let now = chrono::Utc::now();
     AuthInfo {
@@ -882,7 +913,9 @@ async fn item_add_accepts_null_fields_like_java() {
     setup_env();
     let db = &map.pg_conn;
     recreate_table(db, sys_user::Entity, "sys_user").await;
-    recreate_table(db, item_model::Entity, "item").await;
+    // item 的 sea-orm DDL 带 creator/updater/area 三个 FK（生产 schema 并不声明
+    // 这些约束，且 area.parent_id 自引用无法直接建表）——走无外键变体。
+    recreate_table_fklless(db, item_model::Entity, "item").await;
 
     let uid = seed_user(db, SystemUserRole::MapManager)
         .await

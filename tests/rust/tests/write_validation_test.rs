@@ -1637,9 +1637,11 @@ async fn area_marker_link_write_paths_against_db() {
         vo1.marker_creator_id, user_id,
         "markerCreatorId is the caller (Java fix)"
     );
+    // 修复后新增必须携带合法坐标（m1 请求体带 "1,2"）；旧实现的「缺省
+    // 落 0,0 垃圾点位」行为已不存在
     assert_eq!(
         (vo1.hidden_flag, vo1.position.as_str()),
-        (HiddenFlag::Visible, "0,0")
+        (HiddenFlag::Visible, "1,2")
     );
     assert_eq!(vo1.item_list.len(), 1);
     let v1_version = vo1.version;
