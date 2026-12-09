@@ -22,7 +22,9 @@ use _utils::{
 /// - 开始 / 结束时间缺省 →「无效的时间范围」；
 /// - 时间颗粒度缺省 →「无效的时间颗粒度」；
 /// - 查询范围对齐到 +08:00 日历日：起点取当日 00:00:00.000，终点取当日
-///   23:59:59.000（Java `toFirstSecondOfDay` / `toLastSecondOfDay`）。
+///   23:59:59.000。Java 的 `toFirstSecondOfDay` / `toLastSecondOfDay` 按 JVM
+///   默认时区取日界（部署容器未设 TZ → UTC，有效窗口整体偏 8 小时，见
+///   登记 F1）；Rust 有意按 +08:00 对齐——与前端日期选择器语义一致。
 ///
 /// 返回 `(span_start, span_end, scope, span)`，时间为 UTC；scope 缺省按
 /// 空串处理——调用方对齐 Java `ScoreGenerateService` / `ScoreDataService`：
@@ -609,10 +611,28 @@ fn merge_int_map(
 }
 
 /// 将毫秒时间戳转换为 NaiveDateTime。
+///
+/// 超出 chrono 表示范围的时间戳按符号饱和到远端时刻（公元 ±9999-01-01）：
+/// Java 对同样入参（Long / Calendar 可表示）会正常处理并查不到任何数据
+/// （generate 返回 ok、不写任何行），饱和复现这一结果。绝不能静默回落
+/// 「现在」——那会让一次离谱的 generate 去清写「今天」的统计。
 fn timestamp_to_naive(ms: f64) -> NaiveDateTime {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
+    let millis = ms as i64; // f64 → i64 饱和转换（NaN → 0）
+    let distant = |year: i32| {
+        chrono::NaiveDate::from_ymd_opt(year, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+    };
+    chrono::DateTime::from_timestamp_millis(millis)
         .map(|dt| dt.naive_utc())
-        .unwrap_or_else(|| Utc::now().naive_utc())
+        .unwrap_or_else(|| {
+            if millis < 0 {
+                distant(-9999)
+            } else {
+                distant(9999)
+            }
+        })
 }
 
 #[cfg(test)]
@@ -917,5 +937,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scope, "PUNCTUATE");
+    }
+
+    /// 超出 chrono 表示范围的时间戳不得静默回落「现在」（老实现会让一次
+    /// 离谱的 generate 去清写「今天」的统计）：饱和到远端时刻——与 Java 对
+    /// 同样入参（Long / Calendar 可表示）的行为一致：正常处理、查不到任何
+    /// 数据、返回 ok。
+    #[test]
+    fn resolve_score_span_maps_out_of_range_timestamps_to_distant_instants() {
+        let now = Utc::now().naive_utc();
+        let far = now + chrono::Duration::days(365 * 100);
+        let past = now - chrono::Duration::days(365 * 100);
+
+        // 1e19 ms 超出 i64 毫秒上限，f64 → i64 饱和后仍超出 chrono 范围。
+        let (span_start, span_end, _, _) =
+            resolve_score_span(Some(1e19), Some(1e19), None, Some("DAY")).unwrap();
+        assert!(
+            span_start > far,
+            "absurd future input must not land near now: {span_start}"
+        );
+        assert!(span_end > span_start, "span_end must stay after span_start");
+
+        let (span_start, span_end, _, _) =
+            resolve_score_span(Some(-1e19), Some(-1e19), None, Some("DAY")).unwrap();
+        assert!(
+            span_end < past,
+            "absurd past input must not land near now: {span_end}"
+        );
+        assert!(span_start < span_end);
+
+        // 范围内但远超业务数据的毫秒值（约公元 3.4 万年）原样映射，不落「现在」。
+        let (span_start, _, _, _) =
+            resolve_score_span(Some(1e18), Some(1e18), None, Some("DAY")).unwrap();
+        assert!(
+            span_start > far,
+            "distant input must stay distant: {span_start}"
+        );
     }
 }
