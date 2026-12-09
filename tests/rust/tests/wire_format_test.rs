@@ -1,5 +1,5 @@
 //! Wire-format compatibility tests against the **real database data shapes**
-//! (see the audit report `db_audit.md`: ddns.minemc.top:13070/genshin_map).
+//! (see the audit report `db_audit.md`: the Java-era `genshin_map` database).
 //!
 //! These are pure ser/de unit tests — no DB, no tokio. Every sample constant
 //! is an inline copy of a shape observed in production rows, so the suite
