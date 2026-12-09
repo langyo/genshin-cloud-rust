@@ -204,7 +204,7 @@ fn client_db_error() -> _router::routes::SharedDb {
 
 /// 一次 `Entity::insert(…).exec(…)` 的返回行。sea-orm 2.0 在 Postgres 上的 INSERT
 /// 带 `RETURNING "id"`，走的是**查询**接口，所以 mock 需要的是一条查询结果
-/// （含主键列），而不是 exec 结果。设备登记（`record_device`）用的是这个形态。
+/// （含主键列），而不是 exec 结果。设备登记（`insert_new_device`）用的是这个形态。
 fn insert_returning_row() -> Row {
     BTreeMap::from([("id".to_owned(), 1i64.into())])
 }
@@ -231,9 +231,32 @@ fn login_log_row() -> _database::models::system::sys_action_log::Model {
     }
 }
 
-/// 完整密码登录所需的 mock，顺序即 `oauth_password_login` 的实际访问顺序：
-/// 客户端行 → `sys_user` 行 → 访问策略用的最近设备查询（零行）→ 设备登记的
-/// 存在性查询（零行）→ 设备登记 INSERT → 登录审计日志 INSERT。
+/// 设备行的完整 Model：sea-orm 2.0 的 `Entity::update(…).exec(…)` 在 Postgres
+/// 上同样带 `RETURNING`（返回更新后的整行，走查询接口），刷新
+/// `last_login_time`（`update_device_login_time`）的 mock 用它。
+fn device_row() -> _database::models::system::sys_user_device::Model {
+    let now = chrono::Utc::now().naive_utc();
+    _database::models::system::sys_user_device::Model {
+        version: 1,
+        id: 1,
+        create_time: now,
+        update_time: Some(now),
+        creator_id: Some(42),
+        updater_id: Some(42),
+        del_flag: false,
+        user_id: Some(42),
+        device_id: String::new(),
+        ipv4: Some("127.0.0.1".into()),
+        status: 0,
+        last_login_time: Some(now),
+    }
+}
+
+/// 完整密码登录所需的 mock，顺序即 `oauth_password_login` 的实际访问顺序
+/// （Java `checkDeviceAccess` 的顺序：取设备列表 → 找/建当前 (IP, UA) 行 →
+/// 策略判定（mock 设备列表零行 → 判定全过）→ 通过才刷 last_login_time）：
+/// 客户端行 → `sys_user` 行 → 设备列表查询（零行）→ 设备登记 INSERT →
+/// last_login_time UPDATE（`RETURNING` 整行）→ 登录审计日志 INSERT。
 fn login_db(
     client: Row,
     user: _database::models::system::sys_user::Model,
@@ -242,8 +265,8 @@ fn login_db(
         .append_query_results([vec![client]])
         .append_query_results([[user]])
         .append_query_results([Vec::<Row>::new()])
-        .append_query_results([Vec::<Row>::new()])
         .append_query_results([vec![insert_returning_row()]])
+        .append_query_results([[device_row()]])
         .append_query_results([[login_log_row()]]);
     shared_db(database.into_connection())
 }

@@ -249,3 +249,13 @@ path = "tests/icon_proxy_test.rs"
 [[test]]
 name = "pagination_test"
 path = "tests/pagination_test.rs"
+
+# DB-backed login-policy regression suite (wave-2 T9): the Java
+# SysUserDeviceService / AccessPolicyTester semantics (block only BLOCKED rows,
+# pass_allow over VALID rows, OR/AND folding with truncation), (IP, UA) device
+# row keying, login audit is_error/accessPaths, SKIP_ACCESS_POLICY, the
+# update_password empty-password messages and the admin register field surface.
+# Same GCS_TEST_DB gate as user_db; skips without a database.
+[[test]]
+name = "login_policy_db"
+path = "tests/login_policy_db_test.rs"

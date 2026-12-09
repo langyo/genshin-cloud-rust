@@ -17,7 +17,7 @@ use _utils::{
     env_flags::env_flag,
     errors::DomainError,
     jwt::{Claims, EXPIRED_APPEND_DURATION, REFRESH_APPEND_DURATION, generate_token, verify_token},
-    models::SysUserVO,
+    models::{AccessPathVo, SysUserVO},
     types::{
         AccessPolicyItemEnum, AccessPolicyList, SystemActionLogAction, SystemUserRole,
         auth::{OauthAnonymousResponse, OauthLoginResponse, OauthScopeType, OauthTokenType},
@@ -30,131 +30,314 @@ fn internal_error(_err: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("Internal server error")
 }
 
-/// 按用户的 access_policy 校验登录环境（IP / 设备）。
+/// Java `DeviceStatusEnum`（DeviceStatusEnum.java:10-14）三态在
+/// `sys_user_device.status` 列上的取值：0 = 未知（登录时登记的默认态）、
+/// 1 = 有效（白名单）、2 = 禁用。
+const DEVICE_STATUS_UNKNOWN: i32 = 0;
+const DEVICE_STATUS_VALID: i32 = 1;
+const DEVICE_STATUS_BLOCKED: i32 = 2;
+
+/// 单条策略的判定输出（Java `BoolLogicPair` 的三个字段）。
 ///
-/// 数据源为 `sys_user_device` 表：
-/// - `ip:same_last_ip`：请求 IP 必须等于该用户最近一次登录的 IP
-/// - `dev:same_last_device`：请求 User-Agent 必须等于最近一次登录的设备
-/// - `ip:block_disallow_ip` / `dev:block_disallow_device`：命中 `status != 0`
-///   （禁用）的登记条目时拒绝
-/// - 其余策略（允许列表、地区等）在当前数据模型下无对应存储，放行
-/// - 无任何历史记录（首次登录）时，same_* 类策略放行
-async fn check_access_policy(
+/// - `passed`：该策略是否通过；
+/// - `is_or`：聚合逻辑（Java `LogicEnum`）——`same_last_*` / `pass_allow_*`
+///   是 OR（任一通过即通过），`block_disallow_*` 是 AND；
+/// - `truncated`：AND 型策略失败即截断整条判定链（Java tester 的
+///   `truncated = isAccess != true`），后续策略不再判定。
+struct PolicyResult {
+    passed: bool,
+    is_or: bool,
+    truncated: bool,
+}
+
+impl PolicyResult {
+    /// OR 型策略（Java tester 的 `truncated = false`）。
+    fn or(passed: bool) -> Self {
+        Self {
+            passed,
+            is_or: true,
+            truncated: false,
+        }
+    }
+
+    /// AND 型策略：失败即截断（Java `BoolLogicPair.create(isAccess, AND,
+    /// isAccess != true)`——`truncated` 恰为 `!passed`）。
+    fn and(passed: bool) -> Self {
+        Self {
+            passed,
+            is_or: false,
+            truncated: !passed,
+        }
+    }
+}
+
+/// 最近一次登录的设备行（Java 各 tester 的 `lastLoginDevice`）：在
+/// `last_login_time` 非空的行里取时间最大者；并列时取 id 较小者（Java 的
+/// 设备列表按 id 升序取出（`getDeviceList` 的 orderByAsc），稳定排序后
+/// `findFirst`）。
+fn last_login_device(
+    device_list: &[models::system::sys_user_device::Model],
+) -> Option<&models::system::sys_user_device::Model> {
+    let mut candidates: Vec<&models::system::sys_user_device::Model> = device_list
+        .iter()
+        .filter(|device| device.last_login_time.is_some())
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.last_login_time
+            .cmp(&a.last_login_time)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.first().copied()
+}
+
+/// 单条策略判定（Java `AccessPolicyTester` 的四个已实现策略）。返回 `None`
+/// 表示该策略本仓库未实现（三个地区策略：`ip:same_last_region` /
+/// `ip:pass_allow_region` / `ip:block_disallow_region`，见仓库文档登记），
+/// 聚合器按 Java 对「无 tester 策略」的处理跳过。
+fn test_policy(
+    policy: AccessPolicyItemEnum,
+    device_list: &[models::system::sys_user_device::Model],
+    current_ipv4: Option<&str>,
+    current_device_id: &str,
+) -> Option<PolicyResult> {
+    match policy {
+        // Java `testIpWithSameLastIp`（OR）：当前 IP 等于最近一次登录的 IP；
+        // 没有任何登录过的历史行 → 通过（:26-27）。
+        AccessPolicyItemEnum::IpSameLastIp => Some(PolicyResult::or(
+            last_login_device(device_list)
+                .map(|last| last.ipv4.as_deref() == current_ipv4)
+                .unwrap_or(true),
+        )),
+        // Java `testDevWithSameLastDevice`（OR）：当前设备等于最近一次登录的设备。
+        AccessPolicyItemEnum::DevSameLastDevice => Some(PolicyResult::or(
+            last_login_device(device_list)
+                .map(|last| last.device_id == current_device_id)
+                .unwrap_or(true),
+        )),
+        // Java `testIpWithPassAllowIp`（OR）：当前 IP 在**全部 VALID(1) 行**的
+        // IP 集内（:38-43）——status=1 是白名单，不参与封禁判定（A1）。
+        AccessPolicyItemEnum::IpPassAllowIp => {
+            Some(PolicyResult::or(device_list.iter().any(|device| {
+                device.status == DEVICE_STATUS_VALID && device.ipv4.as_deref() == current_ipv4
+            })))
+        },
+        // Java `testDevWithPassAllowDevice`（OR）：当前设备在全部 VALID 行的
+        // 设备集内（:140-145）。
+        AccessPolicyItemEnum::DevPassAllowDevice => {
+            Some(PolicyResult::or(device_list.iter().any(|device| {
+                device.status == DEVICE_STATUS_VALID && device.device_id == current_device_id
+            })))
+        },
+        // Java `testIpWithBlockDisallowIp`（AND）：当前 IP 不在**BLOCKED(2) 行**
+        // 的 IP 集内（:53-58）——只拦禁用，VALID / UNKNOWN 行不命中（A1）。
+        AccessPolicyItemEnum::IpBlockDisallowIp => {
+            Some(PolicyResult::and(!device_list.iter().any(|device| {
+                device.status == DEVICE_STATUS_BLOCKED && device.ipv4.as_deref() == current_ipv4
+            })))
+        },
+        // Java `testDevWithBlockDisallowDevice`（AND）：当前设备不在 BLOCKED 行
+        // 的设备集内（:155-160）。
+        AccessPolicyItemEnum::DevBlockDisallowDevice => {
+            Some(PolicyResult::and(!device_list.iter().any(|device| {
+                device.status == DEVICE_STATUS_BLOCKED && device.device_id == current_device_id
+            })))
+        },
+        // 地区三策略未实现：继续放行（Java 上它们有 tester，会真实判定——
+        // 这是登记在案的已知偏差）。
+        _ => None,
+    }
+}
+
+/// 策略聚合器（Java `SysUserDeviceService.checkDeviceAccessPolicies` :94-130）：
+/// 单变量按策略顺序折叠——OR 型 `policyPass |= value`、AND 型
+/// `policyPass &= value`；AND 失败即截断（tester 的 truncated），提前返回；
+/// 空策略列表直接通过（`CollUtil.isEmpty` → true）。
+///
+/// 注意 Java 的折叠是**顺序敏感**的单变量：`[AND 通过, OR 失败]` 折出
+/// `true | false = true`（通过），与「OR 组任一通过 AND AND 组全通过」的
+/// 概括在混合乱序时不同——这里照抄 Java 的精确语义。
+///
+/// 返回 `(accessible, 逐策略判定结果)`；后者按 Java :113-120 的顺序追加
+/// （`{policy, passed}`），随登录日志 `extraData.accessPaths` 落库，截断时
+/// 停在截断处。未实现的策略不产出条目（对齐 Java 对无 tester 策略的跳过）。
+///
+/// 无任何已实现策略命中时 Java 对 null 拆箱会 NPE（`Boolean → boolean`），
+/// 本仓库只有未实现的地区策略会走到该分支，按放行处理（镜像原则：不照抄崩溃）。
+fn judge_device_access(
+    device_list: &[models::system::sys_user_device::Model],
+    current_ipv4: Option<&str>,
+    current_device_id: &str,
+    access_policy: &[AccessPolicyItemEnum],
+) -> (bool, Vec<AccessPathVo>) {
+    if access_policy.is_empty() {
+        return (true, Vec::new());
+    }
+    let mut policy_pass: Option<bool> = None;
+    let mut access_paths: Vec<AccessPathVo> = Vec::new();
+    for policy in access_policy {
+        let Some(result) = test_policy(*policy, device_list, current_ipv4, current_device_id)
+        else {
+            continue;
+        };
+        policy_pass = Some(match (policy_pass, result.is_or) {
+            (None, _) => result.passed,
+            (Some(previous), true) => previous | result.passed,
+            (Some(previous), false) => previous & result.passed,
+        });
+        access_paths.push(AccessPathVo {
+            policy: policy.to_string(),
+            passed: result.passed,
+        });
+        if result.truncated {
+            // Java checkDeviceAccessPolicies:123-125：截断提前返回
+            return (policy_pass.unwrap_or(false), access_paths);
+        }
+    }
+    (policy_pass.unwrap_or(true), access_paths)
+}
+
+/// 该用户的全部设备行（Java `SysUserDeviceDaoImpl.getDeviceList`：
+/// eq(userId) + orderByAsc(id)，软删行由 find_safety 过滤）。
+async fn load_device_list(
+    db: &sea_orm::DatabaseConnection,
+    user_id: i64,
+) -> Result<Vec<models::system::sys_user_device::Model>> {
+    models::system::sys_user_device::Entity::find_safety()
+        .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
+        .order_by_asc(models::system::sys_user_device::Column::Id)
+        .all(db)
+        .await
+        .map_err(internal_error)
+}
+
+/// 按用户的 access_policy **只读**判定登录环境（IP / 设备）。
+///
+/// refresh 授权路径使用本函数（维持现状：只影响响应 `message`，不写设备行、
+/// 不写日志——Java refresh 是否也走 token enhancer 待线上双端动态确认后再补）。
+/// 密码登录路径走 [`register_device_and_check_policy`]（含设备登记）。
+///
+/// 数据源为 `sys_user_device` 表的全量设备行：
+/// - `ip:same_last_ip` / `dev:same_last_device`：与最近一次登录的 IP / 设备
+///   相同（无历史行 → 通过）；多条 OR 型策略任一通过即通过
+/// - `ip:pass_allow_ip` / `dev:pass_allow_device`：当前 IP / 设备在全部
+///   VALID(1) 行的白名单集内
+/// - `ip:block_disallow_ip` / `dev:block_disallow_device`：当前 IP / 设备
+///   不在 BLOCKED(2) 行的封禁集内，失败即截断整条判定链
+/// - 地区三策略未实现，放行（登记为已知偏差）
+///
+/// `SKIP_ACCESS_POLICY` 为真时直接判通过（`accessPaths = []`，e2e 依赖该分支）。
+/// 判定数据源故障时按「策略未通过」警告放行（与既有错误语义一致，不拦截登录）。
+async fn judge_access_policy(
     db: &DatabaseConnectionMap,
     user_id: i64,
     access_policy: &[AccessPolicyItemEnum],
     ip: SocketAddr,
     user_agent: &str,
-) -> Result<()> {
+) -> (bool, Vec<AccessPathVo>) {
     // 本地/测试环境可跳过全部登录环境策略（IP/设备绑定等）。
     if env_flag("SKIP_ACCESS_POLICY") {
-        return Ok(());
+        return (true, Vec::new());
     }
-    let db = &db.pg_conn;
-    let last = models::system::sys_user_device::Entity::find_safety()
-        .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-        .order_by_desc(models::system::sys_user_device::Column::LastLoginTime)
-        .one(db)
-        .await
-        .map_err(internal_error)?;
-
-    for policy in access_policy {
-        match policy {
-            AccessPolicyItemEnum::IpSameLastIp => {
-                if let Some(dev) = &last
-                    && let Some(last_ip) = &dev.ipv4
-                    && ip.ip().to_string() != *last_ip
-                {
-                    return Err(DomainError::Business(format!(
-                        "Access denied: IP {} does not match the last login IP {last_ip}",
-                        ip
-                    ))
-                    .into());
-                }
-            },
-            AccessPolicyItemEnum::DevSameLastDevice => {
-                if let Some(dev) = &last
-                    && dev.device_id != *user_agent
-                {
-                    return Err(DomainError::Business(
-                        "Access denied: device does not match the last login device".into(),
-                    )
-                    .into());
-                }
-            },
-            AccessPolicyItemEnum::IpBlockDisallowIp => {
-                let blocked = models::system::sys_user_device::Entity::find_safety()
-                    .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
-                    .filter(
-                        models::system::sys_user_device::Column::Ipv4.eq(Some(ip.ip().to_string())),
-                    )
-                    .one(db)
-                    .await
-                    .map_err(internal_error)?;
-                if blocked.is_some() {
-                    return Err(DomainError::Business(format!(
-                        "Access denied: IP {} is blocked",
-                        ip
-                    ))
-                    .into());
-                }
-            },
-            AccessPolicyItemEnum::DevBlockDisallowDevice => {
-                let blocked = models::system::sys_user_device::Entity::find_safety()
-                    .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-                    .filter(models::system::sys_user_device::Column::Status.ne(0i32))
-                    .filter(models::system::sys_user_device::Column::DeviceId.eq(user_agent))
-                    .one(db)
-                    .await
-                    .map_err(internal_error)?;
-                if blocked.is_some() {
-                    return Err(
-                        DomainError::Business("Access denied: device is blocked".into()).into(),
-                    );
-                }
-            },
-            // 允许列表 / 地区类策略：当前数据模型无对应存储，放行
-            _ => {},
-        }
-    }
-    Ok(())
+    let device_list = match load_device_list(&db.pg_conn, user_id).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(user_id, error = %err, "load device list failed (treated as policy violation, allowed through)");
+            return (false, Vec::new());
+        },
+    };
+    judge_device_access(
+        &device_list,
+        Some(&ip.ip().to_string()),
+        user_agent,
+        access_policy,
+    )
 }
 
-/// 登录成功后登记设备（upsert `sys_user_device`：user_id + device_id 唯一）。
-async fn record_device(
+/// 登录成功路径的设备登记 + 策略判定（Java `SysUserDeviceService.checkDeviceAccess`
+/// :60-79 的完整顺序）：
+/// 1. 取该用户的全部设备行（`getDeviceList`，id 升序）；
+/// 2. 按 (IP, User-Agent) 找当前行（`findDevice` 的两元组匹配），未命中则插入
+///    新行（`createNewDevice` + `addNewDevice`：status=UNKNOWN(0)、
+///    `last_login_time = NULL`）；
+/// 3. 以**插入前**的设备列表跑策略判定（Java 的 deviceList 在建行之前取好，
+///    新插入的行不参与本次判定）；
+/// 4. 策略通过才刷新当前行的 `last_login_time`（`updateDeviceLoginTime`）。
+///
+/// 返回 `(accessible, accessPaths)`；判定失败（设备行读不出来）按「策略未通过」
+/// 警告放行；登记 / 刷时间失败只记 warn，不拦截登录。`SKIP_ACCESS_POLICY` 为真
+/// 时跳过判定（`accessible = true`、`accessPaths = []`），设备登记与刷时间照常
+/// 执行（e2e 依赖该分支）。
+async fn register_device_and_check_policy(
     db: &DatabaseConnectionMap,
     user_id: i64,
     ip: SocketAddr,
     user_agent: &str,
-) -> Result<()> {
+    access_policy: &[AccessPolicyItemEnum],
+) -> (bool, Vec<AccessPathVo>) {
+    let skip = env_flag("SKIP_ACCESS_POLICY");
     let db = &db.pg_conn;
-    let existing = models::system::sys_user_device::Entity::find_safety()
-        .filter(models::system::sys_user_device::Column::UserId.eq(Some(user_id)))
-        .filter(models::system::sys_user_device::Column::DeviceId.eq(user_agent))
-        .one(db)
-        .await?;
+    let ip_str = ip.ip().to_string();
 
-    let now = chrono::Utc::now().naive_utc();
-    if let Some(dev) = existing {
-        // 已有登记：仅刷新 IP / 最近登录时间。status（封禁状态）随
-        // `dev.into()` 原样保留，不因成功登录被静默重置为 0。
-        let mut am: models::system::sys_user_device::ActiveModel = dev.into();
-        // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
-        am.updater_id = Set(Some(user_id));
-        am.ipv4 = Set(Some(ip.ip().to_string()));
-        am.last_login_time = Set(Some(now));
-        models::system::sys_user_device::Entity::update_safety(am)?
-            .exec(db)
-            .await?;
-        return Ok(());
+    // 1. 设备列表（判定与登记共用一次读取）
+    let device_list = match load_device_list(db, user_id).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(user_id, error = %err, "load device list failed (treated as policy violation, allowed through)");
+            return (false, Vec::new());
+        },
+    };
+
+    // 2. 找当前 (IP, UA) 行，未命中登记新行。登记与判定解耦：建行失败不拦截
+    //    判定（Java 在此处失败会让登录 500，镜像原则取最近合理行为——照常
+    //    判定与放行，只丢一行设备登记）。
+    let current_row: Option<i64> = match device_list.iter().find(|device| {
+        device.ipv4.as_deref() == Some(ip_str.as_str()) && device.device_id == user_agent
+    }) {
+        Some(device) => Some(device.id),
+        None => match insert_new_device(db, user_id, &ip_str, user_agent).await {
+            Ok(id) => Some(id),
+            Err(err) => {
+                tracing::warn!(user_id, error = %err, "register device failed (login allowed through)");
+                None
+            },
+        },
+    };
+
+    // 3. 策略判定（SKIP 分支：直接通过、空 accessPaths）
+    let (accessible, access_paths) = if skip {
+        (true, Vec::new())
+    } else {
+        judge_device_access(&device_list, Some(&ip_str), user_agent, access_policy)
+    };
+
+    // 4. 策略通过才刷新最近登录时间（SKIP 分支照常刷，e2e 依赖）
+    if accessible
+        && let Some(row_id) = current_row
+        && let Err(err) = update_device_login_time(db, row_id).await
+    {
+        tracing::warn!(user_id, device_row = row_id, error = %err, "refresh last_login_time failed (login allowed through)");
     }
 
-    // 首次登记：status 初始化为 0（正常）。
+    (accessible, access_paths)
+}
+
+/// 新登记一行设备（Java `SysUserDeviceDaoImpl.createNewDevice` + `addNewDevice`：
+/// status=UNKNOWN(0)、`last_login_time = NULL`，返回带 id 的行）。设备按
+/// (user_id, ipv4, device_id) 键控（Java `findDevice` 的两元组 + userId 过滤）；
+/// 已有行不再覆写 IP（修复前按 (user, UA) 建行并覆写 IP，管理员对 (IP, UA)
+/// 的封禁会被 IP 漂移静默失效）。审计字段 create/update 两组全设；creator /
+/// updater 记登录用户本人（Java 登录请求无 userId 头、落 NULL——Rust 刻意保留
+/// 审计信息，登记为差异）。
+async fn insert_new_device(
+    db: &sea_orm::DatabaseConnection,
+    user_id: i64,
+    ip_str: &str,
+    user_agent: &str,
+) -> Result<i64> {
+    let now = chrono::Utc::now().naive_utc();
     let am = models::system::sys_user_device::ActiveModel {
         version: Set(1),
         id: NotSet,
-        // 审计字段：新增时 create/update 两组全部设置
         create_time: Set(now),
         update_time: Set(Some(now)),
         creator_id: Set(Some(user_id)),
@@ -162,27 +345,31 @@ async fn record_device(
         del_flag: Set(false),
         user_id: Set(Some(user_id)),
         device_id: Set(user_agent.to_string()),
-        ipv4: Set(Some(ip.ip().to_string())),
-        status: Set(0),
-        last_login_time: Set(Some(now)),
+        ipv4: Set(Some(ip_str.to_string())),
+        status: Set(DEVICE_STATUS_UNKNOWN),
+        last_login_time: Set(None),
     };
-    // 并发首次登录同设备时，两次 check 都可能查不到（check-then-act
-    // 竞态）；数据库唯一约束冲突（Postgres SQLSTATE 23505）由后插者
-    // 触发，视为已登记成功，直接忽略。
-    match models::system::sys_user_device::Entity::insert(am)
+    let res = models::system::sys_user_device::Entity::insert(am)
+        .exec(db)
+        .await?;
+    Ok(res.last_insert_id)
+}
+
+/// 刷新设备行的最近登录时间（Java `SysUserDeviceDaoImpl.updateDeviceLoginTime`
+/// :83-92：`UPDATE … SET last_login_time = now WHERE id = ?`——只刷这一个字段，
+/// 不经过 updateFill（update_time / updater_id 不动、乐观锁 version 不递增），
+/// 也不覆写 IP / status。0 行命中（并发软删等）与 Java 一致视为无事发生）。
+async fn update_device_login_time(db: &sea_orm::DatabaseConnection, row_id: i64) -> Result<()> {
+    let am = models::system::sys_user_device::ActiveModel {
+        id: Set(row_id),
+        last_login_time: Set(Some(chrono::Utc::now().naive_utc())),
+        ..Default::default()
+    };
+    match models::system::sys_user_device::Entity::update(am)
         .exec(db)
         .await
     {
-        Ok(_) => Ok(()),
-        Err(DbErr::Exec(RuntimeErr::SqlxError(err)))
-            if matches!(
-                err.as_ref(),
-                sea_orm::sqlx::Error::Database(db_err)
-                    if db_err.code().as_deref() == Some("23505")
-            ) =>
-        {
-            Ok(())
-        },
+        Ok(_) | Err(DbErr::RecordNotFound(_)) => Ok(()),
         Err(err) => Err(err.into()),
     }
 }
@@ -311,30 +498,41 @@ fn role_code(role: _utils::types::SystemUserRole) -> String {
     .to_string()
 }
 
+/// 密码登录签发的完整结果：token 响应体之外还带策略判定结果
+/// （`device_accessible` / `accessPaths`），供外层按 Java 语义写登录日志
+/// （`is_error = !isDeviceAccessible`，AuthorizationServerConfiguration.java:84）。
+struct LoginOutcome {
+    resp: OauthLoginResponse,
+    device_accessible: bool,
+    access_paths: Vec<AccessPathVo>,
+}
+
 async fn oauth_password_login_inner(
     db: &DatabaseConnectionMap,
     item: models::system::sys_user::Model,
     password_raw: String,
     ip: SocketAddr,
     user_agent: &str,
-) -> Result<OauthLoginResponse> {
+) -> Result<LoginOutcome> {
     if !verify_password(password_raw, item.password.clone())? {
         return Err(DomainError::Business("Invalid username or password".into()).into());
     }
 
-    // 身份验证通过后，按用户的 access_policy 校验登录环境。
-    // Java `AuthorizationServerConfiguration.checkDeviceAccess`：策略不命中只
-    // 影响提示信息与审计日志，登录仍然成功 —— 对齐为「警告放行」而非拒绝。
+    // 身份验证通过后，按用户的 access_policy 判定登录环境并登记设备
+    // （Java `SysUserDeviceService.checkDeviceAccess` 的顺序：取设备列表 →
+    // 找/建当前 (IP, UA) 行 → 跑策略 → 通过才刷 last_login_time）。
+    // 策略不命中只影响提示信息与审计日志，登录仍然成功——对齐 Java
+    // `AuthorizationServerConfiguration` 的「警告放行」。
     let policy: Vec<_> = item.access_policy.clone().map(|a| a.0).unwrap_or_default();
-    let device_accessible = match check_access_policy(db, item.id, &policy, ip, user_agent).await {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(user_id = item.id, error = %e, "access policy violation (allowed through, Java-compatible)");
-            false
-        },
-    };
+    let (device_accessible, access_paths) =
+        register_device_and_check_policy(db, item.id, ip, user_agent, &policy).await;
 
-    issue_token(db, &item, device_accessible).await
+    let resp = issue_token(db, &item, device_accessible).await?;
+    Ok(LoginOutcome {
+        resp,
+        device_accessible,
+        access_paths,
+    })
 }
 
 /// 匿名（client_credentials）身份 VO：id=0 + VISITOR 角色。
@@ -574,12 +772,19 @@ fn record_login_failure_local(ip: SocketAddr) {
 /// 写登录审计日志（成功/失败统一入口）。失败路径（限流命中、用户不存在、
 /// QQ 未注册、密码错误）同样落库保证审计完整；user_id 未知时记 None。
 /// 审计写入失败不影响登录主流程（调用方按需忽略/透传）。
+///
+/// `is_error` 的语义对齐 Java `AuthorizationServerConfiguration.java:84`
+/// （`addNewLog(userId, "LOGIN", !isDeviceAccessible, …)`）：**登录成功但设备
+/// 策略未命中也记 `is_error = true`**（管理端语义是「登录环境异常」而非
+/// 「密码错误」）。失败尝试（密码错误 / 限流 / 用户不存在）是 Rust 超出 Java
+/// 的审计加固，恒 `is_error = true`、`accessPaths = []`（Java 对这些根本不落日志）。
 async fn record_login_log(
     db: &DatabaseConnectionMap,
     user_id: Option<i64>,
     ip: SocketAddr,
     user_agent: &str,
     is_error: bool,
+    access_paths: &[AccessPathVo],
 ) -> Result<()> {
     models::system::sys_action_log::ActiveModel {
         version: Set(1),
@@ -598,11 +803,11 @@ async fn record_login_log(
         action: Set(SystemActionLogAction::Login.to_value()),
         is_error: Set(is_error),
         // Java 登录日志的 extraData 形态：`{"accessPaths":[{policy, passed}]}`
-        //（AccessPathVo 的两个字段，SysUserDeviceService.java:113-120 追加策略
-        // 判定、AuthorizationServerConfiguration.java:81-84 写入）。本仓库未
-        // 实装设备风控策略链，恒为空列表；extraData 本身可容纳任意 JSON 对象
-        //（Java `Map<String, Object>`，缺省 `{}`）。
-        extra_data: Set(Some(serde_json::json!({"accessPaths": []}))),
+        //（AccessPathVo 的两个字段，SysUserDeviceService.java:113-120 按判定
+        // 顺序追加、AuthorizationServerConfiguration.java:81-84 写入；AND 型
+        // 策略失败即截断，条目停在截断处）。失败尝试没有判定结果，恒空列表；
+        // extraData 本身可容纳任意 JSON 对象（Java `Map<String, Object>`）。
+        extra_data: Set(Some(serde_json::json!({ "accessPaths": access_paths }))),
     }
     .insert(&db.pg_conn)
     .await
@@ -620,7 +825,7 @@ pub async fn oauth_password_login(
     // 限流检查在用户名查询之前：避免攻击者用无效用户名做无代价探测。
     if let Err(e) = check_login_rate_limit(db, ip).await {
         // 限流命中同样写失败审计日志（user_id 未知，记 None）
-        let _ = record_login_log(db, None, ip, &user_agent, true).await;
+        let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
         return Err(e);
     }
 
@@ -635,24 +840,36 @@ pub async fn oauth_password_login(
         // 避免用户名枚举与无代价探测。
         record_login_failure(db, ip).await;
         // 用户不存在同样写失败审计日志（user_id 未知，记 None）
-        let _ = record_login_log(db, None, ip, &user_agent, true).await;
+        let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
         return Err(DomainError::Business("Invalid username or password".into()).into());
     };
     let user_id = item.id;
 
     let ret = oauth_password_login_inner(db, item, password_raw, ip, &user_agent).await;
 
-    if ret.is_err() {
-        record_login_failure(db, ip).await;
-    } else {
-        // 登录成功：登记设备（幂等 upsert）
-        let _ = record_device(db, user_id, ip, &user_agent).await;
+    match &ret {
+        Ok(outcome) => {
+            // 登录成功：is_error = !isDeviceAccessible（Java
+            // AuthorizationServerConfiguration.java:84），accessPaths 填逐策略结果。
+            record_login_log(
+                db,
+                Some(user_id),
+                ip,
+                &user_agent,
+                !outcome.device_accessible,
+                &outcome.access_paths,
+            )
+            .await?;
+        },
+        Err(_) => {
+            // 密码错误 / 内部故障：Rust 审计加固（Java 不落日志），恒
+            // is_error = true、accessPaths = []。
+            record_login_failure(db, ip).await;
+            record_login_log(db, Some(user_id), ip, &user_agent, true, &[]).await?;
+        },
     }
 
-    // 成功/失败（密码错误）统一写审计日志
-    record_login_log(db, Some(user_id), ip, &user_agent, ret.is_err()).await?;
-
-    ret
+    ret.map(|outcome| outcome.resp)
 }
 
 // ── OAuth 客户端鉴权（`/oauth/token` 的调用方凭据）────────────────────────
@@ -1003,14 +1220,11 @@ pub async fn oauth_refresh(
     // `checkDeviceAccess`（token enhancer 对所有签发路径生效）—— 策略违规
     // 只影响审计日志与提示信息，登录/刷新仍然成功（「警告放行」）。
     // 无策略用户（空 policy）天然放行；SKIP_ACCESS_POLICY=true 时跳过。
+    // refresh 路径维持现状：只做只读判定（影响 message），不写设备行、
+    // 不写日志——Java refresh 是否也走 token enhancer 待线上双端动态确认。
     let policy: Vec<_> = user.access_policy.clone().map(|a| a.0).unwrap_or_default();
-    let device_accessible = match check_access_policy(db, user.id, &policy, ip, &user_agent).await {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(user_id = user.id, error = %e, "access policy violation (allowed through, Java-compatible)");
-            false
-        },
-    };
+    let (device_accessible, _access_paths) =
+        judge_access_policy(db, user.id, &policy, ip, &user_agent).await;
 
     // 降级策略（与 oauth_parse_token 一致，补齐与密码登录 issue_token 的
     // 对齐，M1）：
@@ -1391,5 +1605,264 @@ mod role_code_tests {
             warned.message.as_deref(),
             Some("账户登录设备或IP存在波动，请注意账号安全")
         );
+    }
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+    use _database::models::system::sys_user_device as device_model;
+    // 反序列化策略 code 走 serde 的 trait 方法，需要把 trait 引入作用域。
+    use serde::Deserialize as _;
+
+    /// 构造一行设备（id / status / ipv4 / device_id / last_login_time 可定制，
+    /// 其余字段与判定无关）。
+    fn device(id: i64, status: i32, ipv4: &str, device_id: &str) -> device_model::Model {
+        device_model::Model {
+            version: 1,
+            id,
+            create_time: chrono::Utc::now().naive_utc(),
+            update_time: None,
+            creator_id: None,
+            updater_id: None,
+            del_flag: false,
+            user_id: Some(42),
+            device_id: device_id.into(),
+            ipv4: Some(ipv4.into()),
+            status,
+            last_login_time: None,
+        }
+    }
+
+    fn policies(codes: &[&str]) -> Vec<AccessPolicyItemEnum> {
+        codes
+            .iter()
+            .map(|code| {
+                AccessPolicyItemEnum::deserialize(serde_json::Value::String((*code).into()))
+                    .expect("policy code")
+            })
+            .collect()
+    }
+
+    /// 判定测试用的第三个状态别名（生产代码在设备登记时才用到 0）。
+    const DEVICE_STATUS_UNKNOWN: i32 = 0;
+    const IP_A: &str = "203.0.113.10";
+    const IP_B: &str = "203.0.113.20";
+    const UA_X: &str = "ua-x";
+    const UA_Y: &str = "ua-y";
+
+    /// 无策略（或只有未实现的策略）→ 通过；空列表是 Java `CollUtil.isEmpty` 的
+    /// 提前返回。
+    #[test]
+    fn empty_or_unimplemented_policy_list_passes() {
+        let (accessible, paths) = judge_device_access(&[], Some(IP_A), UA_X, &[]);
+        assert!(accessible);
+        assert!(paths.is_empty(), "empty policy list appends no accessPaths");
+        // 只有未实现的地区策略：跳过全部判定后按放行处理，且不产出条目
+        //（对齐 Java 对无 tester 策略的跳过）
+        let (accessible, paths) = judge_device_access(
+            &[],
+            Some(IP_A),
+            UA_X,
+            &policies(&["ip:same_last_region", "ip:pass_allow_region"]),
+        );
+        assert!(accessible);
+        assert!(paths.is_empty());
+    }
+
+    /// A1：`block_disallow_*` 只拦 BLOCKED(2)。VALID(1)（管理端「允许」）与
+    /// UNKNOWN(0)（默认登记态）都不命中——修复前 `status != 0` 把三态全部
+    /// 当禁用，给管理员标「允许」的用户误弹警告。
+    #[test]
+    fn block_disallow_only_hits_blocked_rows() {
+        for status in [DEVICE_STATUS_UNKNOWN, DEVICE_STATUS_VALID] {
+            let list = vec![device(1, status, IP_A, UA_X)];
+            let (accessible, _) = judge_device_access(
+                &list,
+                Some(IP_A),
+                UA_X,
+                &policies(&["ip:block_disallow_ip", "dev:block_disallow_device"]),
+            );
+            assert!(accessible, "status={status} must not hit the block set");
+        }
+        // BLOCKED 行命中：IP 与设备两条 AND 策略分别判负，且失败截断。
+        let blocked_ip = vec![device(1, DEVICE_STATUS_BLOCKED, IP_A, UA_X)];
+        let (accessible, paths) = judge_device_access(
+            &blocked_ip,
+            Some(IP_A),
+            UA_Y,
+            &policies(&["ip:block_disallow_ip"]),
+        );
+        assert!(!accessible);
+        assert_eq!(
+            paths,
+            vec![AccessPathVo {
+                policy: "ip:block_disallow_ip".into(),
+                passed: false,
+            }],
+            "AND 失败的条目仍追加（Java :113-120），passed=false"
+        );
+        let (accessible, _) = judge_device_access(
+            &blocked_ip,
+            Some(IP_B),
+            UA_X,
+            &policies(&["dev:block_disallow_device"]),
+        );
+        assert!(!accessible);
+    }
+
+    /// A3：`pass_allow_*` 对全部 VALID 行的白名单集判定；UNVALID 行不提供白名单。
+    #[test]
+    fn pass_allow_uses_valid_rows_as_whitelist() {
+        let list = vec![
+            device(1, DEVICE_STATUS_VALID, IP_A, UA_X),
+            device(2, DEVICE_STATUS_UNKNOWN, IP_B, UA_Y),
+        ];
+        let _ = &list;
+        let (accessible, paths) = judge_device_access(
+            &list,
+            Some(IP_A),
+            UA_X,
+            &policies(&["ip:pass_allow_ip", "dev:pass_allow_device"]),
+        );
+        assert!(accessible);
+        // 通过的条目也逐策略追加，passed=true（Java :113-120）
+        assert_eq!(
+            paths,
+            vec![
+                AccessPathVo {
+                    policy: "ip:pass_allow_ip".into(),
+                    passed: true,
+                },
+                AccessPathVo {
+                    policy: "dev:pass_allow_device".into(),
+                    passed: true,
+                },
+            ]
+        );
+        let (accessible, _) =
+            judge_device_access(&list, Some(IP_B), UA_X, &policies(&["ip:pass_allow_ip"]));
+        assert!(!accessible);
+        let (accessible, _) = judge_device_access(
+            &list,
+            Some(IP_A),
+            UA_Y,
+            &policies(&["dev:pass_allow_device"]),
+        );
+        assert!(!accessible);
+    }
+
+    /// A2：OR 组任一通过即通过——换了 IP 但同设备（或反之）都不再误告警。
+    #[test]
+    fn or_group_passes_when_any_policy_passes() {
+        let list = vec![device(1, DEVICE_STATUS_UNKNOWN, IP_A, UA_X)];
+        let list = {
+            let mut l = list;
+            l[0].last_login_time = Some(chrono::Utc::now().naive_utc());
+            l
+        };
+        // 换 IP、同设备：ip 策略 false，dev 策略 true → OR 通过
+        let (accessible, paths) = judge_device_access(
+            &list,
+            Some(IP_B),
+            UA_X,
+            &policies(&["ip:same_last_ip", "dev:same_last_device"]),
+        );
+        assert!(accessible);
+        assert_eq!(
+            paths,
+            vec![
+                AccessPathVo {
+                    policy: "ip:same_last_ip".into(),
+                    passed: false,
+                },
+                AccessPathVo {
+                    policy: "dev:same_last_device".into(),
+                    passed: true,
+                },
+            ]
+        );
+        // 同 IP、换设备：同理通过
+        let (accessible, _) = judge_device_access(
+            &list,
+            Some(IP_A),
+            UA_Y,
+            &policies(&["ip:same_last_ip", "dev:same_last_device"]),
+        );
+        assert!(accessible);
+        // 两者都换 → OR 全 false → 不通过
+        let (accessible, _) = judge_device_access(
+            &list,
+            Some(IP_B),
+            UA_Y,
+            &policies(&["ip:same_last_ip", "dev:same_last_device"]),
+        );
+        assert!(!accessible);
+    }
+
+    /// A2：AND 失败即截断；折叠是 Java 的顺序敏感单变量——
+    /// `[AND 通过, OR 失败]` 折出 `true | false = true`（照抄 Java）。
+    #[test]
+    fn and_truncates_and_fold_follows_java_order() {
+        let list = vec![
+            device(1, DEVICE_STATUS_BLOCKED, IP_A, UA_X),
+            device(2, DEVICE_STATUS_VALID, IP_B, UA_Y),
+        ];
+        // AND 失败：即使后面还有 OR 也不再判定（截断），条目停在截断处
+        let (accessible, paths) = judge_device_access(
+            &list,
+            Some(IP_A),
+            UA_Y,
+            &policies(&["ip:block_disallow_ip", "dev:pass_allow_device"]),
+        );
+        assert!(!accessible);
+        assert_eq!(
+            paths,
+            vec![AccessPathVo {
+                policy: "ip:block_disallow_ip".into(),
+                passed: false,
+            }],
+            "截断后后续策略不产出条目（对齐 Java :123-125 提前返回）"
+        );
+        // AND 通过 + OR 失败（AND 在前）：Java 折出 true
+        let (accessible, _) = judge_device_access(
+            &list,
+            Some(IP_B),
+            UA_X,
+            &policies(&["ip:block_disallow_ip", "dev:pass_allow_device"]),
+        );
+        assert!(accessible);
+        // OR 失败 + AND 通过（OR 在前）：false & true = false
+        let (accessible, _) = judge_device_access(
+            &list,
+            Some(IP_B),
+            UA_X,
+            &policies(&["dev:pass_allow_device", "ip:block_disallow_ip"]),
+        );
+        assert!(!accessible);
+    }
+
+    /// `lastLoginDevice` 的选取：last_login_time 最大者；并列取 id 较小者；
+    /// last_login_time 为 NULL 的行不参与（Java tester 的 filter）。
+    #[test]
+    fn last_login_device_prefers_latest_time_then_smallest_id() {
+        let now = chrono::Utc::now().naive_utc();
+        let mut list = vec![
+            device(3, 0, IP_A, UA_X),
+            device(1, 0, IP_B, UA_Y),
+            device(2, 0, IP_A, UA_Y),
+        ];
+        list[0].last_login_time = Some(now);
+        list[1].last_login_time = Some(now - chrono::Duration::hours(1));
+        // id=3 的时间最大 → 命中 IP_A
+        assert_eq!(last_login_device(&list).map(|d| d.id), Some(3));
+        // 并列时间：id 较小者胜出
+        list[2].last_login_time = Some(now);
+        assert_eq!(last_login_device(&list).map(|d| d.id), Some(2));
+        // 全部 NULL → None（same_last 类策略放行）
+        for d in &mut list {
+            d.last_login_time = None;
+        }
+        assert!(last_login_device(&list).is_none());
     }
 }

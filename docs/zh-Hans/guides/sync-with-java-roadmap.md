@@ -702,7 +702,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
   `updateTime-`**（Java `SysUserDao.searchPage` 的 SortConfig 注册了 id /
   nickname / createTime / updateTime 四组；此前 Rust 反序列化 400）。
 
-## 2026-12-09 第二波修复（配置陷阱 / 标签域 / 积分算法 / 点位与物品 / 资源上传）
+## 2026-12-09 第二波修复（配置陷阱 / 标签域 / 积分算法 / 点位与物品 / 资源上传 / 登录访问策略）
 
 对照第二轮评测（2026-12-08）逐项核实 Java 冻结仓源码后的修复，以及 Java 自身行为
 有误或 Rust 另有加固时的登记。tag 域在 Java 侧不存在，它的一致性基准是相邻域
@@ -936,12 +936,51 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   `new Page<>(null, null)` 拆箱 NPE（HTTP 500）；Rust 不复刻该崩溃，同样回落
   第 1 页 10 条。
 
+### 登录访问策略
+
+对照 `SysUserDeviceService.checkDeviceAccess` 与 `AccessPolicyTester` 逐行走查后的
+修正。`sys_user_device` 的列不变，改的是写进去的值。
+
+- **设备行以 `(user_id, ipv4, device_id)` 键控**：每对 `(IP, UA)` 一行（Java
+  行为）。已存在的行不再用新 IP 覆写；新行 `status = 0`、`last_login_time` 为
+  null。行已存在时，登录只写 `last_login_time`。管理端设备面板因此会比以前多出
+  卡片；旧数据（按 user + UA 建、IP 被反复覆写的行）就是普通历史行，无需迁移。
+- **`status` 是 Java 的三态**：0 未知 / 1 有效（只有 `pass_allow_*` 把它算作白名单
+  命中）/ 2 禁用（`block_disallow_*` 唯一的拦截对象）。此前 Rust 把所有非零状态都
+  当禁用，`pass_allow_*` 则完全没生效。
+- **聚合按 Java 的单变量顺序折叠**：OR 型 `previous | passed`、AND 型
+  `previous & passed`，AND 失败立即返回。这是 Java 原样的顺序敏感语义（AND 通过后
+  再来一个 OR 失败仍折出 true），不做「重新解释」。`accessPaths` 记录每条已判定的
+  策略 `{policy, passed}`，在第一个失败的 AND 策略处截断。
+- **空策略列表直接放行**（Java `CollUtil.isEmpty` 提前返回）。
+- **`lastLoginDevice`** 取 `last_login_time` 非空且最新的行；并列取 id 较小者
+  （Java 按 id 升序 + 稳定排序）。
+- **登录审计**：`is_error` 的含义是「设备策略未通过」，不是「密码错误」；
+  `extraData.accessPaths` 带逐策略结果。密码错误 / 限流 / 用户不存在的失败登录仍
+  写一行 `is_error = true` 的 LOGIN 日志——这是 Rust 的审计加固，Java 没有。
+- **改密**（`checkPasswordParamEmpty`）：`password` / `oldPassword` 为 null、
+  空串或缺省 → 业务错误「密码不允许为空」，在权限校验之后、弱密码策略之前判定。
+  管理员重置通道同样先判空再查用户。注册（`/system/user/register/qq`）忽略请求里
+  的 `accessPolicy` / `logo` / `remark`，`remark` 落 NULL，`creatorId` /
+  `updaterId` 记操作者，对齐 Java `registerQQ`。
+- **登记差异**：三个地区策略（`ip:same_last_region` / `ip:pass_allow_region` /
+  `ip:block_disallow_region`）未实现、继续放行（需要 ip2region 库与 MD5 地区
+  hash）；User-Agent 没有 Java 的 500 字符截断；IPv6 源地址原样入库（Java 校验
+  点分四段、否则记 `N/A`）；设备行登记失败不拦截登录（记 warn）；未知用户的审计行
+  `creator_id = 0`。
+- **refresh**：Rust 只做策略判定（影响响应 `message`），不登记设备行、不写 LOGIN
+  审计行。Java 的 refresh 是否也走 token enhancer 离线无法定谳（本地没有
+  spring-security-oauth2 的 jar）。`refresh_only_judges_without_registering` 锁定
+  当前行为；线上若确认 Java 也写，该测试随实现一起改。
+- 新增 `login_policy_db` 套件（真库，12 个用例）覆盖策略链、三态 status、
+  `(IP, UA)` 键控、审计 `accessPaths`、refresh 只判定与空密码文案。
+
 ### 运行与测试
 
-- **CI `DB integration` job 现在跑十个二进制**（一次调用、按字母序、同一个库）：
-  `api_db`、`marker_create_validation`、`oauth_client_db`、`redis_cache_db`、
-  `score_parity_test`、`system_contract_db`、`tag_domain`、`user_db`、
-  `write_integrity_db`、`write_validation`。
+- **CI `DB integration` job 现在跑十一个二进制**（一次调用、按字母序、同一个库）：
+  `api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
+  `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
+  `user_db`、`write_integrity_db`、`write_validation`。
 - **同库顺序运行时的两条规则**：① 以自增 id 播种前先把序列对齐到 `max(id) + 1`
   ——`api_db` 用显式 id 播种 `sys_user` / `marker` 且不推进序列，紧随其后的自增
   插入会撞主键（`write_validation` 与 `marker_create_validation` 都这样做）；
@@ -950,7 +989,8 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   状态和带 epoch 的结果缓存，同库连跑第二轮可能假失败（CI 每次都是全新库，不受
   影响）。
 - 各测试目标的用途见 `tests/rust/Cargo.toml` 里每个 `[[test]]` 的注释；新增的
-  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要数据库。
+  `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要数据库，
+  `login_policy_db` 是真库套件（`res_db` 因需要 MinIO 不进程 CI）。
 
 ## 跟进事项
 
@@ -960,4 +1000,6 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 
 2026-12-09 第二波留下的待办：线上确认 Java 网关（Nacos）对 `/api/res/**` 的
 角色组；确认测试服务器 Java 容器的 `TZ`；`transformer=Unity` 富文本转换；图片
-bucket 可配置化；登录访问策略（单独 PR）。
+bucket 可配置化；Java 的 refresh 是否也登记设备行并写 LOGIN 日志（离线无法
+定谳）；三个地区策略（`ip:same_last_region` / `ip:pass_allow_region` /
+`ip:block_disallow_region`）当前仍放行。
