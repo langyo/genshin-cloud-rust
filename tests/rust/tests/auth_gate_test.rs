@@ -13,6 +13,9 @@
 //!   这些路由只挂 `ExtractAuthInfo`，VISITOR 拿到的是 200。
 //! - MAP_MANAGER 访问公告增删改（线上 Nacos 配置放行 MAP_MANAGER，修复前是
 //!   `ExtractAdmin` → 403 空体，前端会直接登出）现在能进入业务校验。
+//! - `/api/res/**`（Java 网关 MAP_PUNCTUATE 组，不分方法）：MAP_MANAGER 通过
+//!   门槛进入 handler（MinIO 未配置的业务文案即到达证据），VISITOR 与
+//!   MAP_USER 空体 403 —— 修复前 `GET /api/res/get` 只挂 `ExtractAuthInfo`。
 //! - MAP_USER 是 MAP_USER 组的正向对照（门槛放行到 handler）。
 //!
 //! The only database involved is the auth middleware's `sys_user` lookup: the
@@ -75,17 +78,17 @@ fn user_row(
 /// protected `/system` subtree each mount one) and once at the handler's role
 /// extractor — so each named-token request consumes two identical rows.
 /// Anonymous tokens (sub=0) never reach the database. The single test below
-/// issues exactly: manager ×1 request, visitor ×9, mapuser ×2 (in this order).
+/// issues exactly: manager ×2, visitor ×10, mapuser ×3 requests (in this order).
 fn global_auth_db() -> _router::routes::SharedDb {
     use _utils::types::SystemUserRole as Role;
     let mut queue: Vec<Vec<_database::models::system::sys_user::Model>> = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..4 {
         queue.push(vec![user_row(329, Role::MapManager)]);
     }
-    for _ in 0..18 {
+    for _ in 0..20 {
         queue.push(vec![user_row(5, Role::Visitor)]);
     }
-    for _ in 0..4 {
+    for _ in 0..6 {
         queue.push(vec![user_row(4, Role::MapUser)]);
     }
     let database =
@@ -209,6 +212,23 @@ async fn visitor_gates_and_notice_manager_gate_follow_the_java_matrix() {
     assert_eq!(wire["errorStatus"], 500, "{wire}");
     assert_eq!(wire["message"], "公告频道不能为空", "{wire}");
 
+    // ── /api/res/** 角色门槛（Java 网关 MAP_PUNCTUATE 组，不分方法）────────
+    // MAP_MANAGER（角色 1 ≤ 3）通过门槛进入 handler：MinIO 未配置的业务文案
+    // 说明请求已经到达业务层（修复前该端点只挂 ExtractAuthInfo，任何已认证
+    // 角色都能读取；这是把 Java 矩阵补齐到 res 读路径）。
+    let (status, _, body) = call(
+        router_with(handler_db()).await,
+        Method::GET,
+        "/api/res/get?filePath=2026-01-01/a.png",
+        &manager,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "manager passes the res gate");
+    let wire: serde_json::Value = serde_json::from_slice(&body).expect("JSON envelope");
+    assert_eq!(wire["error"], true, "{wire}");
+    assert_eq!(wire["message"], "存储空间不存在，无法读取文件", "{wire}");
+
     // ── 访客门槛：VISITOR 账号访问 MAP_USER 组路径一律空体 403 ─────────────
     for scenario in [
         (Method::GET, "/system/role/list", None),
@@ -224,6 +244,8 @@ async fn visitor_gates_and_notice_manager_gate_follow_the_java_matrix() {
         (Method::GET, "/system/archive/history/0", None),
         (Method::GET, "/system/archive/all_history", None),
         (Method::DELETE, "/system/archive/slot/0", None),
+        // res 读路径同样挡访客（Java `/api/res/**` ∈ MAP_PUNCTUATE 组）。
+        (Method::GET, "/api/res/get?filePath=2026-01-01/a.png", None),
     ] {
         let (method, uri, body) = scenario;
         let (status, headers, body) = call(
@@ -260,6 +282,17 @@ async fn visitor_gates_and_notice_manager_gate_follow_the_java_matrix() {
             &format!("anonymous {method} {uri}"),
         );
     }
+
+    // ── MAP_USER 反向对照：res 读路径对 MAP_USER（角色 4 > 3）空体 403 ────
+    let (status, headers, body) = call(
+        router_with(handler_db()).await,
+        Method::GET,
+        "/api/res/get?filePath=2026-01-01/a.png",
+        &mapuser,
+        None,
+    )
+    .await;
+    assert_empty_403(status, &headers, &body, "mapuser res/get");
 
     // ── MAP_USER 正向对照：门槛放行到 handler ─────────────────────────────
     let (status, _, body) = call(
