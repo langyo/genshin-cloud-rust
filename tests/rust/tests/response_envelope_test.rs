@@ -1879,7 +1879,7 @@ async fn item_type_list_and_all_match_java_vo_without_icon_tag() {
     let resp = item_type::do_get_list(
         &db,
         auth(7, SystemUserRole::MapManager),
-        true,
+        1,
         ItemTypeListRequest {
             type_id_list: Some(vec![-1]),
             page: Pagination {

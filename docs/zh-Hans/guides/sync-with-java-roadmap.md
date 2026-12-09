@@ -906,8 +906,9 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 - **`size < 0`**：Java 不拼 LIMIT（全量）并跳过 count（`total` 恒为 0）。Rust 的
   **刻意偏离**：全量最多取 `MAX_PAGE_SIZE = 10_000` 行（`/api/history/get/list`
   这类几十万行的表，无防护的负数 size 会把进程内存打爆），`total` 始终是真实
-  总数；`size < 0` 且 `current > 1` 时仍以 10000 行为页长计算偏移（Java 此时
-  完全不分页）。响应里的 `size` 原样回显请求值（Java `PageListVo.size =
+  总数。负数 size 就是「全量不分页」，`current` 也不参与偏移——Java 在该分支
+  根本不拼分页 SQL，若按 `(current-1)*10000` 计算会静默跳过若干万行甚至返回
+  空页。响应里的 `size` 原样回显请求值（Java `PageListVo.size =
   Page.getSize()`）；公告列表例外，`size` 是当前页的记录数。
 - **超过 `MAX_PAGE_SIZE` 的正数**：按 10000 行取（Java 无上限——登记偏离）。
 - **分类列表的 `typeIdList`**（对齐 `IconTypeService.listIconType` /
@@ -916,7 +917,10 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   `[-1, 5]` 同时返回根分类与 5 的子级（此前滤掉非正数后只剩 5 的子级）；
   `item_type` `self = 0` 传 `[-1]` 是空页（此前跳过过滤返回全表）。空数组返回
   空页且不发查询（Java 拼出 `IN ()` 的非法 SQL → 500，不复刻）。`item_type`
-  `self = 1` 保留自指顶层扩展（PR #104）。`tag_type` 列表与之同口径。
+  `self = 1` 保留自指顶层扩展（PR #104）。`self` 其他取值（只认 0 / 1）在
+  Java 两个分支都不进，返回 `new Page<>()` 的空页（`total` 0、`size` 10）；
+  `self = 0` 且列表为 null / 空时同样回 `size` 10（不是请求值）。
+  `tag_type` 列表与之同口径。
 - **排序键**（对齐 `PgsqlUtils.toSortConfigurations`）：`sort` 按 Java
   `List<String>` 解析——数字 / 布尔标量强转为文本、null 元素跳过；未注册的键、
   不带 `+` / `-` 后缀的键一律忽略（此前 `userList` / `actionLog` / `history` /

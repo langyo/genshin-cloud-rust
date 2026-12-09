@@ -18,10 +18,12 @@ pub mod jackson {
 
     use crate::types::HiddenFlag;
 
-    /// 文本 → i64：空串 / `null`（大小写不敏感）→ None；否则按十进制整数解析。
+    /// 文本 → i64：空串 / 小写 `null` → None；否则按十进制整数解析。
+    /// `null` 必须全小写：Jackson `_hasTextualNull` 是 `"null".equals(value)`，
+    /// `"NULL"` 走数字解析失败 → 400（不能宽松成大小写不敏感）。
     fn text_to_i64(text: &str) -> Result<Option<i64>, String> {
         let text = text.trim();
-        if text.is_empty() || text.eq_ignore_ascii_case("null") {
+        if text.is_empty() || text == "null" {
             return Ok(None);
         }
         text.parse::<i64>().map(Some).map_err(|_| text.to_string())
@@ -98,7 +100,7 @@ pub mod jackson {
                 .ok_or_else(|| n.to_string()),
             Value::String(s) => {
                 let text = s.trim();
-                if text.is_empty() || text.eq_ignore_ascii_case("null") {
+                if text.is_empty() || text == "null" {
                     Ok(None)
                 } else {
                     text.parse::<f64>()
@@ -692,7 +694,7 @@ mod tests {
         assert_eq!(p.ids, Some(vec![5, 6, 7]));
 
         let p = probe(serde_json::json!({
-            "optI64": "", "i64Zero": "null", "optI32": "NULL", "optF64": "",
+            "optI64": "", "i64Zero": "null", "optI32": "null", "optF64": "",
             "optFlag": "", "ids": [null], "flag": "3",
         }));
         assert_eq!(p.opt_i64, None);
@@ -702,6 +704,15 @@ mod tests {
         assert_eq!(p.opt_flag, None);
         assert_eq!(p.ids, Some(vec![]));
         assert_eq!(p.flag, HiddenFlag::Suprise);
+
+        // 只有全小写 "null" 是文本 null（Jackson `_hasTextualNull` 的大小写
+        // 敏感性）：其它拼写走数字解析 → 反序列化失败（Spring 400）。
+        for spelling in [r#""NULL""#, r#""Null""#, r#""nUlL""#] {
+            assert!(
+                serde_json::from_value::<Probe>(serde_json::json!({ "optI32": spelling })).is_err(),
+                "{spelling} must be rejected like Jackson"
+            );
+        }
 
         // 枚举名与整数同样可用；未知枚举名 / 越界等级保持失败
         let p = probe(serde_json::json!({"optFlag": "Hidden", "flag": 1}));

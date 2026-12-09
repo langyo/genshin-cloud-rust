@@ -222,6 +222,9 @@ impl Pagination {
     ///   NPE（HTTP 500）—— Rust 不复刻该崩溃，同样回落 10；
     /// - `size < 0`：不分页（全量），这里最多取 [`MAX_PAGE_SIZE`] 行（登记
     ///   偏离；Java 还会跳过 count 使 `total` 恒为 0，Rust 始终返回真实总数）；
+    ///   偏移也固定为 0——Java 在 `size < 0` 且无 `maxLimit` 时根本不拼分页
+    ///   SQL，`current` 不参与，若这里按 `(current-1)*limit` 计算会跳过前几万行
+    ///   甚至返回空页，与「全量」矛盾；
     /// - `size == 0`：空页（`LIMIT 0`，同 MyBatis-Plus）；
     /// - `current <= 1`：offset 0（Java `IPage.offset()`）；
     /// - 正数超过 [`MAX_PAGE_SIZE`] 夹紧（登记偏离；Java 无上限）。
@@ -234,8 +237,9 @@ impl Pagination {
         };
         // Java `IPage.offset()`：`current <= 1` 直接 0；否则 `(current-1)*size`
         // （长整型溢出后 Math.max 兜回 0 —— Rust 用饱和乘法 + bigint 夹紧）。
+        // 负数 size 走「不分页」分支，偏移恒 0（见上）。
         let current = self.current.unwrap_or(0);
-        let offset = if current <= 1 {
+        let offset = if size < 0 || current <= 1 {
             0
         } else {
             ((current - 1) as u64)
@@ -495,6 +499,21 @@ mod tests {
         assert_eq!(win.size, -1);
     }
 
+    /// 负数 size 就是「不分页」：`current` 不参与偏移。Java 在
+    /// `size < 0` 且无 `maxLimit` 时根本不拼分页 SQL；若这里按
+    /// `(current-1)*limit` 计算，`current = 3` 会跳过两万行、返回空页。
+    #[test]
+    fn resolve_negative_size_ignores_current_for_the_offset() {
+        for current in [0, 1, 3, i64::MAX] {
+            let win = page(Some(current), Some(-1)).resolve();
+            assert_eq!(
+                win.offset, 0,
+                "current {current} must not offset a full fetch"
+            );
+            assert_eq!(win.limit, MAX_PAGE_SIZE);
+        }
+    }
+
     /// `size == 0` = 空页（MyBatis-Plus `LIMIT 0`）。
     #[test]
     fn resolve_zero_size_is_an_empty_page() {
@@ -546,17 +565,24 @@ mod tests {
         assert_eq!(p.size, Some(-1));
         let p: Pagination = serde_json::from_str(r#"{"size":-5}"#).unwrap();
         assert_eq!(p.size, Some(-5));
-        // 缺省 / null / 空串 / "null" → None。
+        // 缺省 / null / 空串 / 小写 "null" → None。
         for body in [
             "{}",
             r#"{"current":null,"size":null}"#,
             r#"{"size":""}"#,
-            r#"{"size":"Null"}"#,
+            r#"{"size":"null"}"#,
         ] {
             let p: Pagination = serde_json::from_str(body)
                 .unwrap_or_else(|e| panic!("{body} must deserialize: {e}"));
             assert_eq!(p.current, None);
             assert_eq!(p.size, None);
+        }
+        // Jackson 的 `_hasTextualNull` 大小写敏感：其它拼写走数字解析 → 400。
+        for body in [r#"{"size":"Null"}"#, r#"{"size":"NULL"}"#] {
+            assert!(
+                serde_json::from_str::<Pagination>(body).is_err(),
+                "{body} must be rejected like Jackson"
+            );
         }
     }
 

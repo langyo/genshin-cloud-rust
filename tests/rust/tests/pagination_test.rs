@@ -479,7 +479,7 @@ async fn item_type_self_zero_filters_by_id_verbatim_including_minus_one() {
             .append_query_results([Vec::<item_type_model::Model>::new()])
             .append_query_results([Vec::<sys_user::Model>::new()]);
         let db = db_map(mock);
-        let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), false, payload)
+        let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), 0, payload)
             .await
             .expect("item type list");
         let w = serde_json::to_value(&resp).expect("serialize envelope");
@@ -505,7 +505,7 @@ async fn item_type_self_one_mixed_list_keeps_children() {
         .append_query_results([vec![item_type_row(1, -1), item_type_row(7, 5)]])
         .append_query_results([Vec::<sys_user::Model>::new()]);
     let db = db_map(mock);
-    let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), true, payload)
+    let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), 1, payload)
         .await
         .expect("item type list");
     let w = serde_json::to_value(&resp).expect("serialize envelope");
@@ -542,12 +542,32 @@ async fn item_type_self_zero_without_type_id_list_is_an_empty_page() {
     let payload: ItemTypeListRequest = serde_json::from_value(json!({})).expect("request");
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres);
     let db = db_map(mock);
-    let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), false, payload)
+    let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), 0, payload)
         .await
         .expect("empty page");
     let w = serde_json::to_value(&resp).expect("serialize envelope");
     assert_eq!(w["data"], json!({"total": 0, "size": 10, "record": []}));
     assert!(sql_log(db).is_empty(), "no query runs for the empty page");
+}
+
+/// `item_type` 的 `self` 只认 Java 的 0 / 1：其它值（如路径 `/get/list/2`）
+/// 在 Java 里两个分支都不进，`new Page<>()` 原样返回 total 0、size 10、空页。
+/// 修复前路由把 `self != 0` 一律当 1，会返回根分类的子级。
+#[tokio::test]
+async fn item_type_unknown_self_returns_the_java_empty_page() {
+    let payload: ItemTypeListRequest =
+        serde_json::from_value(json!({"typeIdList": [5]})).expect("request");
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres);
+    let db = db_map(mock);
+    let resp = item_type::do_get_list(&db, auth(7, SystemUserRole::MapManager), 2, payload)
+        .await
+        .expect("unknown self answers an empty page");
+    let w = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_eq!(w["data"], json!({"total": 0, "size": 10, "record": []}));
+    assert!(
+        sql_log(db).is_empty(),
+        "neither the self=0 nor the self=1 branch runs"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

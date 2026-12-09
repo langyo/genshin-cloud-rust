@@ -1158,9 +1158,11 @@ used to do its own arithmetic and clamp `size` to 200, which truncated the
 frontend's 500-row full sync requests.
 
 - **Field parsing** (Jackson `Long` alignment): `current` / `size` accept
-  integers and numeric strings (`"50"`, `"-1"`), an empty string or `"null"`
-  counts as absent, floats truncate (`1.5` → 1); every other shape (boolean,
-  array, object, non-numeric text, out-of-range numbers) answers a real 400.
+  integers and numeric strings (`"50"`, `"-1"`), an empty string or the
+  lowercase `"null"` counts as absent, floats truncate (`1.5` → 1); every
+  other shape (boolean, `"NULL"` / `"Null"` — Jackson's textual-null check
+  is case-sensitive — array, object, non-numeric text, out-of-range numbers)
+  answers a real 400.
   The page fields share the parser of the other integer request fields
   (`jackson::optional_i64`).
 - **Window rules** (MyBatis-Plus `Page` + `PaginationInnerInterceptor`
@@ -1172,8 +1174,9 @@ frontend's 500-row full sync requests.
   most `MAX_PAGE_SIZE = 10_000` rows (tables such as
   `/api/history/get/list` hold hundreds of thousands of rows, and an unguarded
   negative size would exhaust the process memory), and `total` is always the
-  real count; with `size < 0` and `current > 1` the offset is still computed
-  with a page length of 10,000 (Java does not paginate at all there). The
+  real count. A negative size means a full fetch, so `current` does not
+  offset it either (Java does not paginate there at all; computing
+  `(current-1)*10,000` would silently skip rows or return an empty page). The
   response `size` echoes the request (Java `PageListVo.size =
   Page.getSize()`); the notice list is the exception — its `size` is the number
   of records on the current page.
@@ -1188,8 +1191,11 @@ frontend's 500-row full sync requests.
   (the filter used to be skipped and the whole table returned). An empty array
   answers an empty page without running a query (Java builds the invalid SQL
   `IN ()` → 500; the crash is not replicated). `item_type` with `self = 1`
-  keeps the self-referencing-root extension (PR #104). The `tag_type` list
-  follows the same rule.
+  keeps the self-referencing-root extension (PR #104). An unknown `self`
+  (anything but 0 / 1) matches neither Java branch and answers the
+  `new Page<>()` empty page (`total` 0, `size` 10); the `self = 0` branch with
+  a null / empty list answers the same `size` 10, not the requested size. The
+  `tag_type` list follows the same rule.
 - **Sort keys** (`PgsqlUtils.toSortConfigurations` alignment): `sort` is
   parsed like Java `List<String>` — numbers and booleans coerce to text, null
   elements are skipped; unregistered keys and keys without a `+` / `-` suffix

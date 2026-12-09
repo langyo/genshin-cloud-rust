@@ -249,7 +249,7 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
-    self_flag: bool,
+    self_flag: i64,
     payload: ItemTypeListRequest,
 ) -> Result<CommonResponse<ItemTypeListResponse>> {
     let db = &db.pg_conn;
@@ -267,6 +267,20 @@ pub async fn do_get_list(
     //
     // 保留的登记偏离（PR #104 与前端对齐的树契约）：根类型的判定带
     // `parent_id = id`（自指顶层）扩展 —— 前端 typeManager 以 `[-1]` 取根。
+    // `self` 只认 Java 的 0 / 1 两个分支（`self.equals(0)` / `self.equals(1)`）；
+    // 其它值两个分支都不进，`new Page<>()` 原样返回：total 0、size 10、空页。
+    let self_is_children = match self_flag {
+        0 => false,
+        1 => true,
+        _ => {
+            return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
+                total: 0,
+                items: vec![],
+                // Java `new Page<>()` 的缺省 size 是 10，不是请求值。
+                size: 10,
+            })));
+        },
+    };
     let type_list = payload.type_id_list.clone().unwrap_or_default();
     // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
     // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
@@ -277,15 +291,17 @@ pub async fn do_get_list(
             .add(Expr::col(item_type_model::Column::ParentId).equals(item_type_model::Column::Id))
     };
     if type_list.is_empty() {
-        if !self_flag {
+        if !self_is_children {
             return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
                 total: 0,
                 items: vec![],
-                size: payload.page.resolve().size,
+                // Java 这条分支是 `itemTypePage.setTotal(0L)`，page 仍是构造时的
+                // `new Page<>()` → size 固定 10（不随请求 size 变化）。
+                size: 10,
             })));
         }
         query = query.filter(root_or_self());
-    } else if self_flag {
+    } else if self_is_children {
         if type_list.contains(&-1) {
             // Java：`parent_id IN (typeIdList 原样)`；此处额外并上自指顶层扩展，
             // 使 `[-1]` / `[-1, 5]` 同时返回根分类（含自指）与 5 的子级。
