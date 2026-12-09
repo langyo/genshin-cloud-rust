@@ -145,13 +145,11 @@ impl NoticeSortKey {
     /// `PgsqlUtils.toSortConfigurations`：prop 取 `sort[..len-1]`、方向取末
     /// 字符 +/-，未注册的 prop（或无 +/- 后缀的串）一律忽略 —— None 即忽略。
     fn of(sort: &str) -> Option<(Self, bool)> {
-        if sort.is_empty() {
-            return None;
-        }
-        let (prop, dir) = sort.split_at(sort.len() - 1);
-        let desc = match dir {
-            "+" => false,
-            "-" => true,
+        // 方向是最后一个字节（`+` / `-` 都是 ASCII）：按字节切总落在字符边界上，
+        // `split_at(len - 1)` 遇到末尾是多字节字符的串（如 `"标题"`）会 panic。
+        let (prop, desc) = match *sort.as_bytes().last()? {
+            b'+' => (&sort[..sort.len() - 1], false),
+            b'-' => (&sort[..sort.len() - 1], true),
             _ => return None,
         };
         let key = match prop {
@@ -457,6 +455,24 @@ mod tests {
     /// 「当前时间」= 2026-06-01 00:00:00 UTC 的毫秒时间戳。
     fn now_ms() -> i64 {
         ts("2026-06-01 00:00:00").and_utc().timestamp_millis()
+    }
+
+    /// 排序键解析不 panic：末尾是多字节字符、空串、无方向后缀、未注册字段
+    /// 一律忽略；方向只认末字节的 `+` / `-`（此前 `"标题"` 这样的串会在
+    /// 非字符边界上 `split_at` 而 panic，且该列表访客角色即可调用）。
+    #[test]
+    fn notice_sort_key_parser_ignores_malformed_keys_without_panicking() {
+        assert_eq!(
+            NoticeSortKey::of("title-"),
+            Some((NoticeSortKey::Title, true))
+        );
+        assert_eq!(
+            NoticeSortKey::of("sortIndex+"),
+            Some((NoticeSortKey::SortIndex, false))
+        );
+        for bad in ["", "标题", "title", "title±", "+", "-", "unknown-"] {
+            assert_eq!(NoticeSortKey::of(bad), None, "{bad:?} must be ignored");
+        }
     }
 
     /// 一条公告：有效期以「相对 NOW 的天数」给出，`None` 表示无界。
