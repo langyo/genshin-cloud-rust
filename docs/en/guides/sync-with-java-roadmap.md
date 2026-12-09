@@ -1133,6 +1133,15 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   at startup with an anonymous read policy); Java takes it from the
   `MINIO_BUCKET_IMAGE` configuration.
 
+- **Start-up bucket race fixed**: `build_minio_conn` gave up on MinIO as soon as
+  `create_bucket` failed. When two processes initialised the same bucket at
+  once (two replicas starting together), the later one ran without MinIO and
+  every upload answered 「服务器参数错误，无法上传图片」 until the next
+  restart. A failed create is now followed by a second existence check, and
+  an existing bucket counts as ready (the anonymous read policy that follows
+  is an idempotent PUT).
+
+
 ### Running and testing
 
 - **The CI `DB integration` job now runs ten binaries** (one invocation,
