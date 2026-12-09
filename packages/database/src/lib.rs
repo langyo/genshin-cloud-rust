@@ -279,17 +279,26 @@ async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
             },
         };
         if !exists {
-            match client.create_bucket(bucket) {
-                Ok(builder) => {
-                    if let Err(e) = builder.build().send().await {
-                        warn!("MinIO create_bucket '{bucket}' failed: {e}");
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    warn!("MinIO create_bucket builder failed for '{bucket}': {e}");
+            // The bucket can appear between the existence check and this call
+            // (two replicas starting together, or the parallel cases of
+            // res_db): once it exists it is provisioned, and the anonymous
+            // read policy below is an idempotent PUT.
+            let created = match client.create_bucket(bucket) {
+                Ok(builder) => builder.build().send().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = created {
+                let exists_now = match client.bucket_exists(bucket) {
+                    Ok(builder) => {
+                        matches!(builder.build().send().await, Ok(resp) if resp.exists())
+                    },
+                    Err(_) => false,
+                };
+                if !exists_now {
+                    warn!("MinIO create_bucket '{bucket}' failed: {e}");
                     return None;
-                },
+                }
+                warn!("MinIO bucket '{bucket}' appeared while being created: {e}");
             }
             let config = serde_json::json!({
                 "Version": "2012-10-17",
