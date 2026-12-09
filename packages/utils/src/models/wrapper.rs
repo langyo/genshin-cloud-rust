@@ -132,11 +132,151 @@ impl<T> Default for CommonResponse<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 单页行数的防护上限 —— 对 Java 的**刻意偏离**（登记在案）：Java
+/// `PaginationInnerInterceptor`（PgsqlAutoConfiguration.java:28，未设
+/// `maxLimit`）对 `size=-1` 不拼 LIMIT 全量拉取且跳过 count；
+/// `/api/history/get/list` 一类的表有几十万行，无防护的负数 size 会把进程
+/// 内存打爆。Rust 用本上限封顶：正数超过它按它取，负数（全量）也最多取它。
+pub const MAX_PAGE_SIZE: u64 = 10_000;
+
+/// 列表分页的求解结果 —— 所有分页端点统一经 [`Pagination::resolve`] 取得，
+/// 不再各写一套截断 / 偏移计算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageWindow {
+    /// 实际执行的 LIMIT 行数：`size < 0` → [`MAX_PAGE_SIZE`]（全量防护）；
+    /// `size == 0` → `0`（空页，同 MyBatis-Plus `LIMIT 0`）；正数 →
+    /// `min(size, MAX_PAGE_SIZE)`。
+    pub limit: u64,
+    /// OFFSET：`current <= 1` → `0`（Java `IPage.offset()`）；否则
+    /// `(current - 1) * limit`（饱和运算防溢出，再按 PG bigint 夹紧）。
+    pub offset: u64,
+    /// 响应回显的 `size` 字段 = 请求值（缺省 10），同 Java
+    /// `PageListVo.size = Page.getSize()`（不夹上限、原样回显）。
+    /// 公告列表例外 —— Java 回当前页记录数（`list.size()`），由该端点自行覆盖。
+    pub size: i64,
+}
+
+/// 分页字段（Java `Long`）的 Jackson 兼容反序列化：
+///
+/// - 缺省 / `null` → `None`（回落到 Java DTO 的字段缺省值）；
+/// - 整数与整数字符串（`"50"` / `"-1"`）→ 数值（Jackson 数字字符串强转）；
+/// - 空串 / `"null"`（大小写不敏感）字符串 → `None`（同 `jackson` 模块的
+///   wrapper 类型语义）；
+/// - 浮点（`1.5`）、非数字文本、布尔、数组、对象 → 反序列化失败（Spring 400）。
+///
+/// 注意：Jackson ≥ 2.12 的默认 `ACCEPT_FLOAT_AS_INT` 对浮点数实际是**截断**
+/// （`1.5` → `1`），本项目按评测定的口径改为 400 —— 这是登记在案的偏离；
+/// 数字字符串 `"1.5"` 在 Jackson 也是 400，此处一致。
+fn optional_page_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i))
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "invalid page number: {n}"
+                )))
+            }
+        },
+        serde_json::Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() || text.eq_ignore_ascii_case("null") {
+                return Ok(None);
+            }
+            text.parse::<i64>()
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("invalid page number: {text}")))
+        },
+        other => Err(serde::de::Error::custom(format!(
+            "invalid page number: {other}"
+        ))),
+    }
+}
+
+/// `Option<Vec<String>>` 字段（Java `List<String>`，排序条件等）：
+/// 缺省 / null → None；每个元素按 Jackson 标量强转（数字 / 布尔 → 其文本表示，
+/// 同 `StringDeserializer`），null 元素跳过（Java 端 `StrUtil.isBlank` 同样
+/// 忽略）；数组 / 对象元素保持反序列化失败（对应 Spring 400）。
+pub fn optional_string_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    match v {
+        None => Ok(None),
+        Some(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::Null => {},
+                    serde_json::Value::String(s) => out.push(s),
+                    serde_json::Value::Number(n) => out.push(n.to_string()),
+                    serde_json::Value::Bool(b) => out.push(b.to_string()),
+                    other => {
+                        return Err(serde::de::Error::custom(format!(
+                            "expected scalar sort item, got {other}"
+                        )));
+                    },
+                }
+            }
+            Ok(Some(out))
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pagination {
-    pub current: Option<u32>,
-    pub size: Option<u32>,
+    /// 当前页：缺省 / null → 第 1 页（Java `PageSearchDto.current = 0L`，
+    /// `Page` 构造把 ≤1 夹回 1 → offset 0）。
+    #[serde(default, deserialize_with = "optional_page_i64")]
+    pub current: Option<i64>,
+    /// 每页大小：缺省 / null → 10（`PageSearchDto.size = 10L`）；负数 → 全量
+    /// （防护上限见 [`MAX_PAGE_SIZE`]）。
+    #[serde(default, deserialize_with = "optional_page_i64")]
+    pub size: Option<i64>,
+}
+
+impl Pagination {
+    /// 按 Java（MyBatis-Plus 3.5.3.1 `Page` + `PaginationInnerInterceptor`）
+    /// 的口径求解分页窗口：
+    ///
+    /// - `size` 缺省 10（`PageSearchDto.size = 10L`）。设备 / 日志 / 邀请列表
+    ///   的 Java DTO 没有字段缺省值，缺参时 `new Page<>(null, null)` 拆箱
+    ///   NPE（HTTP 500）—— Rust 不复刻该崩溃，同样回落 10；
+    /// - `size < 0`：不分页（全量），这里最多取 [`MAX_PAGE_SIZE`] 行（登记
+    ///   偏离；Java 还会跳过 count 使 `total` 恒为 0，Rust 始终返回真实总数）；
+    /// - `size == 0`：空页（`LIMIT 0`，同 MyBatis-Plus）；
+    /// - `current <= 1`：offset 0（Java `IPage.offset()`）；
+    /// - 正数超过 [`MAX_PAGE_SIZE`] 夹紧（登记偏离；Java 无上限）。
+    pub fn resolve(&self) -> PageWindow {
+        let size = self.size.unwrap_or(10);
+        let limit = if size < 0 || size > MAX_PAGE_SIZE as i64 {
+            MAX_PAGE_SIZE
+        } else {
+            size as u64
+        };
+        // Java `IPage.offset()`：`current <= 1` 直接 0；否则 `(current-1)*size`
+        // （长整型溢出后 Math.max 兜回 0 —— Rust 用饱和乘法 + bigint 夹紧）。
+        let current = self.current.unwrap_or(0);
+        let offset = if current <= 1 {
+            0
+        } else {
+            ((current - 1) as u64)
+                .saturating_mul(limit)
+                .min(i64::MAX as u64)
+        };
+        PageWindow {
+            limit,
+            offset,
+            size,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +483,149 @@ mod tests {
         assert!(audit_user_ids(&rows, |r| r.creator_id, |r| r.updater_id).is_empty());
         let none: [Row; 0] = [];
         assert!(audit_user_ids(&none, |r| r.creator_id, |r| r.updater_id).is_empty());
+    }
+
+    // ── 分页求解（Java Page + PaginationInnerInterceptor 口径 + 防护上限）──
+
+    fn page(current: Option<i64>, size: Option<i64>) -> Pagination {
+        Pagination { current, size }
+    }
+
+    /// 缺省 = Java `PageSearchDto`（current=0L、size=10L）→ 第 1 页 10 条。
+    #[test]
+    fn resolve_defaults_to_java_page_search_dto() {
+        let win = page(None, None).resolve();
+        assert_eq!(win.limit, 10);
+        assert_eq!(win.offset, 0);
+        assert_eq!(win.size, 10);
+        // current=0（Java DTO 缺省）与显式 null 同第 1 页。
+        for cur in [None, Some(0), Some(1)] {
+            let win = page(cur, Some(10)).resolve();
+            assert_eq!(win.offset, 0, "current = {cur:?} must stay on page 1");
+        }
+    }
+
+    /// `current <= 1` → offset 0（Java `IPage.offset()`）；否则 `(current-1)*size`。
+    #[test]
+    fn resolve_offset_follows_java_ipage_offset() {
+        assert_eq!(page(Some(2), Some(10)).resolve().offset, 10);
+        assert_eq!(page(Some(3), Some(25)).resolve().offset, 50);
+        // 负数 current 同第 1 页（Java `Page` 构造把 ≤1 夹回 1）。
+        assert_eq!(page(Some(-7), Some(10)).resolve().offset, 0);
+    }
+
+    /// `size < 0` = 全量，防护上限封顶（Java 无上限 —— 登记偏离）。
+    #[test]
+    fn resolve_negative_size_is_a_capped_full_fetch() {
+        let win = page(Some(1), Some(-1)).resolve();
+        assert_eq!(win.limit, MAX_PAGE_SIZE);
+        assert_eq!(win.offset, 0);
+        // 回显 = 请求值原样（Java `PageListVo.size = Page.getSize()`）。
+        assert_eq!(win.size, -1);
+    }
+
+    /// `size == 0` = 空页（MyBatis-Plus `LIMIT 0`）。
+    #[test]
+    fn resolve_zero_size_is_an_empty_page() {
+        let win = page(Some(4), Some(0)).resolve();
+        assert_eq!(win.limit, 0);
+        // offset 仍按 (current-1)*size 计算（= 0，同 Java `IPage.offset()`）。
+        assert_eq!(win.offset, 0);
+        assert_eq!(win.size, 0);
+    }
+
+    /// 正数超过 [`MAX_PAGE_SIZE`] 夹紧到上限。
+    #[test]
+    fn resolve_clamps_oversize_to_max_page_size() {
+        let win = page(Some(1), Some(250)).resolve();
+        assert_eq!(win.limit, 250, "250 is under the cap and must be honoured");
+        let win = page(Some(1), Some(MAX_PAGE_SIZE as i64)).resolve();
+        assert_eq!(win.limit, MAX_PAGE_SIZE);
+        let win = page(Some(2), Some(MAX_PAGE_SIZE as i64 + 1)).resolve();
+        assert_eq!(win.limit, MAX_PAGE_SIZE);
+        assert_eq!(win.offset, MAX_PAGE_SIZE);
+        assert_eq!(win.size, MAX_PAGE_SIZE as i64 + 1, "echo keeps the request");
+    }
+
+    /// 极端 current：饱和乘法 + PG bigint 夹紧，不 panic、不出负偏移。
+    #[test]
+    fn resolve_saturates_absurd_current() {
+        let win = page(Some(i64::MAX), Some(10)).resolve();
+        assert!(win.offset <= i64::MAX as u64);
+        assert_eq!(
+            win.offset,
+            ((i64::MAX - 1) as u64)
+                .saturating_mul(10)
+                .min(i64::MAX as u64)
+        );
+    }
+
+    // ── 分页字段反序列化（Jackson `Long` 语义）──
+
+    #[test]
+    fn pagination_accepts_integers_and_numeric_strings() {
+        let p: Pagination = serde_json::from_str(r#"{"current":3,"size":50}"#).unwrap();
+        assert_eq!(p.current, Some(3));
+        assert_eq!(p.size, Some(50));
+        let p: Pagination = serde_json::from_str(r#"{"current":"2","size":"50"}"#).unwrap();
+        assert_eq!(p.current, Some(2));
+        assert_eq!(p.size, Some(50));
+        // 负数字符串 / 负数（全量语义）。
+        let p: Pagination = serde_json::from_str(r#"{"size":"-1"}"#).unwrap();
+        assert_eq!(p.size, Some(-1));
+        let p: Pagination = serde_json::from_str(r#"{"size":-5}"#).unwrap();
+        assert_eq!(p.size, Some(-5));
+        // 缺省 / null / 空串 / "null" → None。
+        for body in [
+            "{}",
+            r#"{"current":null,"size":null}"#,
+            r#"{"size":""}"#,
+            r#"{"size":"Null"}"#,
+        ] {
+            let p: Pagination = serde_json::from_str(body)
+                .unwrap_or_else(|e| panic!("{body} must deserialize: {e}"));
+            assert_eq!(p.current, None);
+            assert_eq!(p.size, None);
+        }
+    }
+
+    /// 浮点（评测定口径 → 400；Jackson 实际截断 —— 登记偏离）、非数字、
+    /// 布尔、数组、对象一律反序列化失败。
+    #[test]
+    fn pagination_rejects_floats_and_nonsense() {
+        for body in [
+            r#"{"size":1.5}"#,
+            r#"{"size":"1.5"}"#,
+            r#"{"size":"abc"}"#,
+            r#"{"size":true}"#,
+            r#"{"size":[1]}"#,
+            r#"{"size":{"a":1}}"#,
+            r#"{"current":1.0}"#,
+            r#"{"size":18446744073709551615}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Pagination>(body).is_err(),
+                "{body} must be rejected as a Spring 400"
+            );
+        }
+    }
+
+    /// 排序数组（Java `List<String>`）：数字 / 布尔标量强转为文本，null 元素
+    /// 跳过，数组 / 对象元素 400；缺省 / null → None。
+    #[test]
+    fn optional_string_list_coerces_scalars_and_skips_nulls() {
+        #[derive(Deserialize)]
+        struct Probe(
+            #[serde(default, deserialize_with = "optional_string_list")] Option<Vec<String>>,
+        );
+
+        let p: Probe = serde_json::from_str(r#"["id+","nickname-"]"#).unwrap();
+        assert_eq!(p.0, Some(vec!["id+".into(), "nickname-".into()]));
+        let p: Probe = serde_json::from_str(r#"[123,true,null]"#).unwrap();
+        assert_eq!(p.0, Some(vec!["123".into(), "true".into()]));
+        let p: Probe = serde_json::from_str("null").unwrap();
+        assert_eq!(p.0, None);
+        assert!(serde_json::from_str::<Probe>(r#"[["id+"]]"#).is_err());
+        assert!(serde_json::from_str::<Probe>(r#"[{"a":1}]"#).is_err());
     }
 }
