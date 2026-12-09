@@ -504,4 +504,33 @@ async fn score_generation_matches_java_pair_diff_projection() {
             .all(|s| s.span_start_time < naive_utc(2600, 1, 1, 0, 0, 0)),
         "no rows may be written with a far-future bucket"
     );
+
+    // The past-side absurd window behaves the same way, and its saturated
+    // bound stays inside the timestamp range PostgreSQL accepts once it is
+    // bound as a query parameter.
+    score_fns::do_generate_score(
+        map,
+        stub_auth(),
+        Some(-1e19),
+        Some(-1e19),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("generate with an absurd past window must succeed");
+
+    let all = score_stat_model::Entity::find_safety()
+        .all(db)
+        .await
+        .expect("fetch score stats after the absurd past generate");
+    assert_eq!(all.len(), 4, "absurd past window clears and writes nothing");
+    assert!(
+        all.iter().any(|s| s.user_id == Some(999) && !s.del_flag),
+        "the near-now row must survive an absurd past generate window"
+    );
+    assert!(
+        all.iter()
+            .all(|s| s.span_start_time > naive_utc(1, 1, 1, 0, 0, 0)),
+        "no rows may be written with a far-past bucket"
+    );
 }

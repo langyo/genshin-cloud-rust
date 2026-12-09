@@ -403,16 +403,22 @@ fn diff_pair(
 fn normalized_field(key: &str, v: &serde_json::Value) -> serde_json::Value {
     match key {
         "hiddenFlag" | "refreshTime" => {
+            // 数字字符串按 fastjson2 的 BigDecimal 截断收窄：`"1.5"` → 1。
+            let parsed_string = |s: &str| {
+                s.parse::<i64>()
+                    .ok()
+                    .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+            };
             let n = if let Some(n) = v.as_i64() {
                 Some(n)
             } else if let Some(s) = v.as_str() {
-                s.parse::<i64>().ok()
+                parsed_string(s)
             } else if let Some(f) = v.as_f64() {
                 Some(f as i64)
             } else {
-                // 布尔按 fastjson2 语义计 1 / 0；对象 / 数组在 Java 侧会让
-                // 整个 DTO 反序列化失败（生成整体失败，见登记 F6），这里按
-                // 「解析不出数值」回落 0，不复制崩溃。
+                // 布尔按 fastjson2 语义计 1 / 0；对象 / 数组在 Java 侧无法
+                // 强转成数值（DTO 反序列化失败，生成整体失败，见登记 F6），
+                // 这里按「解析不出数值」回落 0，不复制崩溃。
                 v.as_bool().map(i64::from)
             };
             serde_json::Value::from(n.unwrap_or(0))
@@ -421,8 +427,9 @@ fn normalized_field(key: &str, v: &serde_json::Value) -> serde_json::Value {
             let s = match v {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Null => String::new(),
-                // fastjson2：数字 / 布尔 / 容器值强转成其字面字符串形态
-                // （容器形态 Java 会反序列化失败 → F6 登记，不复制崩溃）。
+                // fastjson2：数字 / 布尔 / 容器值都强转成其 JSON 字面字符串
+                // 形态（`{"a":1}` → `"{\"a\":1}"`、`[1,2]` → `"[1,2]"`），
+                // 与 serde_json 的紧凑输出一致（多键对象的键序除外）。
                 other => other.to_string(),
             };
             serde_json::Value::String(s)
@@ -611,29 +618,40 @@ fn merge_int_map(
     }
 }
 
+/// 离谱入参饱和到的远端时刻。PostgreSQL 的 timestamp 下限是公元前 4713 年，
+/// 远晚于 chrono 能表示的最早日期，而日界对齐还会把起点按 +08:00 再前移
+/// 8 小时——所以过去一侧不能取 chrono 的最老日期（绑定为查询参数时会报
+/// `timestamp out of range`），而是落到公元 1 年 1 月 2 日。
+fn pg_floor() -> NaiveDateTime {
+    chrono::NaiveDate::from_ymd_opt(1, 1, 2)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+}
+
+/// 离谱的未来入参饱和到的远端时刻（公元 9999-01-01，仍在 PostgreSQL 范围内）。
+fn distant_future() -> NaiveDateTime {
+    chrono::NaiveDate::from_ymd_opt(9999, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+}
+
 /// 将毫秒时间戳转换为 NaiveDateTime。
 ///
-/// 超出 chrono 表示范围的时间戳按符号饱和到远端时刻（公元 ±9999-01-01）：
-/// Java 对同样入参（Long / Calendar 可表示）会正常处理并查不到任何数据
-/// （generate 返回 ok、不写任何行），饱和复现这一结果。绝不能静默回落
-/// 「现在」——那会让一次离谱的 generate 去清写「今天」的统计。
+/// 超出 PostgreSQL 可接受范围的时间戳按符号饱和到 [`pg_floor`] /
+/// [`distant_future`]：Java 对同样入参（Long / Calendar 可表示）会正常处理
+/// 并查不到任何数据（generate 返回 ok、不写任何行），饱和复现这一结果。
+/// 绝不能静默回落「现在」——那会让一次离谱的 generate 去清写「今天」的统计。
 fn timestamp_to_naive(ms: f64) -> NaiveDateTime {
     let millis = ms as i64; // f64 → i64 饱和转换（NaN → 0）
-    let distant = |year: i32| {
-        chrono::NaiveDate::from_ymd_opt(year, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-    };
-    chrono::DateTime::from_timestamp_millis(millis)
-        .map(|dt| dt.naive_utc())
-        .unwrap_or_else(|| {
-            if millis < 0 {
-                distant(-9999)
-            } else {
-                distant(9999)
-            }
-        })
+    match chrono::DateTime::from_timestamp_millis(millis).map(|dt| dt.naive_utc()) {
+        Some(dt) if dt < pg_floor() => pg_floor(),
+        Some(dt) if dt > distant_future() => distant_future(),
+        Some(dt) => dt,
+        None if millis < 0 => pg_floor(),
+        None => distant_future(),
+    }
 }
 
 #[cfg(test)]
@@ -687,6 +705,43 @@ mod tests {
         assert_eq!(
             normalized_field("markerTitle", &serde_json::json!("a")),
             serde_json::json!("a")
+        );
+    }
+
+    /// fastjson2 把 Integer / Long 字段里的数字字符串按 BigDecimal 截断
+    /// （JVM 实测：`"1.5"` → 1、`"5"` → 5）；容器值在 String 字段里则强转成
+    /// JSON 字面字符串（`{"a":1}` → `"{\"a\":1}"`），不是反序列化失败。
+    #[test]
+    fn normalized_field_follows_fastjson2_string_and_container_coercion() {
+        for (input, expected) in [
+            (serde_json::json!("1.5"), serde_json::json!(1)),
+            (serde_json::json!("5"), serde_json::json!(5)),
+            (serde_json::json!("1e3"), serde_json::json!(1000)),
+            (serde_json::json!(1.5), serde_json::json!(1)),
+            (serde_json::json!(""), serde_json::json!(0)),
+            (serde_json::json!("abc"), serde_json::json!(0)),
+        ] {
+            assert_eq!(
+                normalized_field("hiddenFlag", &input),
+                expected,
+                "hiddenFlag from {input}"
+            );
+        }
+        assert_eq!(
+            normalized_field("content", &serde_json::json!({"a": 1})),
+            serde_json::json!("{\"a\":1}")
+        );
+        assert_eq!(
+            normalized_field("content", &serde_json::json!([1, 2])),
+            serde_json::json!("[1,2]")
+        );
+        assert_eq!(
+            normalized_field("content", &serde_json::json!(true)),
+            serde_json::json!("true")
+        );
+        assert_eq!(
+            normalized_field("content", &serde_json::json!(100.0)),
+            serde_json::json!("100.0")
         );
     }
 
