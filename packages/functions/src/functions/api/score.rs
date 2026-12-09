@@ -53,9 +53,11 @@ fn resolve_score_span(
 /// 2. 取区间内的点位历史（type=4），点位全集 = 历史涉及 ∪ 区间内新建；
 /// 3. 每个点位补齐首尾比对条目（新建点位以首个关联物品合成初始值；
 ///    区间后首条历史或点位现状合成末值）；
-/// 4. 时间线内**相邻对**差分：字段差异计 `fields[field] += 1`（忽略
-///    version/id/markerCreatorId/pictureCreatorId/itemList/log），
-///    `chars.markerTitle/content += Levenshtein(前值, 后值)`；
+/// 4. 时间线内**相邻对**差分（`diff_pair`）：值先按 Java ActionsPre 语义
+///    归一（null / 缺省 → 0 / ""，数字强转字符串），字段差异计
+///    `fields[field] += 1`（忽略 version/id/markerCreatorId/pictureCreatorId/
+///    itemList/log），`chars.markerTitle/content += Levenshtein(前值, 后值)`
+///    （每对无条件落键，距离 0 也写 0，按 UTF-16 code unit 计）；
 /// 5. 记账归属「前一条记录的创建者 × 该时刻的 Asia/Shanghai 日桶」；
 /// 6. 每个 (贡献者, 日桶) 写一行 score_stat，content = {fields, chars}
 ///    （Java `ScoreDataPunctuateVo` 形态，读路径直接合并）；`user_id` 是贡献者，
