@@ -770,9 +770,14 @@ pub async fn do_add(
         name: Set(payload.name),
         area_id: Set(payload.area_id),
         default_refresh_time: Set(payload.default_refresh_time.unwrap_or(0)),
-        default_content: Set(Some(payload.default_content)),
+        // Java：defaultContent 缺省 / null 时不进 INSERT（MyBatis-Plus
+        // FieldStrategy.NOT_NULL），列无默认值 → 落库 NULL。
+        default_content: Set(payload.default_content),
+        // Java：defaultCount 缺省 / null 时不进 INSERT，列默认值是 1
+        //（`item.default_count integer NOT NULL DEFAULT 1`）。
         default_count: Set(payload
             .default_count
+            .unwrap_or(1)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32),
         icon_id: Set(icon_id),
         icon_style_type: Set(payload.icon_style_type),
@@ -793,20 +798,22 @@ pub async fn do_add(
     let res = active.insert(&txn).await?;
     let new_id = res.id;
 
+    // Java：typeIdList 缺省 / null 都跳过类型关联处理（`if (typeIdList != null)`）。
+    let type_id_list = payload.type_id_list.unwrap_or_default();
     // 插入类型关联前校验类型存在（item_type 表）：
     // Java ItemService 对不存在的类型抛「类型ID错误」，不做静默跳过。
-    if !payload.type_id_list.is_empty() {
+    if !type_id_list.is_empty() {
         let existing: std::collections::HashSet<i64> = item_type_model::Entity::find_safety()
-            .filter(item_type_model::Column::Id.is_in(payload.type_id_list.clone()))
+            .filter(item_type_model::Column::Id.is_in(type_id_list.clone()))
             .all(&txn)
             .await?
             .into_iter()
             .map(|t| t.id)
             .collect();
-        if payload.type_id_list.iter().any(|t| !existing.contains(t)) {
+        if type_id_list.iter().any(|t| !existing.contains(t)) {
             return Err(DomainError::Business("类型ID错误".into()).into());
         }
-        for t in &payload.type_id_list {
+        for t in &type_id_list {
             let now = chrono::Utc::now().naive_utc();
             let active = link_model::ActiveModel {
                 version: Set(1),

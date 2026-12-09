@@ -63,7 +63,7 @@ use _utils::{
         area::{AreaAddRequest, AreaListRequest, AreaUpdateRequest},
         icon::{IconAddRequest, IconUpdateRequest},
         icon_type::IconTypeUpdateRequest,
-        item::ItemUpdateData,
+        item::{ItemAddRequest, ItemUpdateData},
         item_type::ItemTypeUpdateData,
         marker::MarkerUpdateData,
         marker_link::{MarkerLinkDeleteRequest, MarkerLinkListRequest, MarkerLinkage},
@@ -504,6 +504,49 @@ fn item_update_request_follows_jackson_semantics() {
     must_be_rejected::<ItemUpdateData>(json!({"id": 1, "hiddenFlag": 9}));
     must_be_rejected::<ItemUpdateData>(json!({"id": 1, "iconStyleType": 9}));
     must_be_rejected::<ItemUpdateData>(json!({"id": 1, "typeIdList": ["abc"]}));
+}
+
+/// 物品新增（Java ItemVo → createItem 的 Jackson 语义）：`defaultContent` /
+/// `defaultCount` / `typeIdList` 显式 null 与字段缺省等价。评测 P2
+/// （report2.txt #255）：`"defaultContent": null` 曾因非 Option 的 `String`
+/// 被提取器 400，Java 同请求 200 且落 NULL（MyBatis-Plus 不把 null 字段
+/// 放进 INSERT，`item.default_content` 列无默认值）；`defaultCount` null 落
+/// 列默认值 1；`typeIdList` null 跳过类型关联。
+#[test]
+fn item_add_request_accepts_nulls_like_jackson() {
+    // 评测复现体：显式 null 的 defaultContent 必须能解析（修复前 400）
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": null,
+    }));
+    assert_eq!(req.default_content, None);
+    assert_eq!(req.default_count, None);
+    assert_eq!(req.type_id_list, None);
+
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": "模板",
+        "defaultCount": null, "typeIdList": null,
+    }));
+    assert_eq!(req.default_content.as_deref(), Some("模板"));
+    assert_eq!(req.default_count, None);
+    assert_eq!(req.type_id_list, None);
+
+    // 显式空数组与缺省是不同的值（Java 同样区分 [] 与 null）
+    let req: ItemAddRequest = parse(json!({"areaId": 1, "name": "n", "typeIdList": []}));
+    assert_eq!(req.type_id_list, Some(vec![]));
+
+    // Jackson 标量强转：defaultContent 数字 → 文本；defaultCount 数字字符串 →
+    // 数值；typeIdList 元素接受数字字符串
+    let req: ItemAddRequest = parse(json!({
+        "areaId": 1, "name": "n", "defaultContent": 12,
+        "defaultCount": "4", "typeIdList": ["5", 7],
+    }));
+    assert_eq!(req.default_content.as_deref(), Some("12"));
+    assert_eq!(req.default_count, Some(4));
+    assert_eq!(req.type_id_list, Some(vec![5, 7]));
+
+    // Java 仍然拒绝的形态保持拒绝
+    must_be_rejected::<ItemAddRequest>(json!({"areaId": 1, "name": "n", "defaultContent": {}}));
+    must_be_rejected::<ItemAddRequest>(json!({"areaId": 1, "name": "n", "typeIdList": ["x"]}));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

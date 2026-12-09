@@ -32,9 +32,12 @@ use sea_orm::{
 use tokio::sync::{Mutex, OnceCell};
 
 use _database::DatabaseConnectionMap;
-use _database::models::common::{history as history_model, notice as notice_model};
 use _database::models::system::{sys_action_log, sys_user, sys_user_archive};
-use _functions::functions::api::{history as history_fns, notice as notice_fns};
+use _database::models::{
+    common::{history as history_model, notice as notice_model},
+    item::item as item_model,
+};
+use _functions::functions::api::{history as history_fns, item as item_fns, notice as notice_fns};
 use _functions::functions::system::{
     action_log as action_log_fns, archive as archive_fns, user as user_fns,
 };
@@ -864,6 +867,118 @@ async fn notice_contract_follows_java_service() {
         );
         assert!(record[0]["creatorId"].is_null());
     }
+}
+
+/// ── 物品新增的 Jackson null 语义（Java ItemService.createItem）─────────────
+/// 评测 P2（report2.txt #255）：`"defaultContent": null` 修复前被提取器 400，
+/// Java 同请求 200——`ItemVo.defaultContent` 为 null 时 MyBatis-Plus 不把该列
+/// 放进 INSERT（FieldStrategy.NOT_NULL），`item.default_content` 列无默认值，
+/// 落库 NULL；`defaultCount` 缺省 / null 落库列默认值 1（DEFAULT 1）；
+/// `typeIdList` 缺省 / null 跳过类型关联（`if (typeIdList != null)`）。
+#[tokio::test]
+async fn item_add_accepts_null_fields_like_java() {
+    let Some(map) = map().await else { return };
+    let _guard = DB_LOCK.lock().await;
+    setup_env();
+    let db = &map.pg_conn;
+    recreate_table(db, sys_user::Entity, "sys_user").await;
+    recreate_table(db, item_model::Entity, "item").await;
+
+    let uid = seed_user(db, SystemUserRole::MapManager)
+        .await
+        .expect("seed user");
+    let auth = auth(uid, SystemUserRole::MapManager);
+
+    let parse_add = |body: serde_json::Value| -> _utils::models::item::ItemAddRequest {
+        serde_json::from_value(body).expect("item add body must parse")
+    };
+
+    // 1. 评测复现体：显式 null 的 defaultContent / defaultCount / typeIdList
+    let new_id = item_fns::do_add(
+        map,
+        auth.clone(),
+        parse_add(serde_json::json!({
+            "areaId": 1,
+            "name": "mkadd_nulls",
+            "defaultContent": null,
+            "defaultCount": null,
+            "typeIdList": null,
+        })),
+    )
+    .await
+    .expect("null fields must be accepted like Java")
+    .data
+    .expect("new item id");
+    let row = item_model::Entity::find_by_id(new_id)
+        .one(db)
+        .await
+        .expect("load row")
+        .expect("row exists");
+    assert_eq!(
+        row.default_content, None,
+        "null defaultContent stores NULL like Java (column has no default)"
+    );
+    assert_eq!(
+        row.default_count, 1,
+        "null defaultCount falls to the column default 1"
+    );
+
+    // 2. 字段缺省与显式 null 等价（Jackson）；显式值照常落库
+    let missing_id = item_fns::do_add(
+        map,
+        auth.clone(),
+        parse_add(serde_json::json!({"areaId": 2, "name": "mkadd_missing"})),
+    )
+    .await
+    .expect("missing fields accepted")
+    .data
+    .expect("new item id");
+    let row = item_model::Entity::find_by_id(missing_id)
+        .one(db)
+        .await
+        .expect("load row")
+        .expect("row exists");
+    assert_eq!(row.default_content, None);
+    assert_eq!(row.default_count, 1);
+
+    let explicit_id = item_fns::do_add(
+        map,
+        auth.clone(),
+        parse_add(serde_json::json!({
+            "areaId": 2, "name": "mkadd_explicit",
+            "defaultContent": "模板", "defaultCount": 5,
+        })),
+    )
+    .await
+    .expect("explicit values accepted")
+    .data
+    .expect("new item id");
+    let row = item_model::Entity::find_by_id(explicit_id)
+        .one(db)
+        .await
+        .expect("load row")
+        .expect("row exists");
+    assert_eq!(row.default_content.as_deref(), Some("模板"));
+    assert_eq!(row.default_count, 5);
+
+    // 3. numeric-string 强转（Jackson）：defaultCount "3" → 3
+    let coerced_id = item_fns::do_add(
+        map,
+        auth.clone(),
+        parse_add(serde_json::json!({
+            "areaId": 2, "name": "mkadd_coerced", "defaultCount": "3",
+        })),
+    )
+    .await
+    .expect("coerced values accepted")
+    .data
+    .expect("new item id");
+    let row = item_model::Entity::find_by_id(coerced_id)
+        .one(db)
+        .await
+        .expect("load row")
+        .expect("row exists");
+    assert_eq!(row.default_count, 3);
 }
 
 /// ── 存档槽位文案（Java SysUserArchiveService）───────────────────────────────
