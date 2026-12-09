@@ -429,9 +429,12 @@ fn normalized_field(key: &str, v: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Levenshtein 编辑距离（Java `DiffUtils.Levenshtein` 语义，两行 DP）。
+/// Java 按 UTF-16 code unit 计（`s.substring(i-1, i)` 逐 code unit 比较）：
+/// 增删一个 emoji / 增补平面字符计 2——Rust 侧同样对 `encode_utf16()` 序列
+/// 计算，不按 Unicode 标量计 1。
 fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+    let a: Vec<u16> = a.encode_utf16().collect();
+    let b: Vec<u16> = b.encode_utf16().collect();
     if a.is_empty() {
         return b.len();
     }
@@ -624,6 +627,25 @@ mod tests {
         assert_eq!(levenshtein("xyz", "xy"), 1);
         assert_eq!(levenshtein("kitten", "sitting"), 3);
         assert_eq!(levenshtein("日本語", "日本"), 1);
+    }
+
+    /// Java `DiffUtils.Levenshtein` 按 UTF-16 code unit 计数
+    /// （`s.substring(i-1, i)` / `s.length()`）：增删一个增补平面字符
+    /// （emoji、扩展 B 区汉字）计 2，而不是按 Unicode 标量计 1。
+    #[test]
+    fn levenshtein_counts_utf16_code_units() {
+        assert_eq!(levenshtein("😀", ""), 2);
+        assert_eq!(levenshtein("", "😀"), 2);
+        // 😀 (D83D DE00) 与 😂 (D83D DE02) 共享高位代理：按 code unit 计
+        // 只差低位代理的替换，距离是 1（按 Unicode 标量计会是 1，但语义
+        // 不同——增删整个 emoji 恒计 2，见下）。
+        assert_eq!(levenshtein("😀", "😂"), 1);
+        assert_eq!(levenshtein("😀a", "a"), 2);
+        assert_eq!(levenshtein("a😀b", "ab"), 2);
+        // BMP 内与「字符」计数一致（既有语义回归）。
+        assert_eq!(levenshtein("日本語", "日本"), 1);
+        // 混排：增删一个 emoji（2）。
+        assert_eq!(levenshtein("a😀", "a"), 2);
     }
 
     #[test]
