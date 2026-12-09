@@ -159,15 +159,6 @@ pub struct ItemUpdateData {
     pub type_id_list: Option<Vec<i64>>,
 }
 
-/// 物品列表查询排序枚举
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ItemSort {
-    #[serde(rename = "sortIndex-")]
-    SortIndexDesc,
-    #[serde(rename = "sortIndex+")]
-    SortIndexAsc,
-}
-
 /// 物品筛选请求模型
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,8 +167,13 @@ pub struct ItemFilterRequest {
     pub area_id_list: Option<Vec<i64>>,
     /// 物品名，模糊查询
     pub name: Option<String>,
-    /// 排序
-    pub sort: Option<Vec<ItemSort>>,
+    /// 排序（Java `List<String> sort`：数字 / 布尔标量强转为文本，未知键由
+    /// 业务层忽略而非 400 —— Java 的 SortConfig 只注册 sortIndex）
+    #[serde(
+        default,
+        deserialize_with = "crate::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     /// 特殊标记
     pub special_flag: Option<f64>,
     /// 末端物品类型 ID 列表

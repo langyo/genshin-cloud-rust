@@ -108,18 +108,16 @@ pub async fn do_get_list(
         query = query.filter(history_model::Column::TId.is_in(ids));
     }
 
-    // 排序（Java HistoryService.listPage → PgsqlUtils.sortWrapper）：只应用
+    // 排序（Java HistoryService.listPage → PgsqlUtils.sortWrapper，SortConfig
+    // 只注册 updateTime；未知键、无 +/- 后缀的串一律忽略，不报错）：只应用
     // 请求给出的排序键；未给出时 Java 没有 ORDER BY，这里同样不加隐式排序
     // —— 否则无参请求取到的行集与 Java 不同，users 的 key 也随之不同。
     if let Some(sorts) = payload.sort {
         for s in sorts {
-            match s {
-                _utils::models::history::HistorySort::UpdateTimeAsc => {
-                    query = query.order_by_asc(history_model::Column::UpdateTime)
-                },
-                _utils::models::history::HistorySort::UpdateTimeDesc => {
-                    query = query.order_by_desc(history_model::Column::UpdateTime)
-                },
+            match s.as_str() {
+                "updateTime+" => query = query.order_by_asc(history_model::Column::UpdateTime),
+                "updateTime-" => query = query.order_by_desc(history_model::Column::UpdateTime),
+                _ => {},
             }
         }
     }

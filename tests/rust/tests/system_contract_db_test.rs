@@ -249,8 +249,7 @@ async fn action_log_lists_arbitrary_extra_data() {
         None,
         None,
         None,
-        10,
-        1,
+        _utils::models::Pagination::default().resolve(),
     )
     .await
     .expect("extra_data of any shape must decode; the whole page must not fail");
@@ -478,8 +477,8 @@ async fn user_list_supports_the_update_time_sort_key() {
         .await
         .expect("stamp newer user");
 
-    let sort: Vec<_utils::types::UserSort> =
-        serde_json::from_str(r#"["updateTime-"]"#).expect("updateTime- is a valid sort key");
+    let sort: Vec<String> = serde_json::from_str(r#"["updateTime-", 7, "role+", "createTime"]"#)
+        .expect("sort array accepts numeric scalars and unknown keys (Java List<String>)");
     let resp = user_fns::do_list(
         map,
         auth(older, SystemUserRole::Admin),
@@ -493,7 +492,10 @@ async fn user_list_supports_the_update_time_sort_key() {
         None,
     )
     .await
-    .expect("user list with updateTime- sort");
+    .expect(
+        "user list with updateTime- sort; unknown keys / numeric scalars are ignored \
+         like Java instead of failing (修复前未知键与数字元素反序列化即 400)",
+    );
     let wire = serde_json::to_value(&resp).expect("serialize");
     assert_eq!(
         wire["data"]["record"][0]["id"], newer,

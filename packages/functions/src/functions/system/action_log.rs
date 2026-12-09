@@ -7,7 +7,7 @@ use _database::{DatabaseConnectionMap, models::system::sys_action_log as log_mod
 use _utils::{
     db_operations::SafeEntityTrait,
     jwt::AuthInfo,
-    models::{SysActionLogVo, audit_user_ids, wrapper::CommonResponse},
+    models::{PageWindow, SysActionLogVo, audit_user_ids, wrapper::CommonResponse},
     text::escape_like,
 };
 
@@ -27,8 +27,7 @@ pub async fn do_list(
     ipv4: Option<String>,
     is_error: Option<bool>,
     sort: Option<Vec<String>>,
-    size: u64,
-    current: u64,
+    window: PageWindow,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
     let mut query = log_model::Entity::find_safety();
@@ -55,14 +54,15 @@ pub async fn do_list(
         query = query.filter(log_model::Column::IsError.eq(err));
     }
 
-    // 排序：wire 字符串（"createTime+" / "action+" / "updateTime-" 等）→ 列 + 方向。
+    // 排序（Java SysActionLogService.listPage 的 SortConfig 只注册 id /
+    // deviceId / ipv4 / action / isError / updateTime —— **没有 createTime**，
+    // "createTime+" 在 Java 被静默忽略）：wire 字符串（"action+" /
+    // "updateTime-" 等）→ 列 + 方向，未知键 continue（不报错）。
     if let Some(sorts) = sort {
         for s in sorts {
             let (column, desc) = match s.as_str() {
                 "action+" => (log_model::Column::Action, false),
                 "action-" => (log_model::Column::Action, true),
-                "createTime+" => (log_model::Column::CreateTime, false),
-                "createTime-" => (log_model::Column::CreateTime, true),
                 "deviceId+" => (log_model::Column::DeviceId, false),
                 "deviceId-" => (log_model::Column::DeviceId, true),
                 "id+" => (log_model::Column::Id, false),
@@ -84,8 +84,11 @@ pub async fn do_list(
     }
 
     let total = query.clone().count(db).await?;
-    let offset = current.saturating_sub(1).saturating_mul(size);
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query
+        .limit(window.limit)
+        .offset(window.offset)
+        .all(db)
+        .await?;
     // Java SysActionLogController.searchActionLog：对当前页记录各调一次
     // appendUser（creatorId、updaterId）。
     let user_ids = audit_user_ids(&items, |l| l.creator_id, |l| l.updater_id);
@@ -115,7 +118,7 @@ pub async fn do_list(
     let users = crate::functions::api::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
-        "size": size as i64,
+        "size": window.size,
         "record": record,
     })))
     .with_users(users))

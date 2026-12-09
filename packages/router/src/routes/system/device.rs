@@ -8,7 +8,6 @@ use axum::{
 
 use crate::middlewares::ExtractAdmin;
 use _utils::models::{marker::jackson, wrapper::Pagination};
-use _utils::types::DeviceSort;
 
 /// `POST /device/list` 请求体（Java `SysUserDeviceSearchVo`）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,8 +19,13 @@ pub struct DeviceListParams {
     pub device_id: Option<String>,
     /// IPv4（非空白时模糊匹配）
     pub ipv4: Option<String>,
-    /// 排序
-    pub sort: Option<Vec<DeviceSort>>,
+    /// 排序（Java `List<String> sort`：数字 / 布尔标量强转为文本，未知键由
+    /// 业务层忽略而非 400）
+    #[serde(
+        default,
+        deserialize_with = "_utils::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     /// 设备状态（Java `Integer`）
     #[serde(default, deserialize_with = "jackson::optional_i32")]
     pub status: Option<i32>,
@@ -38,17 +42,11 @@ pub async fn list(
     ExtractAdmin(auth): ExtractAdmin,
     Json(payload): Json<DeviceListParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    let size_raw = payload
+    let window = payload
         .pagination
         .as_ref()
-        .and_then(|p| p.size)
-        .unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload
-        .pagination
-        .as_ref()
-        .and_then(|p| p.current)
-        .unwrap_or(1);
+        .unwrap_or(&Pagination::default())
+        .resolve();
 
     match _functions::functions::system::device::do_list(
         db.as_ref(),
@@ -58,8 +56,7 @@ pub async fn list(
         payload.ipv4,
         payload.status,
         payload.sort,
-        size,
-        current as u64,
+        window,
     )
     .await
     {
@@ -128,13 +125,14 @@ mod tests {
 
         let full: DeviceListParams = serde_json::from_value(serde_json::json!({
             "userId": "5", "status": "1", "deviceId": "dev", "ipv4": "192.0.2.1",
-            "sort": ["lastLoginTime-"],
+            "sort": ["lastLoginTime-", 7],
         }))
         .unwrap();
         assert_eq!(full.user_id, Some(5));
         assert_eq!(full.status, Some(1));
         assert_eq!(full.device_id.as_deref(), Some("dev"));
-        assert_eq!(full.sort, Some(vec![DeviceSort::LastLoginTimeReverse]));
+        // Java `List<String> sort`：数字标量强转为文本 "7"（未知键由业务层忽略）
+        assert_eq!(full.sort, Some(vec!["lastLoginTime-".into(), "7".into()]));
 
         // 超出 Integer 范围的 status 在 Jackson 侧同样是反序列化失败
         assert!(

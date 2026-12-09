@@ -42,13 +42,10 @@ use _utils::{
     jwt::AuthInfo,
     models::{
         AreaListRequest, HistoryListRequest, IconListRequest, IconTypeListRequest,
-        ItemFilterRequest, ItemSort, ItemTypeListRequest, MarkerLinkListRequest, Pagination,
-        SysUserVO,
-        notice::{NoticeListRequest, NoticeSort},
+        ItemFilterRequest, ItemTypeListRequest, MarkerLinkListRequest, Pagination, SysUserVO,
+        notice::NoticeListRequest,
     },
-    types::{
-        HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole, UserSort,
-    },
+    types::{HiddenFlag, HistoryEditType, HistoryOperationType, IconStyleType, SystemUserRole},
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1042,7 +1039,7 @@ async fn item_list_with_sort_appends_the_id_tiebreak() {
         .append_query_results([Vec::<marker_item_link::Model>::new()]);
     let db = db_map(mock);
     let payload = ItemFilterRequest {
-        sort: Some(vec![ItemSort::SortIndexDesc]),
+        sort: Some(vec!["sortIndex-".into()]),
         page: Pagination {
             current: Some(2),
             size: Some(50),
@@ -1459,7 +1456,7 @@ async fn notice_list_applies_requested_sort_keys() {
             .collect::<Vec<_>>()]);
     let db = db_map(mock);
     let payload = NoticeListRequest {
-        sort: Some(vec![NoticeSort::IsValidDesc, NoticeSort::SortIndexDesc]),
+        sort: Some(vec!["isValid-".into(), "sortIndex-".into()]),
         ..notice_request()
     };
 
@@ -2023,8 +2020,7 @@ async fn action_log_list_carries_audit_fields_and_users() {
         None,
         None,
         Some(vec!["updateTime-".into()]),
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("action log list");
@@ -2073,8 +2069,7 @@ async fn action_log_unknown_and_blank_action_filters_match_java() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("unknown action returns empty page");
@@ -2105,8 +2100,7 @@ async fn action_log_unknown_and_blank_action_filters_match_java() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("blank action");
@@ -2135,8 +2129,7 @@ async fn device_list_carries_audit_fields_and_ip_region() {
         None,
         None,
         None,
-        10,
-        1,
+        Pagination::default().resolve(),
     )
     .await
     .expect("device list");
@@ -2181,7 +2174,7 @@ async fn user_list_filters_use_escaped_substring_like_and_ignore_empty_role_ids(
         },
         Some("100%_nick".into()),
         Some(vec![SystemUserRole::Admin, SystemUserRole::MapManager]),
-        Some(vec![UserSort::NicknameReverse, UserSort::Id]),
+        Some(vec!["nickname-".into(), "id+".into()]),
         Some("adm_in%1".into()),
     )
     .await
@@ -2223,7 +2216,7 @@ async fn user_list_filters_use_escaped_substring_like_and_ignore_empty_role_ids(
             },
             Some("   ".into()),
             role_ids,
-            Some(vec![UserSort::CreateTimeReverse]),
+            Some(vec!["createTime-".into()]),
             Some(String::new()),
         )
         .await

@@ -120,8 +120,13 @@ pub struct UserListParams {
     pub nickname: Option<String>,
     /// 角色 ID
     pub role_ids: Option<Vec<SystemUserRole>>,
-    /// 排序优先级
-    pub sort: Option<Vec<_utils::types::UserSort>>,
+    /// 排序优先级（Java `List<String> sort`：数字 / 布尔标量强转为文本，
+    /// 未知键由业务层忽略而非 400）
+    #[serde(
+        default,
+        deserialize_with = "_utils::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     /// 用户名
     pub username: Option<String>,
 }

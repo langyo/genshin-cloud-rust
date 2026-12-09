@@ -16,7 +16,7 @@ use _utils::{
     jwt::AuthInfo,
     models::{
         notice::{
-            NoticeAddRequest, NoticeChannel, NoticeListRequest, NoticeListResponse, NoticeSort,
+            NoticeAddRequest, NoticeChannel, NoticeListRequest, NoticeListResponse,
             NoticeUpdateRequest, NoticeVO,
         },
         wrapper::CommonResponse,
@@ -141,27 +141,31 @@ enum NoticeSortKey {
 }
 
 impl NoticeSortKey {
-    /// 排序键 + 是否倒序（请求形态为 `字段+` / `字段-`）。
-    fn of(sort: &NoticeSort) -> (Self, bool) {
-        use NoticeSort::*;
-        match sort {
-            IdAsc => (Self::Id, false),
-            IdDesc => (Self::Id, true),
-            IsValidAsc => (Self::IsValid, false),
-            IsValidDesc => (Self::IsValid, true),
-            SortIndexAsc => (Self::SortIndex, false),
-            SortIndexDesc => (Self::SortIndex, true),
-            TitleAsc => (Self::Title, false),
-            TitleDesc => (Self::Title, true),
-            UpdateTimeAsc => (Self::UpdateTime, false),
-            UpdateTimeDesc => (Self::UpdateTime, true),
-            ValidTimeEndAsc => (Self::ValidTimeEnd, false),
-            ValidTimeEndDesc => (Self::ValidTimeEnd, true),
-            ValidTimeStartAsc => (Self::ValidTimeStart, false),
-            ValidTimeStartDesc => (Self::ValidTimeStart, true),
-            ValidTypeAsc => (Self::ValidType, false),
-            ValidTypeDesc => (Self::ValidType, true),
+    /// 排序键 + 是否倒序（请求形态为 `字段+` 升序 / `字段-` 倒序）。Java
+    /// `PgsqlUtils.toSortConfigurations`：prop 取 `sort[..len-1]`、方向取末
+    /// 字符 +/-，未注册的 prop（或无 +/- 后缀的串）一律忽略 —— None 即忽略。
+    fn of(sort: &str) -> Option<(Self, bool)> {
+        if sort.is_empty() {
+            return None;
         }
+        let (prop, dir) = sort.split_at(sort.len() - 1);
+        let desc = match dir {
+            "+" => false,
+            "-" => true,
+            _ => return None,
+        };
+        let key = match prop {
+            "id" => Self::Id,
+            "title" => Self::Title,
+            "sortIndex" => Self::SortIndex,
+            "validTimeStart" => Self::ValidTimeStart,
+            "validTimeEnd" => Self::ValidTimeEnd,
+            "isValid" => Self::IsValid,
+            "validType" => Self::ValidType,
+            "updateTime" => Self::UpdateTime,
+            _ => return None,
+        };
+        Some((key, desc))
     }
 }
 
@@ -227,10 +231,12 @@ fn compare_notice(
 
 /// Java `PgsqlUtils.sortWrapper(list, sortList)`：按请求顺序组合各键的比较器
 ///（`-` 为倒序），稳定排序 —— 未给出排序键时保持原序。
-fn sort_notices(rows: &mut [notice_model::Model], sorts: &[NoticeSort], now_ms: i64) {
+fn sort_notices(rows: &mut [notice_model::Model], sorts: &[String], now_ms: i64) {
     rows.sort_by(|a, b| {
         for sort in sorts {
-            let (key, desc) = NoticeSortKey::of(sort);
+            let Some((key, desc)) = NoticeSortKey::of(sort) else {
+                continue;
+            };
             let ordering = compare_notice(a, b, key, now_ms);
             let ordering = if desc { ordering.reverse() } else { ordering };
             if ordering != std::cmp::Ordering::Equal {
@@ -483,11 +489,8 @@ mod tests {
         rows.iter().map(|r| r.id).collect()
     }
 
-    fn sorts(values: &[&str]) -> Vec<NoticeSort> {
-        values
-            .iter()
-            .map(|s| serde_json::from_str(&format!("\"{s}\"")).expect("valid sort key"))
-            .collect()
+    fn sorts(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| String::from(*s)).collect()
     }
 
     /// 未给排序键：保持查询原序（Java `sortWrapper` 对空 sortList 原样返回）。

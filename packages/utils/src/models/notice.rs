@@ -16,45 +16,11 @@ pub enum NoticeChannel {
     Web,
 }
 
-/// 公告排序枚举（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig`
-/// 条目：id / title / sortIndex / validTimeStart / validTimeEnd / isValid /
-/// validType / updateTime，`+` 升序、`-` 倒序）
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum NoticeSort {
-    #[serde(rename = "id+")]
-    IdAsc,
-    #[serde(rename = "id-")]
-    IdDesc,
-    #[serde(rename = "isValid+")]
-    IsValidAsc,
-    #[serde(rename = "isValid-")]
-    IsValidDesc,
-    #[serde(rename = "sortIndex+")]
-    SortIndexAsc,
-    #[serde(rename = "sortIndex-")]
-    SortIndexDesc,
-    #[serde(rename = "title+")]
-    TitleAsc,
-    #[serde(rename = "title-")]
-    TitleDesc,
-    #[serde(rename = "updateTime+")]
-    UpdateTimeAsc,
-    #[serde(rename = "updateTime-")]
-    UpdateTimeDesc,
-    #[serde(rename = "validTimeEnd+")]
-    ValidTimeEndAsc,
-    #[serde(rename = "validTimeEnd-")]
-    ValidTimeEndDesc,
-    #[serde(rename = "validTimeStart+")]
-    ValidTimeStartAsc,
-    #[serde(rename = "validTimeStart-")]
-    ValidTimeStartDesc,
-    #[serde(rename = "validType+")]
-    ValidTypeAsc,
-    #[serde(rename = "validType-")]
-    ValidTypeDesc,
-}
-
+/// 公告排序（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig` 条目：
+/// id / title / sortIndex / validTimeStart / validTimeEnd / isValid /
+/// validType / updateTime，wire 形态 `字段+` 升序 / `字段-` 倒序）—— 请求
+/// 模型里按 Jackson `List<String>` 解析（数字 / 布尔标量强转为文本；未知键
+/// 由业务层忽略而非 400）。
 use crate::models::wrapper::Pagination;
 
 /// 公告添加请求（Java `NoticeVo` 字段全部可空，Jackson 缺省 ≡ null）
@@ -86,7 +52,11 @@ pub struct NoticeListRequest {
         deserialize_with = "crate::models::marker::jackson::optional_bool"
     )]
     pub get_valid: Option<bool>,
-    pub sort: Option<Vec<NoticeSort>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     pub title: Option<String>,
     /// 数据转换器（Java `NoticeSearchDto.transformer` 是自由字符串）：未知取值
     /// 原样忽略（Java `HtmlTransformerEnum.find` 返回 null 时内容不变），

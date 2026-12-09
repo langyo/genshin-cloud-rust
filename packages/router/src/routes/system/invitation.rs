@@ -91,17 +91,13 @@ pub async fn list(
     ExtractAdmin(auth): ExtractAdmin,
     Json(payload): Json<InvitationListRequest>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    let size_raw = payload
-        .pagination
-        .as_ref()
-        .and_then(|p| p.size)
-        .unwrap_or(10);
-    let size: u64 = (if size_raw > 200 { 200 } else { size_raw }) as u64;
-    let current = payload
-        .pagination
-        .as_ref()
-        .and_then(|p| p.current)
-        .unwrap_or(1);
+    let default_pagination = Pagination::default();
+    let pagination = payload.pagination.as_ref().unwrap_or(&default_pagination);
+    let window = pagination.resolve();
+    // invitation 的业务层（functions/system/invitation.rs）内部按
+    // (current-1)*size 计算偏移：传 resolve 后的 limit 与夹到 ≥0 的 current，
+    // 偏移与窗口一致；注意该文件不在本流归属内，仅这里取分页参数。
+    let current = pagination.current.unwrap_or(0).max(0) as u64;
 
     match _functions::functions::system::invitation::do_list(
         db.as_ref(),
@@ -109,8 +105,8 @@ pub async fn list(
         payload.code,
         payload.username,
         payload.sort,
-        size,
-        current as u64,
+        window.limit,
+        current,
     )
     .await
     {

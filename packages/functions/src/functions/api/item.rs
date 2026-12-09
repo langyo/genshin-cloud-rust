@@ -19,7 +19,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemSort, ItemUpdateData, ItemVO,
+        ItemAddRequest, ItemFilterRequest, ItemListResponse, ItemUpdateData, ItemVO,
         audit_user_ids, wrapper::CommonResponse,
     },
     text::escape_like,
@@ -423,22 +423,21 @@ pub async fn do_get_list(
 
     let total = query.clone().count(db).await?;
 
-    // 排序（Java ItemMapper.selectPageItem）：请求的排序键在前，恒以 `id ASC`
-    // 收尾作稳定键；未给 sort 时即 `ORDER BY id ASC`。此前未给 sort 时没有
-    // ORDER BY（行序随物理存储漂移），且缺 id 兜底键 —— 同 sort_index 的物品
-    // 翻页时会重复或丢失。
+    // 排序（Java ItemService.listItem 的 SortConfig 只注册 sortIndex；未知键
+    // 忽略）：请求的排序键在前，恒以 `id ASC` 收尾作稳定键；未给 sort 时即
+    // `ORDER BY id ASC`。此前未给 sort 时没有 ORDER BY（行序随物理存储漂移），
+    // 且缺 id 兜底键 —— 同 sort_index 的物品翻页时会重复或丢失。
     let mut select = query;
-    if let Some(sorts) = payload.sort
-        && let Some(sort) = sorts.first()
-    {
-        select = match sort {
-            ItemSort::SortIndexDesc => {
-                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
-            },
-            ItemSort::SortIndexAsc => {
-                select.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc)
-            },
-        };
+    if let Some(sorts) = payload.sort {
+        for sort in sorts {
+            select = match sort.as_str() {
+                "sortIndex-" => {
+                    select.order_by(item_model::Column::SortIndex, sea_orm::Order::Desc)
+                },
+                "sortIndex+" => select.order_by(item_model::Column::SortIndex, sea_orm::Order::Asc),
+                _ => select,
+            };
+        }
     }
     select = select.order_by(item_model::Column::Id, sea_orm::Order::Asc);
 

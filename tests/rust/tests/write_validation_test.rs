@@ -667,9 +667,18 @@ async fn device_list_requires_user_id_and_update_is_idempotent() {
     let auth = stub_auth(1, SystemUserRole::Admin);
 
     // inventory.device.searchPage / scenario.paging.device-default
-    let err = device_fns::do_list(&map, auth.clone(), None, None, None, None, None, 10, 1)
-        .await
-        .unwrap_err();
+    let err = device_fns::do_list(
+        &map,
+        auth.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        _utils::models::Pagination::default().resolve(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(business_message(err), "用户ID不能为空");
 
     let updated = device_fns::do_update(&map, auth, None, Some(1))
