@@ -76,6 +76,9 @@ job 不运行它。
 ## 检查清单
 
 - [ ] 实体经 `impl_safe_operation!` 获得软删除 + 乐观锁
+- [ ] 与列比较的整数带该列的 Rust 类型（`-1i64` / `0i32`）：sqlx 按 SQL 文本
+  缓存预编译语句，同一句 SQL 背后出现两种宽度会在连接池的连接上失败——
+  `source_guard` 测试拒绝裸字面量
 - [ ] DTO 在 `utils` 包，业务层不直接返回 sea-orm `Model`
 - [ ] 路由统一用 `ExtractAuthInfo` + `CommonResponse`
 - [ ] 冒烟测试覆盖至少 list/get/add/update/delete 五个路径

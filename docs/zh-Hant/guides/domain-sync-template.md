@@ -76,6 +76,9 @@ job 不執行它。
 ## 檢查清單
 
 - [ ] 實體經 `impl_safe_operation!` 獲得軟刪除 + 樂觀鎖
+- [ ] 與欄位比較的整數帶該欄位的 Rust 型別（`-1i64` / `0i32`）：sqlx 按
+  SQL 文字快取預編譯語句，同一句 SQL 背後出現兩種寬度會在連線池的連線上
+  失敗——`source_guard` 測試拒絕裸字面量
 - [ ] DTO 在 `utils` 包，業務層不直接返回 sea-orm `Model`
 - [ ] 路由統一用 `ExtractAuthInfo` + `CommonResponse`
 - [ ] 冒煙測試覆蓋至少 list/get/add/update/delete 五個路徑

@@ -500,10 +500,14 @@ Behaviour notes per endpoint:
   string — unknown values are ignored like Java's `HtmlTransformerEnum.find`
   miss (`Unity` conversion itself is not implemented; content passes through
   unchanged), and the list's `createTime` is always `null` (Java's
-  `NoticeDto` has no such field).
+  `NoticeDto` has no such field). A submitted `version` that differs from
+  the stored one answers `data:false` without writing (Java's
+  `OptimisticLockerInnerInterceptor`); an omitted version is not compared.
 - `POST /api/history/get/list` parses `createTimeStart` / `createTimeEnd` as
-  `java.sql.Timestamp` values: numbers are epoch milliseconds (numeric
-  strings accepted), strings ISO-8601. Values beyond the representable range
+  `java.sql.Timestamp` values: integers are epoch milliseconds (all-digit
+  strings accepted), other strings ISO-8601; a JSON float, a string with a
+  fraction or an exponent and a number beyond int64 are rejected with 400,
+  like Jackson. Values beyond the representable range
   fail as an internal error like Java's SQL datetime overflow (500
   `请求失败`).
 - Archive slots (`/system/archive/*`) answer Java
@@ -527,7 +531,10 @@ Behaviour notes per endpoint:
   error `权限不足，无法更新其他用户信息`; `POST
   /system/user/update_password` for another user answers
   `无法更改其他用户的密码！` with no admin bypass (admins use
-  `update_password_by_admin`).
+  `update_password_by_admin`). A missing target user answers `用户不存在`
+  on `update`, `update_password` and `update_password_by_admin`; a wrong old
+  password answers `密码错误` as a business error (Java
+  `SysUserDao.getUserNotNull` / `SysUserService.updatePassword`).
 - `POST /system/user/info/userList` is map-manager-only (the Java gateway
   opens it to any signed-in user); its sort keys now include
   `updateTime+` / `updateTime-` (Java `SysUserDao.searchPage`).

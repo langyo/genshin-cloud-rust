@@ -131,5 +131,7 @@ generate GZIP-compressed blobs on-the-fly from PostgreSQL rather than
 reading from MinIO).
 
 The default local endpoints are `127.0.0.1:5432` (Postgres) and
-`127.0.0.1:6379` (Redis); MinIO defaults to `http://localhost:9000` — see
+`127.0.0.1:6379` (Redis; the archive result cache always uses Redis
+database `1`, hard-coded — see `packages/database/src/lib.rs`); MinIO
+defaults to `http://localhost:9000` — see
 `dev.compose.yml` for the matching docker-compose stack.

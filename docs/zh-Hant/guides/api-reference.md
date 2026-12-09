@@ -187,10 +187,14 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   不存在的公告返回 `data:false` 而非報錯（Java `1 == mapper 結果`）。列表的
   `transformer` 為自由字串，未知取值忽略（對齊 Java
   `HtmlTransformerEnum.find` 未命中；`"Unity"` 轉換未實裝，原樣返回內容）；
-  列表的 `createTime` 恆為 `null`（Java `NoticeDto` 無此欄位）。
+  列表的 `createTime` 恆為 `null`（Java `NoticeDto` 無此欄位）。請求裏的
+  `version` 與庫中版本不同時返回 `data:false` 且不寫庫（Java
+  `OptimisticLockerInnerInterceptor`）；不帶 `version` 不比較。
 - `POST /api/history/get/list`：`createTimeStart` / `createTimeEnd` 按 Java
-  `java.sql.Timestamp` 解析——數字按毫秒（接受數字字串），字串按
-  ISO-8601；超出可表示範圍走內部錯誤（同 Java SQL datetime 溢位 → 500
+  `java.sql.Timestamp` 解析——整數按毫秒（接受全數字字串），其餘字串按
+  ISO-8601；JSON 浮點數、帶小數點或指數的數字字串、超出 int64 的數字
+  返回 400（與 Jackson 一致）；超出可表示範圍走內部錯誤（同 Java SQL
+  datetime 溢位 → 500
   `请求失败`）。
 - 使用者存檔（`/system/archive/*`）對齊 Java `SysUserArchiveService` 文案：
   `last/{slot}` 與 `history/{slot}` 槽位不存在均報 `存档不存在`；
@@ -209,7 +213,10 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
 - `POST /system/user/update` 改他人資料返回業務錯誤
   `权限不足，无法更新其他用户信息`；`POST /system/user/update_password`
   改他人密碼返回 `无法更改其他用户的密码！` 且無管理員例外（管理員改密走
-  `update_password_by_admin`）。
+  `update_password_by_admin`）。目標用戶不存在時 `update`、
+  `update_password` 與 `update_password_by_admin` 均報 `用户不存在`；舊密碼
+  錯誤按業務錯誤報 `密码错误`（Java `SysUserDao.getUserNotNull` /
+  `SysUserService.updatePassword`）。
 - `POST /system/user/info/userList` 收緊為僅 MAP_MANAGER 及以上可調（Java
   閘道對任意登入使用者開放）；排序鍵新增 `updateTime+` / `updateTime-`（Java
   `SysUserDao.searchPage`）。

@@ -134,8 +134,8 @@ Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`
   `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres + Redis，
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、顯式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   執行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-  `write_validation`、`oauth_client_db` 六個二進位目標，不含 `res_db`）、
-  `Python e2e` 回歸與 `Secrets Scan`（`trufflehog`）。
+  `write_validation`、`oauth_client_db`、`system_contract_db` 七個二進位目標，
+  不含 `res_db`）、  `Python e2e` 回歸與 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 觸發策略起僅手動
   `workflow_dispatch` 執行，按 PR 號以 `celestia-devtools` 校驗提交主題。
 - **`pr-title-check.yml`**：自 2026-11-06 觸發策略起僅手動

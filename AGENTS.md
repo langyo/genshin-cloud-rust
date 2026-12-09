@@ -182,7 +182,7 @@ bump 补丁 PR（除非用户明确要求）。
   - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式
     设置 `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只跑 `user_db`、
     `api_db`、`redis_cache_db`、`write_integrity_db`、`write_validation`、
-    `oauth_client_db` 六个二进制。
+    `oauth_client_db`、`system_contract_db` 七个二进制。
   - **本地并行跑多个工作区时**，每个 runner 必须使用**独占的 `DB_SCHEMA`**
     （真库测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
     档案结果缓存在 Redis 1 号库（库号硬编码在 `packages/database/src/lib.rs`，
@@ -190,6 +190,11 @@ bump 补丁 PR（除非用户明确要求）。
     同一个 Redis 会互相读到对方的档案分页，造成假失败或假通过。
   - Windows 上跑真库测试同样须连 IPv4 回环地址（`DB_HOST` / `REDIS_HOST`
     缺省已是 `127.0.0.1`；若显式设置请用 `127.0.0.1` 而非 `localhost`）。
+
+- **绑定宽度规则**：与实体列比较的整数字面量必须带列宽后缀（`-1i64` /
+  `0i32`）。sqlx 按 SQL 文本缓存预编译语句且命中后不再核对参数类型，同一
+  句 SQL 在不同调用点绑定不同宽度会让同一连接上后到的调用一直失败；
+  `source_guard` 测试强制。
 
 - 若未来引入跨仓依赖，一律用 **git 引用**（`branch = "master"`），禁止本地
 

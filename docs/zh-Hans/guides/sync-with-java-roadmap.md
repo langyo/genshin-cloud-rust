@@ -27,7 +27,8 @@ Rust 后端的目标是与 Java 参考实现 `genshin-map-cloud` 功能对齐。
 - 全部七个批次主体已落地，五层贯通（实体 → DTO → 业务 → 路由 → 测试）。
   真库业务断言分布在 `api_db_test.rs`、`write_validation_test.rs`、
   `write_integrity_db_test.rs`、`redis_cache_db_test.rs`、`user_db_test.rs` 与
-  `oauth_client_db_test.rs`（CI `DB integration` job 携带
+  `oauth_client_db_test.rs` 与 `system_contract_db_test.rs`（CI `DB integration`
+  job 携带
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 运行，连不上 Postgres / Redis 时直接失败
   fail-closed），另加本地全栈含 MinIO 运行的 `res_db_test.rs`：覆盖 area
   增删查与事务化级联删除、写路径局部更新 / 校验 / 乐观锁、`item_doc` /
@@ -527,6 +528,15 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
 - **`item_common/delete/{itemId}`** 返回是否真的删掉了一行（未删除的关联行
   `rows_affected == 1`）；重复删除或不存在返回 `data:false`（与 Java
   `ItemCommonService.deleteCommonItem` 的 `delete(...) == 1` 一致）。
+- **`icon_type/add` 缺省 `parentId`**（对齐修复）：Java
+  `IconTypeService.addIconType` 对 null 的 id 与 null 的父级报
+  「图标类型ID不允许与父ID相同，会造成自身父子」；Rust 原先静默建出一个无名
+  根分类。现在缺省与显式 `null` 都返回该业务错误。
+- **业务更新的 `update_time`**（缺陷修复）：每次 `update_safety` 写入都会
+  刷新 `update_time`，且只作用于未软删的行（`del_flag = false`），与
+  MyBatis-Plus 的 `updateFill` 与逻辑删除过滤一致。`Entity::update` 不会
+  调用 `before_save` 钩子，此前更新后 `update_time` 一直是创建时间；读取之后
+  被并发软删的行现在按乐观锁冲突「数据已更新，请刷新后重试」返回。
 
 ### 二进制档案与积分
 
@@ -546,6 +556,15 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
   `c0` 重新编号，同组不同 action 的关联在 `relRefs` 里互相覆盖）；Java 每条
   用随机 UUID（`AccumulatorCache.newId()` → `IdUtil.fastSimpleUUID()`），
   Rust 改用确定性计数器，保证同一份数据多次导出的 md5 稳定。
+- **档案行序确定**（缺陷修复）：`icon_doc`、`tag_doc`、`marker_link_doc`
+  （列表与连线图）以及 `marker_doc` 背后的连线查询都按主键升序读取，
+  `marker_link` 的 `TRIGGER_ALL` / `TRIGGER_ANY` 缓存按首次出现顺序合并。
+  不带 `ORDER BY` 时行序取决于物理布局，同一份数据的 md5 可能在两个进程
+  之间不同（Java 同样没有 `ORDER BY`，继承同样的物理顺序）。
+- **积分审计字段**（缺陷修复）：`score_stat.creator_id` / `updater_id` 记
+  生成者（操作者），`user_id` 记贡献者（Java
+  `ScoreGeneratePunctuateHelper.getScoreData`）。Rust 原先把贡献者写进这
+  三列，贡献者不是用户（id 为 `0`）时违反 `fk-score_stat-creator_id`。
 - **score**：仅 `scope == "PUNCTUATE"` 时生成 / 查询；其它 scope 生成不写库
   返回 `ok`、查询返回空数组（与 Java `ScoreGenerateService` /
   `ScoreDataService` 一致）。`score/data` 每行附带 6 字段的
@@ -571,7 +590,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
   - CI 的 `DB integration` job 现在带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并
     显式设置 `DB_HOST` / `REDIS_HOST`，只跑 `user_db`、`api_db`、
     `redis_cache_db`、`write_integrity_db`、`write_validation`、
-    `oauth_client_db` 六个二进制；
+    `oauth_client_db`、`system_contract_db` 七个二进制；
   - 本地并行跑多个工作区时，每个 runner 必须用独占的 `DB_SCHEMA`（这些
     测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
     档案结果缓存在 Redis 的 1 号库（库号在 `packages/database/src/lib.rs`
@@ -579,6 +598,15 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
     schema 共用一个 Redis 会互相读到对方的档案分页，造成假失败或假通过；
   - Windows 上跑真库测试同样要能连上 IPv4 回环地址（缺省主机已是
     `127.0.0.1`；若显式设置请用 `127.0.0.1` 而不是 `localhost`）。
+- **绑定宽度（贡献者规则）**：sqlx 按连接、按 SQL 文本缓存预编译语句，
+  命中后不再核对参数类型。因此同一句 SQL 的不同调用点必须绑定相同宽度：
+  裸字面量 `-1` 是 `int4`，`i64` 的 id 是 `int8`，在某条连接上先执行的那种
+  宽度会让之后另一种宽度的调用一直失败（"incorrect binary data format in
+  bind parameter N"），直到连接池回收该连接。`icon_type` / `item_type` /
+  `tag_type` 的根分类列表与它们的修改正好是这样一对（表现为间歇性 500）。
+  规则：与列比较的整数必须带该列的 Rust 类型（`-1i64`、`0i32`）。
+  `source_guard` 测试解析整个工作区并拒绝裸字面量或宽度不符的字面量；
+  `write_integrity_db` 在单条物理连接上钉住该故障。
 
 ## 2026-12-09 鉴权与系统域对齐波次
 
@@ -629,6 +657,11 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
   其他用户信息」（不再是真实 403）；**`POST /system/user/update_password`
   改他人密码** → 「无法更改其他用户的密码！」且**没有 Admin 例外**（Java
   同样没有例外；管理员改密走 `update_password_by_admin`）。
+- **用户写路径文案对齐 Java**（`SysUserDao.getUserNotNull`、
+  `SysUserService.updatePassword`）：更新、改密、管理员重置时目标用户不存在
+  都报「用户不存在」（此前是 "User not found"）；旧密码错误按业务错误报
+  「密码错误」（此前是真实 400）；`update_password` 先判「他人」规则再做
+  密码强度检查，与 `SysUserController.updatePassword` 的判定顺序一致。
 - **公告写语义**（对齐 `NoticeService`）：`add` / `update` 的 `channel`
   缺省 / null / 空列表都报「公告频道不能为空」（业务错误，不是 400）；
   `update` 是部分更新（缺省或 `null` 的 `title` / `content` / `sortIndex`
@@ -637,12 +670,17 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
   为当前操作者（Java `Notice.updaterId` 带 `fill = INSERT_UPDATE`）；删除或
   更新不存在的公告返回 `data:false` 而不是报错（Java `1 == mapper 结果`）；
   列表 `transformer` 是自由字符串，未知取值忽略；列表里公告 `createTime`
-  恒为 `null`（Java 的 `NoticeDto` 没有这个字段）。
+  恒为 `null`（Java 的 `NoticeDto` 没有这个字段）。请求里的 `version` 按
+  Java `OptimisticLockerInnerInterceptor` 的语义参与：与库中版本不同返回
+  `data:false` 且不写库（前端回传整个 `NoticeVo`）；不带 `version` 不比较。
 - **`POST /api/history/get/list` 时间过滤按毫秒解析**：
   `createTimeStart` / `createTimeEnd` 在 Java 是 `java.sql.Timestamp` 字段
-  （`HistorySearchDto`）——数字按毫秒、字符串按 ISO-8601；此前 Rust 按
-  秒解析（传毫秒区间静默得到空页）。超出可表示范围走内部错误（Java 同样
-  是 SQL datetime 溢出 → 500「请求失败」）。
+  （`HistorySearchDto`），Jackson 的 `_parseDate` 只接受三种形态：整数
+  （毫秒，须在 int64 内）、全数字字符串（毫秒）与日期时间字符串
+  （ISO-8601，含纯日期）；JSON 浮点数、带小数点或指数的数字字符串、超出
+  int64 的数字在反序列化期失败（400），与 Java 一致。此前 Rust 按秒解析
+  （传毫秒区间静默得到空页）。在 int64 内但超出可表示范围的值走内部错误
+  （Java 同样是 SQL datetime 溢出 → 500「请求失败」）。
 - **存档文案对齐**（Java `SysUserArchiveService`）：`last/{slot}` 与
   `history/{slot}` 槽位不存在都报「存档不存在」（此前 `last` 返回
   `data:null`、`history` 报「槽位不存在」）；`PUT /system/archive/{slot}/

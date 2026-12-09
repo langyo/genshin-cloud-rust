@@ -55,7 +55,8 @@ current status.
 - All seven batches are landed end-to-end (entity → DTO → business → route →
   test). Real-DB business assertions live across `api_db_test.rs`,
   `write_validation_test.rs`, `write_integrity_db_test.rs`,
-  `redis_cache_db_test.rs`, `user_db_test.rs`, and `oauth_client_db_test.rs`
+  `redis_cache_db_test.rs`, `user_db_test.rs`, `oauth_client_db_test.rs`, and
+  `system_contract_db_test.rs`
   (run in the CI `DB integration` job with `GCS_TEST_DB=1 GCS_TEST_REDIS=1`,
   failing closed on Postgres or Redis connection errors), plus `res_db_test.rs`
   (local compose stack with MinIO): area CRUD and transactional cascade delete,
@@ -670,6 +671,18 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   (`rows_affected == 1` on a live link row); a repeat delete or an unknown
   item answers `data:false` (same as Java
   `ItemCommonService.deleteCommonItem`'s `delete(...) == 1`).
+- **`icon_type/add` without a `parentId`** (alignment fix): Java
+  `IconTypeService.addIconType` refuses a null id and a null parent with
+  「图标类型ID不允许与父ID相同，会造成自身父子」; Rust used to create a
+  nameless root instead. An omitted and an explicit `null` `parentId` both
+  answer that business error now.
+- **`update_time` on business updates (bug fix)**: every `update_safety`
+  write stamps `update_time` and only touches live rows (`del_flag = false`),
+  matching MyBatis-Plus `updateFill` and its logic-delete filter.
+  `Entity::update` never runs the `before_save` hook, so updates used to keep
+  the creation time. A row soft-deleted between the caller's read and its
+  write now surfaces as the optimistic-lock conflict
+  「数据已更新，请刷新后重试」.
 
 ### Binary archives and scoring
 
@@ -692,6 +705,18 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   random UUID per relation (`AccumulatorCache.newId()` →
   `IdUtil.fastSimpleUUID()`), Rust switched to a deterministic counter so the
   same data always exports the same md5.
+- **Deterministic archive order (bug fix)**: `icon_doc`, `tag_doc`,
+  `marker_link_doc` (list and graph) and the linkage lookups behind
+  `marker_doc` read their rows in primary-key order, and the `TRIGGER_ALL` /
+  `TRIGGER_ANY` caches of `marker_link` merge in first-seen order. Without an
+  explicit `ORDER BY` the row order is the physical layout, so the md5 of
+  unchanged data could differ between two processes (Java has no `ORDER BY`
+  either and inherits the same layout).
+- **score audit columns (bug fix)**: `score_stat.creator_id` / `updater_id`
+  hold the generating operator and `user_id` the contributor (Java
+  `ScoreGeneratePunctuateHelper.getScoreData`). Rust wrote the contributor
+  into all three, which violated `fk-score_stat-creator_id` whenever the
+  contributor was not a user (id `0`).
 - **score**: generated / queried only when `scope == "PUNCTUATE"`; any other
   scope makes generate answer `ok` without writing and data answer an empty
   array (same as Java `ScoreGenerateService` / `ScoreDataService`).
@@ -719,9 +744,9 @@ the endpoint, what Java does (class + method), what Rust does, and why.
     notice;
   - `res_db` needs MinIO; CI's `DB integration` job does not run it;
   - CI's `DB integration` job now sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-    explicit `DB_HOST` / `REDIS_HOST`, and runs only six binaries: `user_db`,
-    `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`,
-    `oauth_client_db`;
+    explicit `DB_HOST` / `REDIS_HOST`, and runs only seven binaries:
+    `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
+    `write_validation`, `oauth_client_db`, `system_contract_db`;
   - running several workspaces locally in parallel: every runner needs an
     exclusive `DB_SCHEMA` (the tests drop and recreate the tables of the
     configured schema) **and an exclusive Redis instance** — the backend
@@ -732,6 +757,18 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   - running the DB tests on Windows equally requires a reachable IPv4
     loopback (the default host is already `127.0.0.1`; if you set it
     explicitly use `127.0.0.1`, not `localhost`).
+- **Bind widths (contributor rule)**: sqlx caches prepared statements per
+  connection by SQL text and never re-checks the parameter types on a cache
+  hit. Two call sites behind the same SQL text must therefore bind the same
+  integer width — a bare literal `-1` is `int4` while an `i64` id is `int8`,
+  and the width that runs first on a connection makes every later call with
+  the other width fail on it ("incorrect binary data format in bind
+  parameter N") until the pool recycles the connection. The `icon_type` /
+  `item_type` / `tag_type` root lists and their updates were exactly such a
+  pair (intermittent 500s). Rule: an integer compared with a column carries
+  the column's Rust type (`-1i64`, `0i32`). The `source_guard` test parses
+  the workspace and rejects bare or mismatched literals; `write_integrity_db`
+  pins the failure on one physical connection.
 
 ## 2026-12-09 authz and system-domain wave
 
@@ -792,6 +829,12 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   **`POST /system/user/update_password` for another user** answers
   「无法更改其他用户的密码！」 with **no admin bypass** (Java has none either;
   admins change passwords through `update_password_by_admin`).
+- **User write messages aligned with Java** (`SysUserDao.getUserNotNull`,
+  `SysUserService.updatePassword`): updating, re-passwording or resetting a
+  missing user answers 「用户不存在」 (previously "User not found"); a wrong
+  old password answers 「密码错误」 as a business error (previously a real
+  400); `update_password` applies the "other user" rule before the password
+  policy, the order of `SysUserController.updatePassword`.
 - **Notice write semantics** (aligned with `NoticeService`): `add` / `update`
   reject an absent / null / empty `channel` with 「公告频道不能为空」
   (business error, not 400); `update` is a partial update (omitted or `null`
@@ -803,11 +846,19 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   `data:false` instead of an error (Java `1 == mapper result`); the list's
   `transformer` is a free string, unknown values are ignored; the list's
   `createTime` is always `null` (Java's `NoticeDto` has no such field).
+  A submitted `version` is honoured like Java's
+  `OptimisticLockerInnerInterceptor`: one that differs from the stored
+  version answers `data:false` without writing (the frontend posts the whole
+  `NoticeVo` back); an omitted version means no comparison.
 - **`POST /api/history/get/list` time filters parse as milliseconds**:
   `createTimeStart` / `createTimeEnd` are `java.sql.Timestamp` fields in Java
-  (`HistorySearchDto`) — numbers are epoch milliseconds, strings ISO-8601;
-  Rust previously parsed seconds (a millisecond range silently returned an
-  empty page). Values beyond the representable range fail as an internal
+  (`HistorySearchDto`), and Jackson's `_parseDate` accepts exactly three
+  shapes: an integer (epoch milliseconds, within int64), an all-digit string
+  (epoch milliseconds) and a date-time string (ISO-8601, date-only too). A
+  JSON float, a string with a fraction or an exponent and a number beyond
+  int64 fail at deserialization (400), as in Java. Rust previously parsed
+  seconds (a millisecond range silently returned an empty page). A value
+  inside int64 but beyond the representable range fails as an internal
   error (Java hits the SQL datetime overflow → 500 「请求失败」).
 - **Archive slot messages aligned** (Java `SysUserArchiveService`):
   `last/{slot}` and `history/{slot}` on a missing slot both answer

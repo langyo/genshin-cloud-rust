@@ -209,9 +209,9 @@ The server reads process environment variables directly; `just dev`,
   本地全栈 `tests/docker/docker-compose.e2e.yml` 运行；CI 的 `DB integration`
   job 不提供 MinIO，不跑 `res_db`。
 - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式设置
-  `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只运行六个测试二进制：
+  `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只运行七个测试二进制：
   `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-  `write_validation`、`oauth_client_db`。
+  `write_validation`、`oauth_client_db`、`system_contract_db`。
 - **本地并行跑多个工作区时**：每个 runner 必须使用**独占的 `DB_SCHEMA`**
   （真库测试会删并重建所配置 schema 里的表）**以及独占的 Redis 实例**——
   后端把 BinaryMD5 档案结果缓存在硬编码的 Redis 1 号库（库号写死在
@@ -225,9 +225,9 @@ The server reads process environment variables directly; `just dev`,
   missing); run it locally against `tests/docker/docker-compose.e2e.yml`. The
   CI `DB integration` job provisions no MinIO and excludes `res_db`.
 - The CI `DB integration` job sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs only six test
+  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs only seven test
   binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
-  `write_validation`, and `oauth_client_db`.
+  `write_validation`, `oauth_client_db`, and `system_contract_db`.
 - **Running multiple local worktrees in parallel**: every runner needs an
   **exclusive `DB_SCHEMA`** (the tests drop and recreate tables in the
   configured schema) **and an exclusive Redis instance** — BinaryMD5 archive

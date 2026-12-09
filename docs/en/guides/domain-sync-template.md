@@ -162,4 +162,8 @@ fn area_entity_table_name_matches_java() {
 - [ ] DTO/VO fields are `camelCase` (Java parity)
 - [ ] `do_list` supports `hidden_flag` filtering where the Java side does
 - [ ] Route handlers registered in the parent `routes/api/mod.rs`
+- [ ] Every integer compared with a column carries the column's Rust type
+  (`-1i64`, `0i32`): sqlx caches prepared statements by SQL text, so one SQL
+  text behind two widths fails on a pooled connection — the `source_guard`
+  test rejects bare literals
 - [ ] Smoke test asserts table name + key columns
