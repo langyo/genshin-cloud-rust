@@ -163,3 +163,38 @@ pub struct NoticeListResponse {
 pub struct NoticeAddResponse {
     pub id: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `transformer` 是自由字符串（Java `NoticeSearchDto.transformer`：
+    /// `String`），`HtmlTransformerEnum.find` 查不到的取值原样忽略、内容不变。
+    /// 评测 P3（report2.txt #279）的「未知 transformer 取值 Rust 400」：
+    /// 修复前该字段是 `Option<NoticeTransformer>` 枚举，未知值反序列化失败
+    /// 被 400——任何字符串都必须能解析，本用例在未修复代码上失败。
+    #[test]
+    fn notice_list_transformer_is_a_free_string() {
+        for value in ["Unity", "unity", "OTHER", "whatever-value", "", "  Unity  "] {
+            let req: NoticeListRequest = serde_json::from_value(serde_json::json!({
+                "transformer": value,
+            }))
+            .unwrap_or_else(|e| panic!("transformer {value:?} must parse: {e}"));
+            assert_eq!(req.transformer.as_deref(), Some(value), "{value}");
+        }
+        // 缺省 / null → None
+        let req: NoticeListRequest =
+            serde_json::from_value(serde_json::json!({})).expect("missing transformer");
+        assert_eq!(req.transformer, None);
+        let req: NoticeListRequest = serde_json::from_value(serde_json::json!({
+            "transformer": null,
+        }))
+        .expect("null transformer");
+        assert_eq!(req.transformer, None);
+        // 非字符串形态 Jackson 同样拒绝（String 字段）
+        assert!(
+            serde_json::from_value::<NoticeListRequest>(serde_json::json!({"transformer": 5}))
+                .is_err()
+        );
+    }
+}
