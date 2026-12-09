@@ -156,48 +156,6 @@ pub struct PageWindow {
     pub size: i64,
 }
 
-/// 分页字段（Java `Long`）的 Jackson 兼容反序列化：
-///
-/// - 缺省 / `null` → `None`（回落到 Java DTO 的字段缺省值）；
-/// - 整数与整数字符串（`"50"` / `"-1"`）→ 数值（Jackson 数字字符串强转）；
-/// - 空串 / `"null"`（大小写不敏感）字符串 → `None`（同 `jackson` 模块的
-///   wrapper 类型语义）；
-/// - 浮点（`1.5`）、非数字文本、布尔、数组、对象 → 反序列化失败（Spring 400）。
-///
-/// 注意：Jackson ≥ 2.12 的默认 `ACCEPT_FLOAT_AS_INT` 对浮点数实际是**截断**
-/// （`1.5` → `1`），本项目按评测定的口径改为 400 —— 这是登记在案的偏离；
-/// 数字字符串 `"1.5"` 在 Jackson 也是 400，此处一致。
-fn optional_page_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = serde_json::Value::deserialize(deserializer)?;
-    match v {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(Some(i))
-            } else {
-                Err(serde::de::Error::custom(format!(
-                    "invalid page number: {n}"
-                )))
-            }
-        },
-        serde_json::Value::String(s) => {
-            let text = s.trim();
-            if text.is_empty() || text.eq_ignore_ascii_case("null") {
-                return Ok(None);
-            }
-            text.parse::<i64>()
-                .map(Some)
-                .map_err(|_| serde::de::Error::custom(format!("invalid page number: {text}")))
-        },
-        other => Err(serde::de::Error::custom(format!(
-            "invalid page number: {other}"
-        ))),
-    }
-}
-
 /// `Option<Vec<String>>` 字段（Java `List<String>`，排序条件等）：
 /// 缺省 / null → None；每个元素按 Jackson 标量强转（数字 / 布尔 → 其文本表示，
 /// 同 `StringDeserializer`），null 元素跳过（Java 端 `StrUtil.isBlank` 同样
@@ -229,16 +187,29 @@ where
     }
 }
 
+/// 分页参数（Java `PageSearchDto`：`current` / `size` 都是 `Long`），按 Jackson
+/// 标量语义解析——与其它请求模型的整数字段共用 [`jackson::optional_i64`]：
+/// 数字字符串强转（`"50"` → 50）、空串 / `"null"` 视为缺省、浮点截断取整
+/// （`1.5` → 1，`ACCEPT_FLOAT_AS_INT`）；非数字文本、布尔、数组、对象与越界数值
+/// 反序列化失败（Spring 400）。
+///
+/// [`jackson::optional_i64`]: crate::models::marker::jackson::optional_i64
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pagination {
     /// 当前页：缺省 / null → 第 1 页（Java `PageSearchDto.current = 0L`，
     /// `Page` 构造把 ≤1 夹回 1 → offset 0）。
-    #[serde(default, deserialize_with = "optional_page_i64")]
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_i64"
+    )]
     pub current: Option<i64>,
     /// 每页大小：缺省 / null → 10（`PageSearchDto.size = 10L`）；负数 → 全量
     /// （防护上限见 [`MAX_PAGE_SIZE`]）。
-    #[serde(default, deserialize_with = "optional_page_i64")]
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_i64"
+    )]
     pub size: Option<i64>,
 }
 
@@ -589,18 +560,23 @@ mod tests {
         }
     }
 
-    /// 浮点（评测定口径 → 400；Jackson 实际截断 —— 登记偏离）、非数字、
-    /// 布尔、数组、对象一律反序列化失败。
+    /// 浮点按 Jackson `ACCEPT_FLOAT_AS_INT` 截断取整（与其它请求模型的整数字段
+    /// 同一个解析器）；带小数的数字字符串、非数字、布尔、数组、对象与越界数值
+    /// 反序列化失败（Spring 400）。
     #[test]
-    fn pagination_rejects_floats_and_nonsense() {
+    fn pagination_truncates_floats_and_rejects_nonsense() {
+        let p: Pagination = serde_json::from_str(r#"{"current":2.9,"size":50.5}"#).unwrap();
+        assert_eq!(p.current, Some(2));
+        assert_eq!(p.size, Some(50));
+        let p: Pagination = serde_json::from_str(r#"{"current":1.0,"size":-1.5}"#).unwrap();
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.size, Some(-1));
         for body in [
-            r#"{"size":1.5}"#,
             r#"{"size":"1.5"}"#,
             r#"{"size":"abc"}"#,
             r#"{"size":true}"#,
             r#"{"size":[1]}"#,
             r#"{"size":{"a":1}}"#,
-            r#"{"current":1.0}"#,
             r#"{"size":18446744073709551615}"#,
         ] {
             assert!(

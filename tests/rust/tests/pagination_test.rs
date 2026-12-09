@@ -7,7 +7,8 @@
 //!    3.5.3.1, plus the registered `MAX_PAGE_SIZE` guard deviation):
 //!    `size=-1` full fetch (capped), `size=0` empty page, `size=250` honoured
 //!    (was clamped to 200), oversize clamped at the cap, numeric strings
-//!    accepted, floats / non-numeric scalars rejected with a real 400,
+//!    accepted, floats truncated the way Jackson does, other non-numeric
+//!    scalars rejected with a real 400,
 //!    `current<=1` offset 0, wire `size` echoes the request;
 //! 2. category-list `typeIdList` (Java `IconTypeService.listIconType` /
 //!    `ItemTypeService.listItemType`): non-null lists filter verbatim — no
@@ -169,9 +170,10 @@ async fn run_icon_list(body: serde_json::Value) -> (serde_json::Value, Vec<Strin
 // wire parsing: Jackson Long semantics on current / size
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 数字字符串（`"50"` / `"-1"`）与整数都收（Jackson 强转），浮点与其它标量
-/// 保持反序列化失败 —— 路由层因此返回真实 400（修复前：u32 把负数 / 字符串
-/// 一律拒为 400，浮点反而不报错）。
+/// 数字字符串（`"50"` / `"-1"`）与整数都收（Jackson 强转），浮点按
+/// `ACCEPT_FLOAT_AS_INT` 截断取整（与其它请求模型的整数字段同一个解析器），
+/// 其余形态保持反序列化失败 —— 路由层因此返回真实 400（修复前：u32 把负数 /
+/// 字符串一律拒为 400）。
 #[test]
 fn icon_list_request_coercion_matches_jackson_long() {
     let ok: IconListRequest = serde_json::from_value(json!({"current": "2", "size": "50"}))
@@ -187,8 +189,12 @@ fn icon_list_request_coercion_matches_jackson_long() {
         serde_json::from_value(json!({"size": "-1"})).expect("negative numeric string parses");
     assert_eq!(neg_str.page.size, Some(-1));
 
+    let float: IconListRequest =
+        serde_json::from_value(json!({"current": 2.9, "size": 50.5})).expect("floats truncate");
+    assert_eq!(float.page.current, Some(2));
+    assert_eq!(float.page.size, Some(50));
+
     for bad in [
-        json!({"size": 1.5}),
         json!({"size": "1.5"}),
         json!({"size": true}),
         json!({"size": [10]}),
