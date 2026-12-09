@@ -143,7 +143,8 @@ id 播种前先把序列对齐到 `max(id) + 1`（`api_db` 用显式 id 播种 `
   `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres + Redis，
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、显式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   运行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-  `write_validation`、`oauth_client_db`、`system_contract_db` 七个二进制，不含
+  `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
+  `score_parity_test`、`marker_create_validation` 十个二进制，不含
   `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 触发策略起仅手动
   `workflow_dispatch` 运行，按 PR 号以 `celestia-devtools` 校验提交主题。
