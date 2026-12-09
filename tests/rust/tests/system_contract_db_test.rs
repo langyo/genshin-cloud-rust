@@ -109,7 +109,7 @@ where
 /// sea-orm 会按 Relation 生成 FK 约束，而生产 schema（Java 侧）根本不声明
 /// 这些约束 —— `area.parent_id → area.id` 的自引用更是无法按任意顺序建表 /
 /// 灌数据。`item`（creator/updater/area 三个 FK）必须走本变体。
-async fn recreate_table_fklless<E>(db: &sea_orm::DatabaseConnection, entity: E, table: &str)
+async fn recreate_table_without_fks<E>(db: &sea_orm::DatabaseConnection, entity: E, table: &str)
 where
     E: sea_orm::EntityTrait,
 {
@@ -915,7 +915,7 @@ async fn item_add_accepts_null_fields_like_java() {
     recreate_table(db, sys_user::Entity, "sys_user").await;
     // item 的 sea-orm DDL 带 creator/updater/area 三个 FK（生产 schema 并不声明
     // 这些约束，且 area.parent_id 自引用无法直接建表）——走无外键变体。
-    recreate_table_fklless(db, item_model::Entity, "item").await;
+    recreate_table_without_fks(db, item_model::Entity, "item").await;
 
     let uid = seed_user(db, SystemUserRole::MapManager)
         .await
