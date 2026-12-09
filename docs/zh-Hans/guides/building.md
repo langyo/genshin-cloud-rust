@@ -148,7 +148,8 @@ Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`
 - **`ci-cache.yml`**：`CI Cache Policy` 检查（`master` push 或手动触发）。
 - **`docker.yml`**：`Build image`（PR 上验证构建；官方仓 `kongying-tavern`
   的 `master` push 与 `v*` tag 构建并推送 GHCR 生产镜像）。
-- **`docs.yml`**：`docs/**`（或 `docs.yml`）变更时用 `lagrange` 构建多语言
-  文档并部署到 GitHub Pages。
+- **`docs.yml`**：`docs/**`（或 `docs.yml`）变更时检出钉住的 `lagrange`
+  v0.3.48 源码，先构建其 hikari shell 渲染器，再经它构建多语言文档并部署到
+  GitHub Pages。
 
 本地 `just ci` 即为 CI 的等价命令，提交前跑一遍可避免流水线红灯。

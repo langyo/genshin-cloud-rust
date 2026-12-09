@@ -156,7 +156,7 @@ GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
 | `bench.yml` | Criterion benchmarks with a Postgres service (`GCS_TEST_DB=1`, quick-mode flags); informational. |
 | `ci-cache.yml` | `CI Cache Policy` check on `master` push and manual `workflow_dispatch`. |
 | `docker.yml` | `Build image`: verifies the Docker build on PRs; publishes to GHCR on official-repo (`kongying-tavern`) `master` pushes and `v*` tags. |
-| `docs.yml` | On changes under `docs/**` (or `docs.yml`): builds the multilingual site with `lagrange` and deploys to GitHub Pages. |
+| `docs.yml` | On changes under `docs/**` (or `docs.yml`): checks out the pinned `lagrange` v0.3.48 sources, builds its hikari shell renderer, builds the multilingual site through it, and deploys to GitHub Pages. |
 
 Note: CI runs clippy with `-D warnings` across the whole workspace; the
 hand-maintained revision-history file was retired in favor of merged PRs as
