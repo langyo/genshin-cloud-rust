@@ -893,7 +893,7 @@ Fixes made after checking each finding of the second evaluation round
 (2026-12-08) against the frozen Java sources, plus the registrations for cases
 where Java itself is wrong or Rust keeps a hardening of its own. The tag domain
 does not exist on the Java side; its consistency baseline is the neighbouring
-domains (icon / icon_type).
+domains (`icon` / `icon_type`).
 
 ### Configuration traps
 
@@ -1032,10 +1032,16 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   with the frontend's two-day window `[D, D+1]`: that window covers the
   literal times of the Java rows, the Java rows are soft-deleted, and Rust
   rewrites the +08:00 buckets from the same data. Inventory of the Java rows:
-  `SELECT * FROM score_stat WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND
-  del_flag = false AND extract(hour FROM span_start_time) <> 16` (rows
-  written by Rust always start at 16:00:00 UTC). The steps are also in section
-  6 of `deploy/README.md`.
+
+  ```sql
+  -- read-only inventory: rows written by Java
+  -- (rows written by Rust always start at 16:00:00 UTC)
+  SELECT * FROM score_stat
+  WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+    AND extract(hour FROM span_start_time) <> 16;
+  ```
+
+  The steps are also in section 6 of `deploy/README.md`.
 - Unchanged registrations: a history `content` that is not a JSON object makes
   Java fail the whole generation (NPE) while Rust continues with an empty
   object; `score/data` reads at most 100k rows; a null `user_id` is stored
@@ -1143,7 +1149,6 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   restart. A failed create is now followed by a second existence check, and
   an existing bucket counts as ready (the anonymous read policy that follows
   is an idempotent PUT).
-
 
 ### Pagination and list filters
 

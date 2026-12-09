@@ -668,7 +668,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 對照第二輪評測（2026-12-08）逐項核實 Java 凍結倉原始碼後的修復，以及 Java 自身
 行為有誤或 Rust 另有加固時的登記。tag 域在 Java 側不存在，它的一致性基準是相鄰域
-（icon / icon_type）。
+（`icon` / `icon_type`）。
 
 ### 配置陷阱
 
@@ -706,7 +706,7 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 ### 標籤域（tag / tag_type）
 
-Java 側沒有這兩個域；以下是把它們拉到與 icon / icon_type 相同契約的變更。
+Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` 相同契約的變更。
 
 - **`PUT /api/tag/add`** 改答統一信封 `R<Long>`（`data` = 新標籤 id），不再是裸
   `{"id": N}`。**破壞性 wire 變更**——管理端前端不呼叫該路由。
@@ -769,9 +769,16 @@ Java 側沒有這兩個域；以下是把它們拉到與 icon / icon_type 相同
   生成時清不掉（clear 條件按 +08:00 視窗），寬區間查詢會重複計數。切換時按前端的
   兩天視窗 `[D, D+1]` 對每個受影響的日期調一次 `POST /api/score/generate`：該
   視窗正好罩住 Java 行的字面時間，Java 行被軟刪，Rust 按同一批資料重寫 +08:00
-  的桶。盤點 Java 行：`SELECT * FROM score_stat WHERE scope = 'PUNCTUATE' AND
-  span = 'DAY' AND del_flag = false AND extract(hour FROM span_start_time)
-  <> 16`（Rust 寫的行恆是 UTC 16:00:00）。步驟另見 `deploy/README.md` 第六節。
+  的桶。盤點 Java 行：
+
+  ```sql
+  -- 唯讀盤點：Java 寫的行（本後端寫的行 span_start_time 恆為 UTC 16:00:00）
+  SELECT * FROM score_stat
+  WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+    AND extract(hour FROM span_start_time) <> 16;
+  ```
+
+  步驟另見 `deploy/README.md` 第六節。
 - 登記維持：history `content` 不是合法 JSON 物件時 Java 整次生成失敗（NPE），Rust
   按空物件繼續；`score/data` 讀取上限 100k 行；`user_id` 為 null 時落 0。
 - 新增真庫對照測試 `score_parity_test.rs`：手工推算的最小資料集逐鍵比對 Java
@@ -848,7 +855,6 @@ Java 側沒有這兩個域；以下是把它們拉到與 icon / icon_type 相同
   「未設定 MinIO」的狀態執行，所有上傳一直報「服务器参数错误，无法上传图片」
   直到重啟。現在建桶失敗後會複查一次，桶已存在即視為就緒（隨後的匿名讀策略
   是冪等的 PUT）。
-
 
 ### 分頁與列表過濾
 
