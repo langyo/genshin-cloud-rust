@@ -136,13 +136,19 @@ pub async fn do_update(
     Ok(CommonResponse::new(Ok(true)))
 }
 
-// 列表（Java listIconType：typeIdList 为 null 时默认查根分类 parent IN (-1)）
+// 列表（Java IconTypeService.listIconType，IconTypeService.java:48-57：
+// typeIdList 为 null → `parentId IN (-1)`（根分类）；**非 null 时数组原样进
+// `parentId IN (...)`** —— 不滤负数、不回退根分类，`[-1, 5]` 同时取根分类与
+// 5 的子级）
 pub async fn do_list(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     payload: IconTypeListRequest,
 ) -> Result<CommonResponse<IconTypeListResponse>> {
     let db = &db.pg_conn;
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
     let mut query = icon_type_model::Entity::find_safety();
     match payload.type_id_list {
         // Java：null → Collections.singletonList(-1L)（根分类）；不回退全量。
@@ -152,22 +158,28 @@ pub async fn do_list(
         None => {
             query = query.filter(icon_type_model::Column::ParentId.eq(-1i64));
         },
+        // Java：MyBatis-Plus 3.5.3.1 对空集合生成 `parentId IN ()` 的非法 SQL
+        //（AbstractWrapper.inExpression 空集合返回 `()`），PostgreSQL 直接报错
+        // 500。Rust 不复刻该崩溃：空 IN 集合逻辑上不命中任何行，返回空页
+        //（total=0、record=[]，响应字段集不变）—— 登记偏离。
+        Some(ids) if ids.is_empty() => {
+            return Ok(CommonResponse::new(Ok(IconTypeListResponse {
+                total: 0,
+                size: win.size,
+                items: vec![],
+            })));
+        },
+        // 有值（含 -1 / 0 / 负数与正数混用）时按 Java 原样过滤：先滤掉 t > 0
+        // 以外的值、滤空退回根分类的旧行为会把 `[-1, 5]` 缩成 `IN (5)` ——
+        // 丢掉根分类（评测报告「分类列表过滤」项）。
         Some(ids) => {
-            let parents: Vec<i64> = ids.into_iter().filter(|&t| t > 0).collect();
-            if parents.is_empty() {
-                query = query.filter(icon_type_model::Column::ParentId.eq(-1i64));
-            } else {
-                query = query.filter(icon_type_model::Column::ParentId.is_in(parents));
-            }
+            query = query.filter(icon_type_model::Column::ParentId.is_in(ids));
         },
     }
 
     // Java 侧没有 ORDER BY（PageAndTypeSearchDto：current=0、size=10）：不加
     // 隐式排序，无参请求取到的行集才与 Java 一致。
     let total = query.clone().count(db).await? as i64;
-    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
-    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
-    let win = payload.page.resolve();
 
     let items = query.limit(win.limit).offset(win.offset).all(db).await?;
     // Java IconTypeController.listIconType：对当前页记录各调一次 appendUser

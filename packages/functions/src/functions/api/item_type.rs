@@ -257,11 +257,25 @@ pub async fn do_get_list(
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     let mut query = item_type_model::Entity::find_safety()
         .filter(item_type_model::Column::HiddenFlag.is_in(allowed));
-    // self=1 查询子级（前端唯一用法，body typeIdList: [-1] 取根 / [nodeId] 取子级）；
-    // self=0 按 Java 语义查询自身（typeIdList 含 -1 不过滤，否则 id IN typeIdList）
-    // Java listItemType 空 typeIdList 语义：self=0（查自身）→ 空页；self=1
-    //（查子级）→ 根分类（parent IN [-1]）。均不做全量回退。
+    // Java ItemTypeService.listItemType（ItemTypeService.java:53-80）的
+    // typeIdList 口径：self=0（查自身）→ 非空列表原样进 `id IN (...)`（含 -1
+    // 也一样，id=-1 不存在 → 空页），null / 空列表 → 空页（total=0）；
+    // self=1（查子级）→ 非空列表原样进 `parent_id IN (...)`（不滤负数、不
+    // 特判 -1），null / 空列表 → `parent_id IN (-1)`（根分类）。此前 Rust 在
+    // self=0 时「含 -1 就不过滤」返回了全量、在 self=1 混用 `[-1, 5]` 时丢掉
+    // 5 的子级（评测报告「分类列表过滤」项）。
+    //
+    // 保留的登记偏离（PR #104 与前端对齐的树契约）：根类型的判定带
+    // `parent_id = id`（自指顶层）扩展 —— 前端 typeManager 以 `[-1]` 取根。
     let type_list = payload.type_id_list.clone().unwrap_or_default();
+    // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
+    // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
+    // 会让同一连接上后到的调用一直失败。
+    let root_or_self = || {
+        sea_orm::Condition::any()
+            .add(item_type_model::Column::ParentId.eq(-1i64))
+            .add(Expr::col(item_type_model::Column::ParentId).equals(item_type_model::Column::Id))
+    };
     if type_list.is_empty() {
         if !self_flag {
             return Ok(CommonResponse::new(Ok(ItemTypeListResponse {
@@ -270,24 +284,14 @@ pub async fn do_get_list(
                 size: payload.page.resolve().size,
             })));
         }
-        // `-1` 必须带 i64 后缀：与 `ParentId.eq(<i64 id>)` 等调用点共用 SQL 文本，
-        // 而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数类型，宽度不同
-        // 会让同一连接上后到的调用一直失败。
-        query = query.filter(
-            sea_orm::Condition::any()
-                .add(item_type_model::Column::ParentId.eq(-1i64))
-                .add(
-                    Expr::col(item_type_model::Column::ParentId)
-                        .equals(item_type_model::Column::Id),
-                ),
-        );
+        query = query.filter(root_or_self());
     } else if self_flag {
-        // typeIdList 语义（物品类型树）：[-1] 返回根类型（parent_id=-1 或自指顶层），
-        // [nodeId] 返回其子级（parent_id IN typeIdList）
         if type_list.contains(&-1) {
+            // Java：`parent_id IN (typeIdList 原样)`；此处额外并上自指顶层扩展，
+            // 使 `[-1]` / `[-1, 5]` 同时返回根分类（含自指）与 5 的子级。
             query = query.filter(
                 sea_orm::Condition::any()
-                    .add(item_type_model::Column::ParentId.eq(-1i64))
+                    .add(item_type_model::Column::ParentId.is_in(type_list))
                     .add(
                         Expr::col(item_type_model::Column::ParentId)
                             .equals(item_type_model::Column::Id),
@@ -296,7 +300,8 @@ pub async fn do_get_list(
         } else {
             query = query.filter(item_type_model::Column::ParentId.is_in(type_list));
         }
-    } else if !type_list.contains(&-1) {
+    } else {
+        // self=0：Java 原样 `id IN (typeIdList)` —— 不再对 -1 特判跳过滤。
         query = query.filter(item_type_model::Column::Id.is_in(type_list));
     }
 
