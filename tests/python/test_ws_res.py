@@ -172,8 +172,10 @@ png = (
 )
 # MinIO 可用性探测：后端未配置/不可达 MinIO 时（如 CI 不挂 MinIO 服务），
 # res 上传断言整体自跳过——WS 断言不依赖 MinIO，仍照常执行。
+# 探测一个必然不存在的对象：MinIO 可用时答成功信封（空 VO）；未配置 / bucket
+# 缺失答业务错误「存储空间不存在，无法读取文件」（Java 文案，不含 "minio" 字样）。
 st, pr = call("GET", "/api/res/get?filePath=minio_probe_regress.png", token=punctuate)
-MINIO_READY = not (isinstance(pr, dict) and pr.get("error") and "minio" in str(pr.get("message", "")).lower())
+MINIO_READY = st == 200 and isinstance(pr, dict) and pr.get("error") is False
 if not MINIO_READY:
     print("  skip: MinIO 未配置（res 上传/去重断言自跳过）")
 # 对象键 = 客户端 filePath（Java uploadImage 契约）。每次运行用唯一路径，
