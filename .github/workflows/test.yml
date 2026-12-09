@@ -134,7 +134,7 @@ jobs:
           key: ubuntu-cargo-sources-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run DB-backed tests
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --no-fail-fast
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --test tag_domain --test score_parity_test --test marker_create_validation --no-fail-fast
 
   # Live-API python regression (tests/python): provisions Postgres + Redis +
   # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the

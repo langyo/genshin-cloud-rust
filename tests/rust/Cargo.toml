@@ -214,3 +214,29 @@ path = "tests/tag_domain_test.rs"
 [[test]]
 name = "marker_create_validation"
 path = "tests/marker_create_validation_test.rs"
+
+# Config-trap regressions (wave 2 S6): the boolean switches parse through one
+# truth table (TRUST_PROXY_HEADERS, REDIS_REQUIRED), a malformed proxy header
+# falls back instead of answering 500, and REDIS_REQUIRED=true fails closed
+# when no Redis connection exists. Own process for the env vars it sets.
+[[test]]
+name = "config_traps_test"
+path = "tests/config_traps_test.rs"
+
+# Score-generation parity (wave 2 T8): a hand-computed minimal dataset is
+# pushed through the generate path and the resulting score_stat rows are
+# compared key-by-key with the Java projection (null-normalised diff keys,
+# audit keys in the final snapshot, unconditional chars keys). Same GCS_TEST_DB
+# gate as the other *_db suites; only touches its own tables.
+[[test]]
+name = "score_parity_test"
+path = "tests/score_parity_test.rs"
+
+# ICON_PROXY_BASE image rewrite unit tests (wave 2 T3): the rewrite is a
+# Rust-only feature with no Java baseline, so the contract is self-consistency
+# and idempotence — source URLs wrap once, already-proxied URLs (including the
+# historical nested wraps) stay fixed points, urlVariants values follow the
+# main url, and malformed inputs never panic. Pure functions, no database.
+[[test]]
+name = "icon_proxy_test"
+path = "tests/icon_proxy_test.rs"
