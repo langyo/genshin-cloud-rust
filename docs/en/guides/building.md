@@ -139,6 +139,19 @@ instance** (BinaryMD5 results live in hard-coded Redis DB `1` under
 `binmd5:result:{epoch}:…`, see `packages/database/src/lib.rs`). On Windows,
 keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 
+The CI `DB integration` job runs ten DB-backed binaries in one invocation,
+alphabetically, against the same database (`api_db`,
+`marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
+`score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
+`write_integrity_db`, `write_validation`). Two rules keep a suite sound in
+that order: before seeding through an auto-increment id, align the sequence
+to `max(id) + 1` (`api_db` seeds `sys_user` / `marker` with explicit ids and
+never advances it), and never rely on a table another binary happens to
+create (`redis_cache_db` uses the `area` table `api_db` creates) — create it
+yourself. Re-running in the same schema needs a fresh schema and a flushed
+Redis first: the suites leave rows, sequence state and epoch-keyed result
+caches behind.
+
 ## CI
 
 GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under

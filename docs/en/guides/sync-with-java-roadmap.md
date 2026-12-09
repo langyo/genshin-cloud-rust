@@ -55,8 +55,9 @@ current status.
 - All seven batches are landed end-to-end (entity → DTO → business → route →
   test). Real-DB business assertions live across `api_db_test.rs`,
   `write_validation_test.rs`, `write_integrity_db_test.rs`,
-  `redis_cache_db_test.rs`, `user_db_test.rs`, `oauth_client_db_test.rs`, and
-  `system_contract_db_test.rs`
+  `redis_cache_db_test.rs`, `user_db_test.rs`, `oauth_client_db_test.rs`,
+  `system_contract_db_test.rs`, `tag_domain_test.rs`, `score_parity_test.rs`,
+  and `marker_create_validation_test.rs`
   (run in the CI `DB integration` job with `GCS_TEST_DB=1 GCS_TEST_REDIS=1`,
   failing closed on Postgres or Redis connection errors), plus `res_db_test.rs`
   (local compose stack with MinIO): area CRUD and transactional cascade delete,
@@ -171,7 +172,9 @@ the before-record's creator × Asia/Shanghai day bucket.
 
 - **Image URL rewriting unified**: `ICON_PROXY_BASE` now also applies to
 
-icon responses and res `fileUrl` (ddns.minemc.top has no CORS headers).
+icon responses and res `fileUrl` (the dev MinIO image host sends no CORS
+headers). See the 2026-12-09 second fix wave below for the scope and the
+idempotence semantics, which supersede this entry.
 
 - **`item_type` update request** hiddenFlag relaxed to a serde default.
 - **WS contract update**: the latest frontend confirmed the socket.io
@@ -263,7 +266,10 @@ Java `dev-single` reference (Jackson 2.12 request semantics):
 
 - **`POST /api/score/data` and `/generate`** align the requested range to
   +08:00 calendar days (Java `calculateSpan`), so the first and last partial
-  days are no longer dropped.
+  days are no longer dropped. (Correction: the +08:00 alignment is a
+  deliberate Rust choice; Java takes the day boundary from the JVM default
+  zone — UTC in the container deployment. See the 2026-12-09 second fix wave
+  below.)
 
 Deliberately not replicated (Java defects or crashes): Java NPE/500 on a
 missing `isTraverse`, a missing marker `id`, a missing marker `itemList`, a
@@ -744,9 +750,11 @@ the endpoint, what Java does (class + method), what Rust does, and why.
     notice;
   - `res_db` needs MinIO; CI's `DB integration` job does not run it;
   - CI's `DB integration` job now sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-    explicit `DB_HOST` / `REDIS_HOST`, and runs only seven binaries:
-    `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
-    `write_validation`, `oauth_client_db`, `system_contract_db`;
+    explicit `DB_HOST` / `REDIS_HOST`, and runs ten binaries in one
+    invocation, alphabetically (`user_db`, `api_db`, `redis_cache_db`,
+    `write_integrity_db`, `write_validation`, `oauth_client_db`,
+    `system_contract_db`, plus `tag_domain`, `score_parity_test` and
+    `marker_create_validation` added by the second wave);
   - running several workspaces locally in parallel: every runner needs an
     exclusive `DB_SCHEMA` (the tests drop and recreate the tables of the
     configured schema) **and an exclusive Redis instance** — the backend
@@ -877,8 +885,284 @@ the endpoint, what Java does (class + method), what Rust does, and why.
   `SysUserDao.searchPage` registers id / nickname / createTime / updateTime;
   Rust used to answer 400).
 
+## 2026-12-09 second fix wave (config traps / tag domain / scoring / marker and item / resources)
+
+Fixes made after checking each finding of the second evaluation round
+(2026-12-08) against the frozen Java sources, plus the registrations for cases
+where Java itself is wrong or Rust keeps a hardening of its own. The tag domain
+does not exist on the Java side; its consistency baseline is the neighbouring
+domains (icon / icon_type).
+
+### Configuration traps
+
+- **Every boolean switch shares one truth table**
+  (`packages/utils/src/env_flags.rs`): a switch that is off by default turns on
+  only for `1` / `true` / `yes` / `on` (trimmed, case-insensitive) and every
+  other spelling keeps it off — `REDIS_REQUIRED`, `SKIP_ACCESS_POLICY`,
+  `JWT_ACCEPT_HS256`, `TRUST_PROXY_HEADERS`; the switch that is on by default
+  (`WS_AUTH_REQUIRED`) turns off only for `0` / `false` / `no` / `off`. The
+  first three used to compare with the exact string `true`
+  (`REDIS_REQUIRED=TRUE` silently degraded instead of failing closed while
+  Redis was unreachable), while `TRUST_PROXY_HEADERS` trusted the proxy headers
+  as soon as the variable existed (even with the value `false` or empty), so a
+  client could forge its address.
+- **Proxy header parsing** (with `TRUST_PROXY_HEADERS` on): the client address
+  is read from `X-Real-IP` and then `X-Forwarded-For`; a value that is not an
+  IP address (such as `not-an-ip`) is ignored and the next candidate is tried,
+  falling back to the connection address — a malformed value used to become an
+  HTTP 500. Deliberate differences from Java `ClientUtils.getClientIpv4`: the
+  header order is reversed (Java reads `X-Forwarded-For` first); Java also
+  reads `Proxy-Client-IP` / `WL-Proxy-Client-IP` / `HTTP_CLIENT_IP` /
+  `HTTP_X_FORWARDED_FOR`, four equally forgeable headers that Rust ignores;
+  Java accepts IPv4 only, Rust also accepts IPv6.
+- **Scope of `REDIS_REQUIRED`**: it governs `oauth_parse_token` /
+  `oauth_refresh_token` only. Login failure counting and IP rate limiting do
+  not read it — they always fall back to an in-process map when Redis is
+  unavailable.
+- **`RUST_LOG` is honoured**: logs are filtered by `env_logger` directives
+  (such as `debug`, `info,_router=warn`), defaulting to `info`; the level used
+  to be hard-coded, so `RUST_LOG=debug` had no effect. The `LOG_DIR` file
+  output is unchanged.
+- **Deploy script and templates**: `deploy/deploy.sh` strips the blanks around
+  `HOST_PORT`, prints the loopback access URL for `::` / `[::]:` binds the way
+  it already did for `0.0.0.0:`, and reads the health check through a process
+  substitution instead of a pipe (under `pipefail` an early-exiting `grep -q`
+  could make a healthy container look unhealthy); the `REDIS_HOST` /
+  `REDIS_PORT` of `deploy/docker-compose.yml` can be overridden from
+  `deploy/.env` to point at an external Redis; the comments of both
+  `.env.example` templates were rewritten to match the actual runtime
+  behaviour, with placeholder domains for every example address; `just run`
+  loads the root `.env` (shell environment wins, a missing file is ignored, the
+  `run` recipe only).
+- **Every crate inherits the workspace package fields** (`authors` / `edition`
+  / `publish` / `rust-version`), so the declared MSRV applies to each crate.
+- **Documentation site build**: `docs.yml` no longer downloads the newest
+  prebuilt lagrange binary; it checks out the pinned v0.3.48 sources and builds
+  their `packages/webui` renderer (see the building guide).
+
+### Tag domain (tag / tag_type)
+
+Java has neither domain; the following changes bring them onto the same
+contract as icon / icon_type.
+
+- **`PUT /api/tag/add`** answers with the common `R<Long>` envelope (`data` =
+  the new tag id) instead of a bare `{"id": N}`. **Breaking wire change** — the
+  admin frontend does not call this route.
+- **`POST /api/tag/update` and `POST /api/tag_type/update`** are partial
+  updates: absent or `null` fields keep the stored value; `version` is optional
+  — a value that differs from the stored one answers the business error
+  「数据已更新，请刷新后重试」, an absent / `null` one skips the check (the
+  `OptimisticLockerInnerInterceptor` semantics for a null version).
+  `tag_type/update` now stamps `updater_id`; renaming a tag rewrites
+  `tag_type_link.tag_name` as well.
+- **`POST /api/tag/get/list`** now fills `typeIdList` (resolved through
+  `tag_type_link`) and `url` (the icon address, rewritten through
+  `ICON_PROXY_BASE`) with real values — both used to be a constant empty array
+  / empty string; a `typeIdList` filter whose hit set is empty still filters
+  (an empty page); same-name tag rows on one page share one `typeIdList`. The
+  `url` of **`POST /api/tag/get/single/{name}`** is rewritten the same way.
+- **`POST /api/tag_type/get/list`** has one source of truth for the parent
+  condition: `typeIdList` wins (`[-1]` = roots, `[id]` = the direct children of
+  that node, non-positive values are ignored), `parentId` is the single-value
+  fallback, both absent = the root layer. The two conditions used to AND into
+  an always-empty predicate. `isTraverse` is accepted and ignored (Java
+  `listIconType` has no such field either).
+- **`DELETE /api/cache/iconTag`** (and the `/icon_tag` alias) now really
+  invalidates the in-process cache and the Redis result cache of the binary
+  archive — it only broadcast the WS event, so clients kept the stale
+  `tag_doc` md5 until the TTL expired. The `tags` argument can only invalidate
+  as a whole (the blob is all-or-nothing).
+- **`DELETE /api/tag/{tagName}`**: the soft-deleted `tag_type_link` rows now
+  record `updater_id` / `update_time`.
+
+### Score generation (`POST /api/score/generate`)
+
+Corrections made by walking Java `ScoreGeneratePunctuateHelper` step by step.
+The punctuate leaderboard loses its phantom counts; the systematic drop of
+`totalCount` is the intended result of the correction, not lost data.
+
+- **Nulls are normalised before comparing** (alignment fix): Java deserialises
+  every history into a `MarkerDto` and normalises the inputs through the
+  ActionsPre handlers of `getDiffConfig` — a null `hiddenFlag` / `refreshTime`
+  becomes 0, a null text field becomes the empty string, numbers and booleans
+  take their string form. Rust used to keep null, so with Java-era (missing
+  keys) and Rust-era (explicit nulls) histories mixed, `null` versus `0` and
+  `null` versus `""` were each counted as a modification. Audit fields are
+  outside the handlers and stay as they were (`null` versus a value still
+  counts).
+- **The synthesized finalize snapshot carries all four audit keys**
+  (alignment fix): Java `getFinalizeHistory` builds the closing record of a
+  marker without a later history through `BeanUtils.copy(marker, MarkerDto)`,
+  so `creatorId` / `createTime` / `updaterId` / `updateTime` all take part in
+  the comparison. The Rust snapshot carried 11 keys, so every such marker
+  gained four phantom modifications on its last pair.
+- **`chars` always holds the `markerTitle` / `content` keys** (alignment fix):
+  Java accumulates both keys for every adjacent pair of records
+  unconditionally (the key lands at distance 0 too); Rust used to accumulate
+  only when the distance was greater than 0, so `score/data` could expose an
+  empty `chars`.
+- **Levenshtein counts UTF-16 code units** (alignment fix): Java
+  `DiffUtils.Levenshtein` iterates code units, so inserting or deleting one
+  astral-plane character (emoji, Extension-B hanzi) costs 2. 😀 and 😂 are at
+  distance 1 (they share the high surrogate). BMP-only texts keep their
+  distances.
+- **`startTime` / `endTime` outside the representable range** (defect fix): a
+  failed parse used to fall back to "now", so an absurd generate request
+  cleared and rewrote the `score_stat` buckets around "today". The window now
+  saturates to the database range (`0001-01-02` / `9999-01-01`, a day of margin
+  on each side for the +08:00 day alignment), answers `ok`, and neither clears
+  nor writes a row.
+- **Time-zone baseline (registered)**: Rust works on +08:00 day boundaries
+  throughout (the same days the frontend date picker selects). Java takes the
+  boundary from the JVM default zone (`TimeUtils.toFirstSecondOfDay` uses
+  `Calendar.getInstance()`); with the Docker deployment shipped in the
+  repository (no `TZ` on the api container) the JVM runs UTC, so the +08
+  `[D 00:00, D+1 00:00)` picked in the frontend is effectively the +08 window
+  `[D 08:00, D+2 08:00)`, and the literal times stored in `score_stat`
+  differ. **The 2026-11 wave entry above ("aligned to +08:00 calendar days
+  (Java `calculateSpan`)") presents Java as +08:00-aligned; this entry
+  supersedes it.** (Whether the test server sets `TZ` was not verified.)
+- **One-time cleanup at cutover (operations)**: Java-era `score_stat` rows
+  left in the database are not cleared when Rust regenerates (the clear
+  condition uses the +08:00 window), and wide-range queries double count
+  them. At cutover, call `POST /api/score/generate` once per affected day `D`
+  with the frontend's two-day window `[D, D+1]`: that window covers the
+  literal times of the Java rows, the Java rows are soft-deleted, and Rust
+  rewrites the +08:00 buckets from the same data. Inventory of the Java rows:
+  `SELECT * FROM score_stat WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND
+  del_flag = false AND extract(hour FROM span_start_time) <> 16` (rows
+  written by Rust always start at 16:00:00 UTC). The steps are also in section
+  6 of `deploy/README.md`.
+- Unchanged registrations: a history `content` that is not a JSON object makes
+  Java fail the whole generation (NPE) while Rust continues with an empty
+  object; `score/data` reads at most 100k rows; a null `user_id` is stored
+  as 0.
+- New DB-backed parity test `score_parity_test.rs`: a hand-computed minimal
+  dataset compared key by key with the Java projection.
+
+### Marker create, item create, token header
+
+- **`PUT /api/marker/single` (create) requires a well-formed position**: a
+  missing or `null` `position` answers the business error 「点位坐标不能为空」;
+  anything but "x,y — two finite numbers" answers 「点位坐标格式不正确」. Both
+  are refused before any SQL and write nothing. Java has no such check: a
+  coordinate-less create ends in a 500 on Java (an empty body NPEs on
+  `itemList.parallelStream()`; the `position` column is NOT NULL without a
+  default), so no Java contract ever stores a marker without coordinates.
+  **The `position` entry of "request fields relaxed to serde defaults" in the
+  2026-10 wave above is void from this wave on**; the other fields
+  (`markerTitle` / `itemList` / `markerCreatorId` / `hiddenFlag`) are
+  unchanged.
+- **Null semantics of `PUT /api/item/add`** (Jackson alignment): a `null` or
+  missing `defaultContent` is stored as NULL (the extractor used to answer
+  400); a `null` or missing `defaultCount` becomes 1 (Java stores the column
+  default 1; Rust used to store 0); a `null` or missing `typeIdList` creates
+  no type link (previously 400). An explicit non-empty list is still validated
+  with 「类型ID错误」.
+- **RS256 token headers carry `kid`** (RFC 7515 §4.1.4): the current signing
+  key is `genshin-cloud-rsa-v1`, so an external verifier can pick the key from
+  the JWKS; HS256 mode carries no `kid`. The Java JWS header is only
+  `{"alg":"RS256"}`.
+- **The `transformer` of the notice list is a free string**: unknown values are
+  ignored and the content is returned as is (Java `HtmlTransformerEnum.find`
+  returns null). Fixed in wave one; this wave adds a regression test that
+  needs no database.
+- Unchanged registrations: the `transformer=Unity` rich-text conversion is
+  still unported (see the authz and system-domain wave above); adjacent
+  Jackson scalar-coercion differences (the real frontends never send these
+  shapes): a numeric-string `ItemAddRequest.areaId` is 200 on Java / 400 on
+  Rust, a numeric `markerTitle` is coerced on Java / 400 on Rust, an unknown
+  notice `channel` string is accepted on Java / 400 on Rust; a missing notice
+  `title` becomes the empty string on Rust versus a 500 on Java.
+
+### Resource upload and image proxy rewriting
+
+- **`PUT /api/res/upload/image`** (aligned with Java
+  `ResourceController.uploadImage` and `ResourceService.uploadImage`):
+  - `filePath` is read from the multipart form field and from the `?filePath=`
+    query parameter (Java `@ModelAttribute` binds both channels); when both
+    carry a value the form field wins — a Rust decision, not Java behaviour.
+  - Only the file part named `file` is uploaded (Java `@RequestParam("file")`);
+    other file parts are ignored.
+  - Failure copy and validation order follow Java (HTTP 200 + `errorStatus:
+    500`): no file → 「请上传有效图片文件」; MinIO not configured →
+    「服务器参数错误，无法上传图片」; blank `filePath` → 「文件路径不能为空」;
+    bucket missing → 「存储空间不存在，无法上传文件」; path already exists →
+    「当前文件已存在，请更换文件路径」; write failed → 「文件上传失败」. The
+    MinIO error details only go to the server log.
+- **`GET /api/res/get`**: a missing bucket / unconfigured MinIO answers
+  「存储空间不存在，无法读取文件」; **the role gate tightened from any
+  signed-in user to MAP_PUNCTUATE** — the MAP_PUNCTUATE group of the Java
+  gateway `bootstrap.yml` contains `/api/res/**` regardless of method, the
+  same as upload. The evaluation's permission matrix did not cover this
+  endpoint, and whether the live Nacos gateway configuration matches the
+  repository was not verified; the frontend logs out on any 401/403, so a live
+  configuration that really admits lower roles would show a behaviour
+  difference here.
+- **`ICON_PROXY_BASE` image URL rewriting** (Rust-only, no Java counterpart;
+  the 2026-10 second-wave entry above is superseded by this one):
+  - Unset / blank / slashes-only = off. Output shape
+    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<source URL>`. The trigger is an
+    address containing the host of the dev MinIO image store (no CORS headers,
+    so browser-side fetch is blocked); the host of a rewritten address must be
+    on the `/cdn/img-proxy` allowlist (pinned by a router unit test).
+  - **Idempotent**: an address already in proxy form is unwrapped to its
+    source first and rewrapped with the current base, so it never gains a
+    second layer. After the admin frontend resubmits an uploaded `fileUrl` as
+    an icon address, reading it back still yields exactly one layer; addresses
+    wrapped several times in the past heal on read (up to 4 layers collapse to
+    one; deeper pathological nesting is returned unchanged).
+  - Where it applies (read paths only; write paths do not rewrite, the
+    database keeps the address exactly as the client submitted it): ① `url`
+    and every string value of `urlVariants` in the icon list / single
+    responses; ② the `icon_doc` binary archive; ③ `tag.url` in the `tag_doc`
+    binary archive and the `url` of the tag single / list responses; ④ the
+    uploaded `fileUrl`.
+  - The archive rewrite happens while the blob is built and is cached with
+    it, so after the base changes an old archive lingers for at most one TTL
+    (1 hour).
+- **Deliberate deviations (Rust hardening)**: the upload MIME allowlist
+  (png / jpeg / gif / webp) plus a magic-byte check — Java limits the content
+  type in no way, so any file lands in object storage and is served from its
+  public domain (stored XSS); object-key sanitising (rejects `..` traversal,
+  backslashes and control characters, normalises a leading `/` away); 16 MiB
+  per file (Java: about 10 MiB); a non-404 storage error on `res/get` is
+  reported explicitly as 「读取文件失败」 — Java `objectExists` swallows every
+  exception and returns false.
+- Registered difference: the image bucket is fixed to `images` in Rust (created
+  at startup with an anonymous read policy); Java takes it from the
+  `MINIO_BUCKET_IMAGE` configuration.
+
+### Running and testing
+
+- **The CI `DB integration` job now runs ten binaries** (one invocation,
+  alphabetical, same database): `api_db`, `marker_create_validation`,
+  `oauth_client_db`, `redis_cache_db`, `score_parity_test`,
+  `system_contract_db`, `tag_domain`, `user_db`, `write_integrity_db`,
+  `write_validation`.
+- **Two rules for running in that shared order**: ① before seeding through an
+  auto-increment id, align the sequence to `max(id) + 1` — `api_db` seeds
+  `sys_user` / `marker` with explicit ids and never advances the sequence, so
+  the next auto-increment insert hits the primary key (`write_validation` and
+  `marker_create_validation` both do this); ② never rely on a table another
+  suite created (`redis_cache_db` uses the `area` table that `api_db`
+  creates).
+- Local reproduction: always recreate the exclusive schema and `FLUSHALL` the
+  exclusive Redis first — the suites leave rows, sequence state and
+  epoch-keyed result caches behind, and a second round in the same database can
+  fail spuriously (CI starts from a fresh database and is not affected).
+- The purpose of every test target is in its `[[test]]` comment in
+  `tests/rust/Cargo.toml`; the new `config_traps_test` and `icon_proxy_test`
+  need no database.
+
 ## Follow-ups
 
 - Remaining gap items live in the iteration backlog (root `PLAN.md`) and
 
 land through the master-based PR flow.
+
+Left open by the 2026-12-09 second fix wave: confirm the role group the live
+Java gateway (Nacos) applies to `/api/res/**`; confirm the `TZ` of the Java
+container on the test server; the `transformer=Unity` rich-text conversion;
+making the image bucket configurable; the login access policies (separate
+PR).

@@ -120,7 +120,25 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
    本地 / CI 环境可以用 `scripts/seed_oauth_client.py` 播种假客户端（`{noop}`
    编码，拒绝写非 loopback 的库）。
 
-## 六、当前线上归属
+## 六、从 Java 后端切换过来时的一次性清理
+
+评分统计（`score_stat`）的日界口径两端不同：Java 取 JVM 默认时区（容器未设
+`TZ` 即 UTC），本后端固定按 +08:00。与 Java 共用过同一个库时，库里会残留 Java
+写的 `score_stat` 行——本后端再生成时清不掉它们，宽区间查询会重复计数。切换后
+做一次清理：
+
+```sql
+-- 只读盘点：Java 写的行（本后端写的行 span_start_time 恒为 UTC 16:00:00）
+SELECT * FROM genshin_map.score_stat
+WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+  AND extract(hour FROM span_start_time) <> 16;
+```
+
+对盘点出的每个日期 `D`，按前端的两天窗口 `[D, D+1]` 调一次
+`POST /api/score/generate`：该窗口正好罩住 Java 行的字面时间，Java 行被软删，
+同一批数据按 +08:00 重新写桶。详见文档站的 Java 同步路线图（2026-12-09 第二波）。
+
+## 七、当前线上归属
 
 > 发布/生产状态属于维护者义务：每次正式部署或环境交接后在此登记；「未定」即状态未定，由维护者填写。
 

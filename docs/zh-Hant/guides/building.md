@@ -122,6 +122,15 @@ schema 裏的表）**和獨佔的 Redis 實例**（BinaryMD5 結果快取在硬�
 1 號庫，見 `packages/database/src/lib.rs`，鍵形如 `binmd5:result:{epoch}:…`）。
 Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`。
 
+CI 的 `DB integration` job 在同一個庫裏按字母序一次呼叫執行十個真庫二進位目標
+（`api_db`、`marker_create_validation`、`oauth_client_db`、`redis_cache_db`、
+`score_parity_test`、`system_contract_db`、`tag_domain`、`user_db`、
+`write_integrity_db`、`write_validation`）。在這個順序下要守住兩條規則：用自增
+id 播種前先把序列對齊到 `max(id) + 1`（`api_db` 用顯式 id 播種 `sys_user` /
+`marker` 且不推進序列）；不要依賴別的二進位目標恰好建好的表（`redis_cache_db`
+用的是 `api_db` 建的 `area` 表），自己建。在同一個 schema 裏重複執行前先重建
+schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結果快取。
+
 ## CI（GitHub Actions）
 
 `.github/workflows/` 下共有 11 個工作流：

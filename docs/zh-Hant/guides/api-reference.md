@@ -35,7 +35,7 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 | marker_link_doc | `/marker_link_doc` | 打點關聯導出 |
 | icon_doc | `/icon_doc` | 圖標歸檔導出（單 blob） |
 | tag_doc | `/tag_doc` | 圖標標籤歸檔導出（單 blob） |
-| res | `/res` | 資源上傳（MinIO，物件鍵 = 客戶端 filePath）與去重探測 `get` |
+| res | `/res` | 資源上傳（MinIO，物件鍵 = 客戶端 filePath）與去重探測 `get`；兩個端點均要求 MAP_PUNCTUATE 及以上角色 |
 
 > `*_doc` 系列對應 Java 側 BinaryMD5 壓縮歸檔匯出能力。比對兩端檔案時需注意：
 > BETA（`hidden_flag = 2`）分組會作為獨立分頁匯出給有權限的角色（Java 因
@@ -143,11 +143,35 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
 - `DELETE /api/item_common/delete/{itemId}`：僅當軟刪到一條未刪除關聯列
   （`rows_affected == 1`，Java `ItemCommonService.deleteCommonItem`）時返回
   `data:true`，重複刪除或不存在返回 `data:false`。
-- `PUT /api/marker/single`：`markerCreatorId` 恆為調用者（Java 2026-08-13
-  修復）。`POST /api/marker/single`：未攜帶的 `markerTitle` / `position` /
+- `PUT /api/marker/single`（新增點位）：`markerCreatorId` 恆為調用者（Java
+  2026-08-13 修復）；`position` 必填——缺失或 `null` 返回業務錯誤
+  `点位坐标不能为空`，不是「x,y 兩個數字」返回 `点位坐标格式不正确`，兩條都在
+  任何寫入之前拒絕（Java 沒有這層校驗，缺座標的請求以 500 收場）。
+  `POST /api/marker/single`：未攜帶的 `markerTitle` / `position` /
   `hiddenFlag` / `picture` / `pictureCreatorId` 保持原值；`itemList` 缺省或為
   `null` 時不動現有關聯，顯式提交的列表（含 `[]`）才全量替換。history 行、
   點位行與物品關聯在同一事務內提交。
+- `PUT /api/item/add`：`defaultContent` 為 `null` 或缺省時落 NULL，
+  `defaultCount` 為 `null` 或缺省時落 1（欄位預設值，Java
+  `ItemService.createItem`），`typeIdList` 為 `null` 或缺省時不建類型關聯
+  ——此前這三種形態被提取器以 400 拒絕；顯式提交的非空列表仍校驗
+  `类型ID错误`。
+- `PUT /api/tag/add` 答統一信封（`data` = 新標籤 id），不再是裸 `{"id": N}`。
+  `POST /api/tag/update`、`POST /api/tag_type/update` 為部分更新：缺省或
+  `null` 保持原值；攜帶與庫中不同的 `version` 返回業務錯誤
+  `数据已更新，请刷新后重试`，缺省 / `null` 不校驗。`POST /api/tag/get/list`
+  的 `typeIdList`（按 `tag_type_link` 反查）與 `url`（經 `ICON_PROXY_BASE`
+  改寫）為真實值。`POST /api/tag_type/get/list`：`typeIdList` 優先
+  （`[-1]` = 根、`[id]` = 直接子級），`parentId` 為單值回退，都缺省 = 根。
+  tag 域在 Java 側不存在。
+- `PUT /api/res/upload/image`：`filePath` 取 multipart 表單欄位或 `?filePath=`
+  查詢參數（同時有值取表單欄位）；只有名為 `file` 的檔案欄位參與上傳。失敗
+  文案與校驗順序對齊 Java（HTTP 200 + `errorStatus: 500`）：
+  `请上传有效图片文件` → `服务器参数错误，无法上传图片` → `文件路径不能为空` →
+  `存储空间不存在，无法上传文件` → `当前文件已存在，请更换文件路径` →
+  `文件上传失败`。Rust 加固（Java 無）：內容類型白名單 + 檔案頭校驗、物件鍵
+  清洗、單檔 16 MiB。`GET /api/res/get` 未命中返回空字串 VO；bucket 缺失 /
+  MinIO 未設定報 `存储空间不存在，无法读取文件`。
 - `POST /api/marker/get/id`、`/get/list_byinfo`、`/get/list_byid` 與
   `DELETE /api/marker_link/delete`：ID 列表接受數字字串，列表內的 null
   元素跳過。
@@ -226,7 +250,13 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   `ok`、查詢返回空陣列（Java `ScoreGenerateService` / `ScoreDataService`）。
   `data` 每列附帶 6 欄位 `user` 物件（`username` / `nickname` / `qq` /
   `phone` / `logo` / `remark`，均可空），包含已軟刪使用者（Java
-  `selectUserWithDelete`），使用者不存在時 6 欄位全為 `null`。
+  `selectUserWithDelete`），使用者不存在時 6 欄位全為 `null`。`generate` 的差分
+  口徑對照 Java `ScoreGeneratePunctuateHelper`：null 與 0 / 空字串等價後再比較，
+  合成的收尾快照帶全審計鍵，`chars` 恆含 `markerTitle` / `content`（距離 0
+  也寫），Levenshtein 按 UTF-16 碼元計。`startTime` / `endTime` 超出可表示
+  範圍時飽和到資料庫範圍並返回 `ok`，不觸碰任何行。日界按 +08:00 是 Rust 的
+  有意選擇（Java 取 JVM 預設時區）；切換時的清理步驟見 `deploy/README.md`
+  第六節與同步路線圖的 2026-12-09 第二波。
 
 ## HTTP 框架層約定
 
