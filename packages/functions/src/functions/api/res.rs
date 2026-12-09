@@ -175,10 +175,11 @@ async fn stat_build_send(
 /// Store uploaded images in MinIO and return their public URLs.
 ///
 /// Returns [`ResourceUploadVo`] (`{"filePath": ..., "fileUrl": ...}`) for the
-/// first uploaded file (对齐 Java `ResourceUploadVo` 契约).
+/// first uploaded file (对齐 Java `ResourceUploadVo` 契约：`filePath` 回显
+/// 对象键，`fileUrl` 为公开访问地址、过 `ICON_PROXY_BASE` 代理改写）。
 ///
-/// Fails explicitly when MinIO is not configured — a silent success would
-/// drop the upload on the floor and return a URL that doesn't exist.
+/// MinIO 未配置时按 Java 文案显式报错——静默成功会把上传丢在地上并返回
+/// 一个不存在的 URL。
 pub async fn do_upload_image(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -187,8 +188,18 @@ pub async fn do_upload_image(
 ) -> Result<CommonResponse<ResourceUploadVo>> {
     auth.require_non_anonymous()?;
 
-    // 配置缺失对齐 Java `uploadImage` 的「服务器参数错误，无法上传图片」
-    // 业务文案（HTTP 200 + errorStatus 500）；细节进日志供运维定位。
+    // 校验顺序对齐 Java `uploadImage`：file == null →「请上传有效图片文件」；
+    // 配置缺失 →「服务器参数错误，无法上传图片」；filePath 空白 →
+    // 「文件路径不能为空」。多错并存时两端给同一个文案。
+    // Java `@RequestParam("file")`：只认名为 file 的文件字段，缺文件报
+    // 「请上传有效图片文件」（router 层已按字段名过滤，这里兜底空载荷）。
+    let f = payload
+        .into_iter()
+        .next()
+        .ok_or_else(|| DomainError::Business("请上传有效图片文件".into()))?;
+
+    // 配置缺失走 Java 同款业务文案（HTTP 200 + errorStatus 500）；细节进
+    // 日志供运维定位。
     let client = db.minio_conn.clone().ok_or_else(|| {
         tracing::error!(
             "res upload refused: MinIO is not configured (set MINIO_BASE_URL, MINIO_ACCESS_KEY, MINIO_SECRET_KEY)"
@@ -201,13 +212,6 @@ pub async fn do_upload_image(
     let public_base = std::env::var("MINIO_PUBLIC_BASE_URL").unwrap_or_else(|_| {
         std::env::var("MINIO_BASE_URL").unwrap_or_else(|_| "http://localhost:9000".into())
     });
-
-    // Java `@RequestParam("file")`：只认名为 file 的文件字段，缺文件报
-    // 「请上传有效图片文件」（router 层已按字段名过滤，这里兜底空载荷）。
-    let f = payload
-        .into_iter()
-        .next()
-        .ok_or_else(|| DomainError::Business("请上传有效图片文件".into()))?;
 
     // MIME 白名单（含魔数校验）是 Rust 侧安全加固：对象存储域名下直出
     // HTML / SVG 会成为存储型 XSS，Java 无任何类型限制。刻意偏离，保留。

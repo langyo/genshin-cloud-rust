@@ -39,7 +39,8 @@ pub const IMAGE_PROXY_TRIGGER_HOST: &str = "ddns.minemc.top";
 /// 本后端图片代理路由的 path + query 前缀（改写输出的固定形态）。
 const IMAGE_PROXY_ROUTE: &str = "/cdn/img-proxy?u=";
 /// 解包嵌套代理层的上限：正常数据最多两层（历史缺陷产生的二次包裹），
-/// 这里留出余量；超过上限视为**已是代理地址**原样返回，不再包裹。
+/// 这里留出余量；恰好 ≤4 层的包裹收敛为单层，更多层的病态嵌套视为
+/// **已是代理地址**原样返回，不再包裹。
 const IMAGE_PROXY_MAX_UNWRAP: usize = 4;
 
 /// `ICON_PROXY_BASE` 的取值：未设置 / 空白 / 仅斜杠时返回 None（改写关闭）。
@@ -81,17 +82,17 @@ pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> Strin
         return url.to_string();
     }
     let mut current = url.to_string();
-    for _ in 0..IMAGE_PROXY_MAX_UNWRAP {
-        match unwrap_image_proxy(&current) {
-            Some(inner) => current = inner,
-            // 已解到源站地址：按当前 base 归一化（源站直链 → 一层包裹；
-            // 同 base 的既有包裹 → 编码确定性保证输出与输入逐字节相同）。
-            None => {
-                return format!("{base}{IMAGE_PROXY_ROUTE}{}", urlencoding::encode(&current));
-            },
-        }
+    // 解包至多 IMAGE_PROXY_MAX_UNWRAP 层（正常数据 ≤2 层，4 层是充足余量），
+    // 必然落到「非代理形态」的源站地址：按当前 base 归一化（源站直链 → 一层
+    // 包裹；同 base 的既有包裹 → 编码确定性保证输出与输入逐字节相同）。
+    for _ in 0..=IMAGE_PROXY_MAX_UNWRAP {
+        let Some(inner) = unwrap_image_proxy(&current) else {
+            return format!("{base}{IMAGE_PROXY_ROUTE}{}", urlencoding::encode(&current));
+        };
+        current = inner;
     }
-    // 超过解包上限仍是代理形态：视为已代理地址，原样返回（不再叠加包裹）。
+    // 解包上限用尽仍是代理形态（≥5 层的病态嵌套）：视为已是代理地址，
+    // 原样返回，不再叠加包裹。
     url.to_string()
 }
 

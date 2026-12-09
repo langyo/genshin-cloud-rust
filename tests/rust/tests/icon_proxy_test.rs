@@ -115,11 +115,21 @@ fn double_wrapped_history_collapses_to_single_wrap() {
     assert_eq!(rewrite_image_url_with_base(&healed, Some(BASE)), healed);
 }
 
-/// 深层嵌套（超出解包上限）不再叠加包裹，原样返回。
+/// 历史缺陷产生的多层包裹：解包上限内（≤4 层）收敛回单层，超出上限
+/// （≥5 层的病态嵌套）原样返回、不再叠加。
 #[test]
-fn deeply_nested_input_is_returned_as_is() {
+fn nested_wraps_heal_within_limit_and_stop_beyond() {
+    let single = wrapped(SOURCE, BASE);
+    // 4 层嵌套仍收敛为恰好一层。
     let mut url = SOURCE.to_string();
-    for _ in 0..8 {
+    for _ in 0..4 {
+        url = wrapped(&url, BASE);
+    }
+    assert_eq!(rewrite_image_url_with_base(&url, Some(BASE)), single);
+
+    // 5 层起超出解包上限：原样返回（已是代理地址，不再叠加包裹）。
+    let mut url = SOURCE.to_string();
+    for _ in 0..5 {
         url = wrapped(&url, BASE);
     }
     assert_eq!(rewrite_image_url_with_base(&url, Some(BASE)), url);
