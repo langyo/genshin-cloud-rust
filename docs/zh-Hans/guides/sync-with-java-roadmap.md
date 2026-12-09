@@ -801,8 +801,12 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   对齐，以本条为准。**（测试服务器是否另设 `TZ` 未核实。）
 - **切换时的一次性清理（运维）**：库里残留的 Java 时代 `score_stat` 行，Rust 再
   生成时清不掉（clear 条件按 +08:00 窗口），宽区间查询会重复计数。切换时按前端的
-  两天窗口 `[D, D+1]` 对每个受影响的日期调一次 `POST /api/score/generate`：该窗口
-  正好罩住 Java 行的字面时间，Java 行被软删，Rust 按同一批数据重写 +08:00 的桶。
+  两天窗口 `[K, K+1]` 调一次 `POST /api/score/generate`，其中 `K` 是那一行
+  `span_start_time` 的 UTC 日期（Java 的 DAY 桶是 `K 00:00:00Z ..
+  K 23:59:59Z`）：清除条件要求 ``span_start_time`` 不早于 `K-1 16:00Z`、
+  `span_end_time` 不晚于 `K 23:59:59Z`，正好罩住该行；Java 行被软删，Rust 按同一批
+  数据重写 +08:00 的桶。不要把窗口整体后移一天——起点会落在 Java 行之后，
+  清不掉它。
   盘点 Java 行：
 
   ```sql

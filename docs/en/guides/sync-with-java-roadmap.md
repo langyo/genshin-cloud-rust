@@ -1029,9 +1029,14 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   left in the database are not cleared when Rust regenerates (the clear
   condition uses the +08:00 window), and wide-range queries double count
   them. At cutover, call `POST /api/score/generate` once per affected day `D`
-  with the frontend's two-day window `[D, D+1]`: that window covers the
-  literal times of the Java rows, the Java rows are soft-deleted, and Rust
-  rewrites the +08:00 buckets from the same data. Inventory of the Java rows:
+  with the frontend's two-day window `[K, K+1]`, where `K` is the UTC date of
+  that row's `span_start_time` (a Java DAY bucket is `K 00:00:00Z ..
+  K 23:59:59Z`); the clear keeps rows whose ``span_start_time`` is at or after
+  `K-1 16:00Z` and whose `span_end_time` is at or before `K 23:59:59Z`, so
+  that call covers the row, the Java
+  rows are soft-deleted, and Rust rewrites the +08:00 buckets from the same
+  data. Do not shift the window a day forward — its start would fall after
+  the Java row and leave it in place. Inventory of the Java rows:
 
   ```sql
   -- read-only inventory: rows written by Java
