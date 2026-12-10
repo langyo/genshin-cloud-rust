@@ -942,6 +942,47 @@ domains (`icon` / `icon_type`).
   prebuilt lagrange binary; it checks out the pinned v0.3.48 sources and builds
   their `packages/webui` renderer (see the building guide).
 
+### JSON scalar shapes and the small P3 registrations
+
+The 2026-12-08 report grouped a handful of wire-shape differences as P3.
+None of them changes behaviour; they are recorded here so the follow-up list
+is honest about what stays different.
+
+- **Scalar spellings**: `linkageId` is an empty string on Java and `null` on
+  Rust; an `item` list's `typeIdList` is `null` on Java and `[]` on Rust; a
+  notice's `createTime` is populated on Java and `null` on Rust (wave one
+  decision); millisecond timestamps go out as `1700000000000.0` on Rust versus
+  an integer on Java (both parse the same). The real frontends never branch on
+  these distinctions.
+- **Relation-row audit columns**: when a `*_link` row has a NULL
+  `create_time`, Rust synthesises `updateTime = createTime` and emits an
+  explicit `null`, where Java leaves both absent.
+- **`accessPolicy` prefix**: rows written by Java carry the bare enum name
+  (`same_last_ip`); Rust deserialises both spellings and always serialises the
+  prefixed contract form (`ip:same_last_ip`). A Java client reading a Rust
+  response therefore sees the prefixed value it already understands.
+- **Anonymous token rejection shape**: on an endpoint the Java gateway gates at
+  MAP_USER, a `client_credentials` token gets an empty 403; Rust answers 200
+  with the business envelope. Both refuse the request.
+- **Token claims**: Rust tokens carry `sub` / `jti` / `iss` / `aud` / `iat` /
+  `exp` / `token_type` only. Java adds `user_name` / `authorities` / `userId` /
+  `env`. Nothing in the Rust deployment reads them (the frontend uses the login
+  response body and never decodes the JWT), but a Java gateway fed a Rust token
+  would not find the claims it authorises from — that mixed deployment is not
+  supported, and the `env` gate Java applies has no Rust equivalent.
+
+### A second-evaluation finding that does not hold: archive Content-Type
+
+The 2026-12-08 report listed every `*_doc` endpoint as returning
+`application/json` on Java versus `application/octet-stream` on Rust. Checking
+the frozen Java sources, no archive controller declares `produces`, and every
+archive handler returns `byte[]` — Spring's default for that return type is
+`application/octet-stream`, exactly what Rust sends. The endpoints that answer
+`application/json` are the `*_bin_md5` / `*_graph_bin_md5` lists, which return
+`R<List<BinaryMD5Vo>>` on Java and the same JSON envelope on Rust. Both sides
+draw the line in the same place, so this entry is struck from the follow-up
+list rather than "fixed".
+
 ### Deploy-time traps found on the 2026-12-10 rollout
 
 - **A multi-line PEM in a compose `env_file` never parses.** The file format
