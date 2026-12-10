@@ -55,7 +55,28 @@ pub fn jwt_secret_raw() -> String {
 /// When set, tokens are signed with RS256 and the JWKS endpoint publishes the
 /// RSA public key. When unset, the workspace stays on HS256.
 pub fn jwt_rsa_private_key_pem() -> Option<String> {
-    std::env::var("JWT_RSA_PRIVATE_KEY_PEM").ok()
+    std::env::var("JWT_RSA_PRIVATE_KEY_PEM")
+        .ok()
+        .map(|v| decode_pem_escapes(&v))
+}
+
+/// Undo the `\n` escaping a single-line env file forces on a PEM.
+///
+/// Docker compose's `env_file` cannot carry a multi-line value, so a PEM there
+/// has to be written on one line with `\n` escapes — and what the process
+/// receives is the two characters `\` + `n`, not a newline. Parsing that fails,
+/// and the signing layer silently keeps using HS256 while the deployment looks
+/// healthy (the JWKS just answers `{"keys":[]}`). Decoding here means either
+/// spelling works, and no wrapper script is needed to make a compose deployment
+/// actually use RSA.
+///
+/// Only the escape sequence is rewritten, so a real multi-line PEM passes
+/// through untouched; stray literal backslashes elsewhere are left alone.
+fn decode_pem_escapes(value: &str) -> String {
+    if !value.contains("\\n") {
+        return value.to_string();
+    }
+    value.replace("\\n", "\n")
 }
 
 /// Historical RSA **public** key PEMs (env `JWT_RSA_VERIFY_KEYS`, optional).
@@ -68,6 +89,8 @@ pub fn jwt_rsa_verify_keys() -> Vec<String> {
     let Some(v) = std::env::var("JWT_RSA_VERIFY_KEYS").ok() else {
         return Vec::new();
     };
+    // Each entry may carry the same `\n` escaping as the private key above.
+    let v = decode_pem_escapes(&v);
     v.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -401,5 +424,26 @@ mod tests {
         assert_eq!(header.kid, None, "HS256 mode publishes no JWKS, no kid");
         let claims = verify_token(&token).await.expect("verify hs256 token");
         assert_eq!(claims.sub, 7);
+    }
+
+    /// compose `env_file` 只能放单行值，PEM 于是写成字面 `\n` 转义。未解码时
+    /// 后端收到的不是换行而是两个字符，解析必然失败并静默留在 HS256——线上
+    /// 就是这么跑了很久：JWKS 是空集，却没有任何请求失败。
+    #[test]
+    fn pem_newline_escapes_are_decoded() {
+        let escaped = "-----BEGIN PRIVATE KEY-----\\nMIIEv\\n-----END PRIVATE KEY-----";
+        let decoded = decode_pem_escapes(escaped);
+        assert!(
+            decoded.contains('\n'),
+            "escaped PEM must regain real newlines"
+        );
+        assert!(!decoded.contains("\\n"), "no escape may survive");
+
+        // 真正的多行 PEM 原样通过（不重复处理）。
+        let multiline = "-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----";
+        assert_eq!(decode_pem_escapes(multiline), multiline);
+
+        // 与 PEM 无关的反斜杠不受影响。
+        assert_eq!(decode_pem_escapes("path\\to\\x"), "path\\to\\x");
     }
 }
