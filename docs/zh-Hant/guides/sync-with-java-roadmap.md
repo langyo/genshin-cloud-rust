@@ -321,6 +321,10 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 
 `channels: []`、`getValid: false`、空白 `title` 的過濾語義。
 
+- **`POST /api/marker/get/id` 的結果順序（第二輪評測 P3，登記偏離）**：Java 的
+  查詢沒有 ORDER BY，列序取決於堆序、可能隨請求變化；Rust 有意按 id 升序返回
+  確定性行列集。該 id 列表的已知用途不依賴列序。
+
 - **`typeIdList` 過濾**：`POST /api/item/get/list` 在 `typeIdList: []`（前端
 
 未選類型時的預設請求）時返回空頁；Java 此時仍與 `item_type_link` 聯表並
@@ -596,10 +600,11 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
     失敗；未設定時降級並列印提示；
   - `res_db` 需要 MinIO；CI 的 `DB integration` job 不跑它；
   - CI 的 `DB integration` job 現在帶 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 並
-    顯式設定 `DB_HOST` / `REDIS_HOST`，一次呼叫按字母序跑十個二進位目標
+    顯式設定 `DB_HOST` / `REDIS_HOST`，一次呼叫按字母序跑十一個二進位目標
     （`user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
     `write_validation`、`oauth_client_db`、`system_contract_db`，以及第二波
-    加入的 `tag_domain`、`score_parity_test`、`marker_create_validation`）；
+    加入的 `tag_domain`、`score_parity_test`、`marker_create_validation`，
+    和其後的 `login_policy_db`）；
   - 本地並行跑多個工作區時，每個 runner 必須用獨佔的 `DB_SCHEMA`（這些
     測試會刪並重建所設定 schema 裏的表）**和獨佔的 Redis 實例**：後端把
     檔案結果快取在 Redis 的 1 號庫（庫號在 `packages/database/src/lib.rs`
@@ -750,16 +755,20 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 讓跟進清單對「哪些仍然不同」保持誠實。
 
 - **純量寫法**：`linkageId` 在 Java 是空字串、Rust 是 `null`；`item` 列表的
-  `typeIdList` 在 Java 是 `null`、Rust 是 `[]`；公告的 `createTime` 在 Java 有值、
-  Rust 恆為 `null`（第一波的既定選擇）；毫秒時間戳 Rust 寫成
-  `1700000000000.0`、Java 寫整數（解析結果相同）。真實前端不依賴這些區別。
+  `typeIdList` 在 Java 是 `null`、Rust 是 `[]`；毫秒時間戳 Rust 寫成
+  `1700000000000.0`、Java 寫整數（解析結果相同）。公告 `createTime` 一項已收斂：
+  兩端都輸出 `null`（Java 的 `NoticeDto` 沒有該欄位；本清單初版把方向寫反了）。
+  真實前端不依賴這些區別。
 - **關聯列稽核欄位**：`*_link` 列的 `create_time` 為 NULL 時，Rust 補出
   `updateTime = createTime` 並顯式輸出 `null`，Java 則兩者都不出現。
 - **`accessPolicy` 前綴**：Java 寫的列存裸列舉名（`same_last_ip`）；Rust 兩種寫法
   都反序列化，序列化時始終給帶前綴的契約形態（`ip:same_last_ip`）。Java 用戶端
   讀 Rust 回應拿到的是它本來就能理解的值。
-- **匿名權杖的拒絕形態**：Java 閘道把某端點劃給 MAP_USER 時，`client_credentials`
-  權杖得到空體 403；Rust 回 200 + 業務信封。兩端都拒絕了請求。
+- **匿名權杖的拒絕形態**：在閘道級劃給 MAP_USER 的端點（`/api/history/get/**`、
+  存檔、角色列表、積分生成等已掛訪客門檻的路由），Rust 現在同樣回空體 403，
+  與 Java 一致；200 + 業務信封的形態只剩仍在業務層做匿名拒絕的少數端點
+  （`require_non_anonymous` 縱深防禦，如 `icon_type` / `item_common` / cache 列表）。
+  兩端都拒絕了請求。
 - **權杖 claims**：Rust 權杖只帶 `sub` / `jti` / `iss` / `aud` / `iat` / `exp` /
   `token_type`。Java 另有 `user_name` / `authorities` / `userId` / `env`。Rust
   部署裡沒有任何東西讀它們（前端用登入回應體、從不解碼 JWT），但把 Rust 權杖餵給
@@ -795,6 +804,9 @@ Java 回 `R<List<BinaryMD5Vo>>`，Rust 也是同樣的 JSON 信封。兩端的�
 ### 標籤域（tag / tag_type）
 
 Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` 相同契約的變更。
+方法不匹配時 Rust 在 axum 路由層先回 405（帶規整的 `Allow` 頭），Java 閘道則在
+鑑權之後才判定方法、低權限角色先拿到 403——該域為 Rust 獨有，這一順序差異無
+安全影響，登記備查。
 
 - **`PUT /api/tag/add`** 改答統一信封 `R<Long>`（`data` = 新標籤 id），不再是裸
   `{"id": N}`。**破壞性 wire 變更**——管理端前端不呼叫該路由。
