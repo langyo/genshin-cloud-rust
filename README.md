@@ -211,10 +211,10 @@ The server reads process environment variables directly; `just dev`,
   job 不提供 MinIO，不跑 `res_db`。
 - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式设置
   `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，在同一个库里按字母序一次调用
-  运行十个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
+  运行十一个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
   `write_integrity_db`、`write_validation`、`oauth_client_db`、
   `system_contract_db`、`tag_domain`、`score_parity_test`、
-  `marker_create_validation`。
+  `marker_create_validation`、`login_policy_db`。
 - **在同一个 schema 里重复运行前**先重建 schema 并清空独占的 Redis：套件会留下
   行、序列状态和带 epoch 的结果缓存，第二轮可能假失败（CI 每次都是全新库）。
 - **本地并行跑多个工作区时**：每个 runner 必须使用**独占的 `DB_SCHEMA`**
@@ -230,11 +230,11 @@ The server reads process environment variables directly; `just dev`,
   missing); run it locally against `tests/docker/docker-compose.e2e.yml`. The
   CI `DB integration` job provisions no MinIO and excludes `res_db`.
 - The CI `DB integration` job sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs ten test
+  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs eleven test
   binaries in one invocation, alphabetically, against the same database:
   `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
   `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`,
-  `score_parity_test`, and `marker_create_validation`.
+  `score_parity_test`, `marker_create_validation`, and `login_policy_db`.
 - **Before re-running in the same schema**, recreate the schema and flush the
   exclusive Redis: the suites leave rows, sequence state and epoch-keyed result
   caches behind, and a second round can fail spuriously (CI starts from a fresh

@@ -457,6 +457,12 @@ requested `sort`) and fixes the filter semantics of `channels: []`,
 
 `getValid: false` and blank `title`.
 
+- **`POST /api/marker/get/id` result order (second-evaluation P3, registered
+  deviation)**: Java issues this query without ORDER BY, so its row order
+  depends on the heap layout and can change between requests; Rust deliberately
+  returns the row set sorted by id ascending. The known consumers of that id
+  list do not depend on the order.
+
 - **`typeIdList` filter**: `POST /api/item/get/list` answered an empty page
 
 for `typeIdList: []` (the frontend's default request when no type is picked),
@@ -752,11 +758,12 @@ the endpoint, what Java does (class + method), what Rust does, and why.
     notice;
   - `res_db` needs MinIO; CI's `DB integration` job does not run it;
   - CI's `DB integration` job now sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-    explicit `DB_HOST` / `REDIS_HOST`, and runs ten binaries in one
+    explicit `DB_HOST` / `REDIS_HOST`, and runs eleven binaries in one
     invocation, alphabetically (`user_db`, `api_db`, `redis_cache_db`,
     `write_integrity_db`, `write_validation`, `oauth_client_db`,
     `system_contract_db`, plus `tag_domain`, `score_parity_test` and
-    `marker_create_validation` added by the second wave);
+    `marker_create_validation` added by the second wave, and
+    `login_policy_db` added after it);
   - running several workspaces locally in parallel: every runner needs an
     exclusive `DB_SCHEMA` (the tests drop and recreate the tables of the
     configured schema) **and an exclusive Redis instance** — the backend
@@ -949,11 +956,12 @@ None of them changes behaviour; they are recorded here so the follow-up list
 is honest about what stays different.
 
 - **Scalar spellings**: `linkageId` is an empty string on Java and `null` on
-  Rust; an `item` list's `typeIdList` is `null` on Java and `[]` on Rust; a
-  notice's `createTime` is populated on Java and `null` on Rust (wave one
-  decision); millisecond timestamps go out as `1700000000000.0` on Rust versus
-  an integer on Java (both parse the same). The real frontends never branch on
-  these distinctions.
+  Rust; an `item` list's `typeIdList` is `null` on Java and `[]` on Rust;
+  millisecond timestamps go out as `1700000000000.0` on Rust versus an integer
+  on Java (both parse the same). The notice `createTime` item has since
+  converged: both sides emit `null` (Java's `NoticeDto` has no such field;
+  this list originally stated the direction backwards). The real frontends
+  never branch on these distinctions.
 - **Relation-row audit columns**: when a `*_link` row has a NULL
   `create_time`, Rust synthesises `updateTime = createTime` and emits an
   explicit `null`, where Java leaves both absent.
@@ -961,9 +969,13 @@ is honest about what stays different.
   (`same_last_ip`); Rust deserialises both spellings and always serialises the
   prefixed contract form (`ip:same_last_ip`). A Java client reading a Rust
   response therefore sees the prefixed value it already understands.
-- **Anonymous token rejection shape**: on an endpoint the Java gateway gates at
-  MAP_USER, a `client_credentials` token gets an empty 403; Rust answers 200
-  with the business envelope. Both refuse the request.
+- **Anonymous token rejection shape**: on endpoints the Java gateway gates at
+  MAP_USER (`/api/history/get/**`, archive, the role list, score generate —
+  the routes carrying the visitor gate), Rust now also returns the empty 403,
+  same as Java; the 200 + business-envelope shape survives only where the
+  rejection still happens at the business layer (the `require_non_anonymous`
+  defence in depth, e.g. the `icon_type` / `item_common` / cache lists). Both
+  refuse the request.
 - **Token claims**: Rust tokens carry `sub` / `jti` / `iss` / `aud` / `iat` /
   `exp` / `token_type` only. Java adds `user_name` / `authorities` / `userId` /
   `env`. Nothing in the Rust deployment reads them (the frontend uses the login
@@ -1006,7 +1018,10 @@ list rather than "fixed".
 ### Tag domain (tag / tag_type)
 
 Java has neither domain; the following changes bring them onto the same
-contract as icon / icon_type.
+contract as icon / icon_type. On a method mismatch Rust answers 405 (with the
+normalized `Allow` header) at the routing layer first, while the Java gateway
+authorises before judging the method, so lower roles get 403 first. The
+domain is Rust-only and this ordering difference has no security impact.
 
 - **`PUT /api/tag/add`** answers with the common `R<Long>` envelope (`data` =
   the new tag id) instead of a bare `{"id": N}`. **Breaking wire change** — the
