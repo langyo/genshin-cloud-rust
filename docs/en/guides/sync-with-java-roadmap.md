@@ -942,6 +942,26 @@ domains (`icon` / `icon_type`).
   prebuilt lagrange binary; it checks out the pinned v0.3.48 sources and builds
   their `packages/webui` renderer (see the building guide).
 
+### Deploy-time traps found on the 2026-12-10 rollout
+
+- **A multi-line PEM in a compose `env_file` never parses.** The file format
+  cannot carry a multi-line value, so `JWT_RSA_PRIVATE_KEY_PEM` sat there as one
+  line with literal `\n` escapes — the backend received the two characters
+  `\` + `n`, failed to parse the key, and silently fell back to HS256 (the log
+  says `failed to parse RSA private key PEM ... falling back to HS256` and
+  `/.well-known/jwks.json` answers `{"keys":[]}`). Nothing fails, so the
+  deployment looks fine while it is actually issuing HMAC tokens. Both PEM
+  variables now decode the escapes when they are read, so the single-line
+  spelling works with no wrapper; verify a rollout by checking that the JWKS
+  lists `genshin-cloud-rsa-v1`.
+- **The saturation guard does not make an absurd window cheap.** A generate
+  request whose bounds are out of range saturates to `0001-01-02` /
+  `9999-01-01`, which is what keeps it from silently rewriting "today" — but
+  that window now covers the whole history and the handler scans it, so on real
+  data the request hits the 60-second request timeout and answers 408. Do not
+  use it as a bulk cleanup; soft-delete the rows instead (see
+  `deploy/README.md` section 6).
+
 ### Tag domain (tag / tag_type)
 
 Java has neither domain; the following changes bring them onto the same

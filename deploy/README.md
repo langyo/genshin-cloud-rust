@@ -29,6 +29,29 @@ docker compose logs -f gcs-backend
 docker compose restart gcs-backend
 ```
 
+### 多行 PEM 变量（`JWT_RSA_PRIVATE_KEY_PEM` / `JWT_RSA_VERIFY_KEYS`）
+
+compose 的 `env_file` **不支持跨行的值**：写在 `.env` 里的 PEM 必须是单行，
+把换行写成字面的 `\n`（两个字符）。后端读取这两个变量时会自己把 `\n` 解码回
+真换行（`packages/utils/src/jwt.rs` 的 `decode_pem_escapes`），所以单行写法
+直接可用：
+
+```bash
+# .env（单行，反斜杠 n 是字面量）
+JWT_RSA_PRIVATE_KEY_PEM=-----BEGIN PRIVATE KEY-----\nMIIEv...\n-----END PRIVATE KEY-----
+```
+
+`JWT_RSA_VERIFY_KEYS` 的每个条目同样适用；真正的多行 PEM 会原样通过。
+不需要额外的入口脚本或镜像改造。
+
+**历史坑**：在解码落地之前，单行写法会让后端拿到 `\n` 字面量而不是换行，
+解析失败后**静默回退 HS256**（日志出现 `failed to parse RSA private key PEM
+... falling back to HS256`，JWKS 退化成 `{"keys":[]}`）。这种状态不会让任何
+请求失败，所以很难被注意到。
+
+**验证方法**：`curl -s localhost:$HOST_PORT/.well-known/jwks.json` 至少要
+看到 `genshin-cloud-rsa-v1` 一把钥匙；`{"keys":[]}` 说明私钥没被解析。
+
 ## 三、nginx 反代（可选，域名访问）
 
 ```nginx
@@ -142,6 +165,26 @@ WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
 数据按 +08:00 重新写桶。不要用「盘点出的日期再加一天」去调——`[K+1, K+2]`
 的窗口起点在 Java 行之后，清不掉它。详见文档站的 Java 同步路线图
 （2026-12-09 第二波）。
+
+**行数很多时不要逐日调用**：一次切换实测有 12175 行、跨 983 个日期，逐日
+调用等于 983 次生成请求。等价且快得多的做法是一次性软删这些行——`generate`
+对旧数据的处理就是「打上 `del_flag` 再按 +08:00 重写桶」，所以：
+
+```sql
+BEGIN;
+UPDATE score_stat SET del_flag = true, update_time = now()
+WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+  AND extract(hour FROM span_start_time) <> 16;
+COMMIT;
+```
+
+重写按需发生：下一次对该区间的 `generate`（或前端触发的重算）会重建 +08:00
+的桶。软删不会动其它 `scope` / `span` 的行。
+
+**别用「离谱的窗口」去试**：`startTime` / `endTime` 超出可表示范围时确实会
+饱和（`0001-01-02` / `9999-01-01`）并且不写任何行，但那个窗口会罩住**全库
+历史**，服务端要把它扫完——实测在真实数据量上会撞上 60 秒请求超时并回 408。
+饱和是「不回落成今天」的保护，不是一次可以随便发的大范围清理。
 
 ## 七、当前线上归属
 
