@@ -744,6 +744,38 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
 - **文件站建置**：`docs.yml` 不再下載最新版 lagrange 預編譯二進位，改為檢出固定的
   v0.3.48 原始碼並建置其 `packages/webui` 渲染器（見建置指南）。
 
+### JSON 純量形態與幾條 P3 登記
+
+2026-12-08 的報告把幾處 wire 形態差異歸為 P3。它們都不改變行為，登記在這裡是為了
+讓跟進清單對「哪些仍然不同」保持誠實。
+
+- **純量寫法**：`linkageId` 在 Java 是空字串、Rust 是 `null`；`item` 列表的
+  `typeIdList` 在 Java 是 `null`、Rust 是 `[]`；公告的 `createTime` 在 Java 有值、
+  Rust 恆為 `null`（第一波的既定選擇）；毫秒時間戳 Rust 寫成
+  `1700000000000.0`、Java 寫整數（解析結果相同）。真實前端不依賴這些區別。
+- **關聯列稽核欄位**：`*_link` 列的 `create_time` 為 NULL 時，Rust 補出
+  `updateTime = createTime` 並顯式輸出 `null`，Java 則兩者都不出現。
+- **`accessPolicy` 前綴**：Java 寫的列存裸列舉名（`same_last_ip`）；Rust 兩種寫法
+  都反序列化，序列化時始終給帶前綴的契約形態（`ip:same_last_ip`）。Java 用戶端
+  讀 Rust 回應拿到的是它本來就能理解的值。
+- **匿名權杖的拒絕形態**：Java 閘道把某端點劃給 MAP_USER 時，`client_credentials`
+  權杖得到空體 403；Rust 回 200 + 業務信封。兩端都拒絕了請求。
+- **權杖 claims**：Rust 權杖只帶 `sub` / `jti` / `iss` / `aud` / `iat` / `exp` /
+  `token_type`。Java 另有 `user_name` / `authorities` / `userId` / `env`。Rust
+  部署裡沒有任何東西讀它們（前端用登入回應體、從不解碼 JWT），但把 Rust 權杖餵給
+  Java 閘道時，它找不到用以授權的 claims —— 這種混合部署不受支援，Java 的 `env`
+  閘禁在 Rust 側也沒有對應物。
+
+### 一處第二輪評測不成立的結論：檔案的 Content-Type
+
+2026-12-08 的報告把每個 `*_doc` 端點寫成「Java 回 `application/json`、Rust 回
+`application/octet-stream`」。核對凍結的 Java 原始碼：沒有任何檔案 controller
+宣告 `produces`，而每個檔案處理函式都回 `byte[]` —— Spring 對這種回傳型別的
+預設就是 `application/octet-stream`，與 Rust 送出的完全一致。真正回
+`application/json` 的是 `*_bin_md5` / `*_graph_bin_md5` 這幾個列表端點，它們在
+Java 回 `R<List<BinaryMD5Vo>>`，Rust 也是同樣的 JSON 信封。兩端的界線畫在
+同一個位置，所以這一條從跟進表裡劃掉，而不是「修掉」。
+
 ### 2026-12-10 上線時發現的兩個部署陷阱
 
 - **compose `env_file` 裡的多行 PEM 根本解析不了。** 該格式不支援跨行的值，
