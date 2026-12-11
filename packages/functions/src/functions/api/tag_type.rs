@@ -56,7 +56,7 @@ pub async fn do_add(
     let txn = pg.begin().await?;
     let res = tag_type_model::Entity::insert(am).exec(&txn).await?;
     // 父级不再是末端（Java updateTagTypeIsFinal）
-    set_parent_is_final(&txn, payload.parent_id, false).await;
+    set_parent_is_final(&txn, payload.parent_id, false).await?;
     txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
@@ -101,8 +101,8 @@ pub async fn do_update(
     if let Some(new_parent_id) = payload.base.parent_id
         && t.parent_id != new_parent_id
     {
-        set_parent_is_final(&txn, new_parent_id, false).await;
-        recalc_parent_is_final(&txn, t.parent_id, true).await;
+        set_parent_is_final(&txn, new_parent_id, false).await?;
+        recalc_parent_is_final(&txn, t.parent_id, true).await?;
     }
     let mut am: tag_type_model::ActiveModel = t.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
@@ -278,9 +278,10 @@ pub async fn do_delete(
         }
         now = children;
     }
+    // 与 icon_type 同理：父级 is_final 重算必须留在事务内，提交后再算一旦
+    // 失败就会永久留下错误派生值且无法回滚。
+    recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-
-    recalc_parent_is_final(pg, parent_id, false).await;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
@@ -291,10 +292,14 @@ pub async fn do_delete(
 }
 
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateTagTypeIsFinal）。
-/// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
-/// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
-    let _ = super::set_derived_is_final(
+/// 实现统一见 super::set_derived_is_final；失败向上传播（调用方在事务内，
+/// 重算失败必须回滚，不能再静默吞掉）。
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    parent_id: i64,
+    is_final: bool,
+) -> Result<()> {
+    super::set_derived_is_final(
         db,
         tag_type_model::Entity,
         tag_type_model::Column::Id,
@@ -304,7 +309,7 @@ async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64
         parent_id,
         is_final,
     )
-    .await;
+    .await
 }
 
 /// 父级 isFinal 重算（Java recalculateTagTypeIsFinal）。
@@ -312,19 +317,18 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
     db: &C,
     parent_id: i64,
     before_modify: bool,
-) {
+) -> Result<()> {
     if parent_id == 0 {
-        return;
+        return Ok(());
     }
     let count = tag_type_model::Entity::find_safety()
         .filter(tag_type_model::Column::ParentId.eq(parent_id))
         .count(db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let target = if before_modify {
         count == 1
     } else {
         count == 0
     };
-    set_parent_is_final(db, parent_id, target).await;
+    set_parent_is_final(db, parent_id, target).await
 }

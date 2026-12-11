@@ -2829,3 +2829,120 @@ async fn seed_snapshot_mil(
     mil_model::Entity::insert(am).exec(db).await?;
     Ok(())
 }
+
+/// 地区写路径必须让档案缓存失效。
+///
+/// `item_doc` / `marker_doc` 的分组键是「area 覆盖后的生效 flag」，而
+/// `areaFinalFlagMap` / `areaNonFinalFlagMap` 直接取自地区的 `is_final` /
+/// `hidden_flag`。地区新增、更新、级联删除都会改变分组，但 `area.rs` 此前
+/// 一次 `invalidate_doc_cache` 都没调，其它副本只能在 TTL（3600s）到期后
+/// 才看到新分组。
+///
+/// 失效的跨副本可见副作用是 Redis 的 `binmd5:epoch` 自增，这里就断言它。
+///
+/// 隔离：本测试**自建连接映射**，指向一个专用 schema，并把 area / item /
+/// marker 等表就地建好。它不读写共享的 `map()`，因此既不依赖另一个测试的
+/// 建表顺序，也不会把自己的探针行留在别人的断言里（`item_doc` 的分页数量
+/// 断言对地区集合敏感）。
+#[tokio::test]
+async fn area_writes_invalidate_binary_doc_cache() {
+    let Some(base) = map().await else {
+        return;
+    };
+    let Some(mut redis) = oauth_redis_conn().await else {
+        return;
+    };
+
+    // 专用 schema：与共享 schema 完全隔离。
+    let schema = "gcs_invalidate_probe";
+    let map = {
+        let mut opt =
+            sea_orm::ConnectOptions::new(std::env::var("GCS_TEST_URL").unwrap_or_else(|_| {
+                let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+                let port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".into());
+                let user = std::env::var("DB_USERNAME").unwrap_or_else(|_| "genshin_map".into());
+                let pass = std::env::var("DB_PASSWORD").unwrap_or_default();
+                let name = std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into());
+                format!("postgres://{user}:{pass}@{host}:{port}/{name}")
+            }));
+        opt.set_schema_search_path(schema);
+        let db = sea_orm::Database::connect(opt)
+            .await
+            .expect("connect isolated schema");
+        // 先删再建：上一轮中断的运行可能留下同名 schema 与残留表。
+        db.execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+            .await
+            .expect("drop stale isolated schema");
+        db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+            .await
+            .expect("create isolated schema");
+        // 复用共享连接上的 Redis（epoch 是跨副本的，必须与生产同一份）。
+        _database::DatabaseConnectionMap {
+            pg_conn: db,
+            redis_conn: base.redis_conn.clone(),
+            minio_conn: base.minio_conn.clone(),
+        }
+    };
+
+    // 只建 area 与其级联涉及的三张表。
+    // do_add 会连带写 item_area_public（复制公共物品）与 marker_item_link，
+    // 四张表都要就位。
+    for stmt in [
+        ddl_without_foreign_keys(area_model::Entity),
+        ddl_without_foreign_keys(item_model::Entity),
+        ddl_without_foreign_keys(iap_model::Entity),
+        ddl_without_foreign_keys(mil_model::Entity),
+        ddl_without_foreign_keys(marker_model::Entity),
+    ] {
+        map.pg_conn
+            .execute_unprepared(&stmt)
+            .await
+            .expect("create probe tables");
+    }
+
+    let auth = stub_auth_with_role(SystemUserRole::MapManager);
+    let epoch_before: Option<i64> = redis::cmd("GET")
+        .arg("binmd5:epoch")
+        .query_async(&mut redis)
+        .await
+        .expect("read epoch before area write");
+
+    area_fns::do_add(
+        &map,
+        auth,
+        AreaAddRequest {
+            id: None,
+            version: None,
+            name: Some("Epoch Probe Area".into()),
+            code: Some("EPOCH-PROBE".into()),
+            content: None,
+            icon_id: Some(0),
+            icon_tag: None,
+            parent_id: Some(-1),
+            is_final: None,
+            hidden_flag: Some(HiddenFlag::Hidden),
+            sort_index: Some(0),
+            special_flag: Some(0),
+        },
+    )
+    .await
+    .expect("area do_add for epoch probe")
+    .data
+    .expect("area add payload");
+
+    let epoch_after: Option<i64> = redis::cmd("GET")
+        .arg("binmd5:epoch")
+        .query_async(&mut redis)
+        .await
+        .expect("read epoch after area write");
+    assert!(
+        epoch_after.unwrap_or(0) > epoch_before.unwrap_or(0),
+        "area do_add must bump binmd5:epoch ({epoch_before:?} -> {epoch_after:?});          without it every replica keeps serving stale item_doc/marker_doc groups"
+    );
+
+    // 收尾：删掉专用 schema（本测试只碰它）。
+    map.pg_conn
+        .execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .expect("drop isolated schema");
+}

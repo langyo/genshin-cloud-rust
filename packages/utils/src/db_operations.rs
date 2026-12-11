@@ -220,8 +220,13 @@ macro_rules! impl_safe_operation {
             fn delete_safety(
                 model: ActiveModel,
             ) -> std::result::Result<::sea_orm::ValidatedUpdateOne<ActiveModel>, ::sea_orm::DbErr> {
+                // 软删也是一次修改：与 update_safety 一致刷新 update_time，
+                // 否则审计时间线里看不到删除动作（updater_id 由调用方设置）。
                 Self::update(ActiveModel {
                     del_flag: ::sea_orm::ActiveValue::Set(true),
+                    $updated_at_column_name: ::sea_orm::ActiveValue::Set(Some(
+                        $updated_at_column_init_expr,
+                    )),
                     ..model
                 })
                 .validate()
@@ -234,6 +239,9 @@ macro_rules! impl_safe_operation {
                 // del_flag 值；无 version filter（del_flag 迁移不是业务字段编辑）。
                 Self::update(ActiveModel {
                     del_flag: ::sea_orm::ActiveValue::Set(false),
+                    $updated_at_column_name: ::sea_orm::ActiveValue::Set(Some(
+                        $updated_at_column_init_expr,
+                    )),
                     ..model
                 })
                 .validate()

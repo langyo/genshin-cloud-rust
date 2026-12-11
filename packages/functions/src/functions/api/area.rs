@@ -105,6 +105,7 @@ pub async fn do_add(
     payload: AreaAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
+    let map = db;
     let db = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
     let parent_id = guard_parent_id(payload.parent_id, payload.id)?;
@@ -153,6 +154,10 @@ pub async fn do_add(
         txn.commit().await?;
         res
     };
+    // 地区的 flag / is_final / 层级都参与 item_doc 与 marker_doc 的分组键，
+    // 新增地区（含复制公共物品）必须让档案缓存失效，否则其它副本在 TTL 内
+    // 继续下发旧分组。
+    super::binary_doc::invalidate_doc_cache(map).await;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
@@ -209,6 +214,7 @@ pub async fn do_update(
     auth.require_non_anonymous()?;
     let parent_id = guard_parent_id(payload.parent_id, payload.id)?;
     let (name, code, content) = guard_area_fields(&payload)?;
+    let map = db;
     let db = &db.pg_conn;
     // Java：id 缺省 / 地区不存在时 selectOne 返回 null，随后 NPE → HTTP 500；
     // 本实现不复制该崩溃，统一按「地区不存在」返回。
@@ -288,6 +294,8 @@ pub async fn do_update(
         Err(err) => return Err(err.into()),
     }
     txn.commit().await?;
+    // 地区 update 会改 flag / is_final / parentId，全部参与档案分组。
+    super::binary_doc::invalidate_doc_cache(map).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -515,6 +523,8 @@ pub async fn do_delete(
     // Java deleteArea 收尾：重算父级 isFinal（无剩余子级 → 叶子）
     recalc_is_final(&txn, parent_area_id).await?;
     txn.commit().await?;
+    // 级联软删会移除物品与点位，并改动父级 is_final——档案分组随之变化。
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 

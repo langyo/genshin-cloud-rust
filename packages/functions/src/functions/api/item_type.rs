@@ -408,8 +408,16 @@ pub async fn do_delete(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
 
-    // 一次性加载全部未删除类型，BFS 收集自身及全部后代
-    let all = item_type_model::Entity::find_safety().all(pg).await?;
+    // Java `deleteItemType` 是 `@Transactional`：子树软删、类型关联清理与父级
+    // is_final 重算一起提交或一起回滚，不能留下「父级已删、后代还在」的半棵树。
+    //
+    // BFS 的读取也必须在事务内：此前先在自动提交连接上一次性读出全部类型做
+    // 快照、再开事务按快照逐行软删，读与删之间并发新增的子类型不在快照里，
+    // 会留下「父已删、子仍在」的孤儿行。
+    let txn = pg.begin().await?;
+
+    // 一次性加载全部未删除类型，BFS 收集自身及全部后代（事务快照内）
+    let all = item_type_model::Entity::find_safety().all(&txn).await?;
     let root = all
         .iter()
         .find(|t| t.id == id)
@@ -436,9 +444,6 @@ pub async fn do_delete(
         }
     }
 
-    // Java `deleteItemType` 是 `@Transactional`：子树软删、类型关联清理与父级
-    // is_final 重算一起提交或一起回滚，不能留下「父级已删、后代还在」的半棵树。
-    let txn = pg.begin().await?;
     // 软删自身与所有后代
     for tid in &to_delete {
         if let Some(model) = all.iter().find(|t| t.id == *tid) {
