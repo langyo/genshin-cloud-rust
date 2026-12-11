@@ -527,6 +527,10 @@ pub enum MarkerTweakConfigTypeEnum {
     Prepend,
     #[serde(rename = "removeLeft")]
     RemoveLeft,
+    /// 物品关联专用（Java `TweakHandlerEnum.ITEM_LIST$$REMOVE_ITEM`）：
+    /// 从 itemList 中删除列出的条目；对文本字段无意义。
+    #[serde(rename = "removeItem")]
+    RemoveItem,
     #[serde(rename = "removeRight")]
     RemoveRight,
     Replace,
@@ -536,6 +540,10 @@ pub enum MarkerTweakConfigTypeEnum {
     TrimLeft,
     #[serde(rename = "trimRight")]
     TrimRight,
+    /// 物品关联专用（Java `TweakHandlerEnum.ITEM_LIST$$PRESERVE_ITEM`）：
+    /// 只保留 itemList 中列出的条目；对文本字段无意义。
+    #[serde(rename = "preserveItem")]
+    PreserveItem,
     Update,
 }
 
@@ -902,5 +910,61 @@ mod tests {
         assert_eq!(req.item_id_list, None);
         assert_eq!(req.type_id_list, Some(vec![]));
         assert_eq!(req.marker_id_list, Some(vec![4]));
+    }
+
+    /// 前端 `MapMarkerTweakController` 的 itemList 下拉会发 `removeItem` /
+    /// `preserveItem`（Java `TweakHandlerEnum.ITEM_LIST$$REMOVE_ITEM` /
+    /// `$$PRESERVE_ITEM`）。这两个 wire 值曾因枚举缺变体而在反序列化阶段
+    /// 直接 400，导致整批调整请求失败。
+    #[test]
+    fn tweak_type_accepts_item_list_wire_values() {
+        let parse = |wire: &str| -> MarkerTweakConfigTypeEnum {
+            serde_json::from_value(serde_json::json!(wire)).unwrap_or_else(|e| {
+                panic!("wire value {wire:?} must deserialize, got {e}");
+            })
+        };
+        assert_eq!(parse("removeItem"), MarkerTweakConfigTypeEnum::RemoveItem);
+        assert_eq!(
+            parse("preserveItem"),
+            MarkerTweakConfigTypeEnum::PreserveItem
+        );
+
+        // 既有取值不得被这次新增破坏（serde 精确匹配，不做前缀匹配）。
+        assert_eq!(parse("removeLeft"), MarkerTweakConfigTypeEnum::RemoveLeft);
+        assert_eq!(parse("removeRight"), MarkerTweakConfigTypeEnum::RemoveRight);
+        assert_eq!(parse("trimLeft"), MarkerTweakConfigTypeEnum::TrimLeft);
+        assert_eq!(parse("trimRight"), MarkerTweakConfigTypeEnum::TrimRight);
+
+        // 序列化必须回到同一 wire 形态（前端回读请求体时用）。
+        assert_eq!(
+            serde_json::to_value(MarkerTweakConfigTypeEnum::RemoveItem).unwrap(),
+            serde_json::json!("removeItem")
+        );
+        assert_eq!(
+            serde_json::to_value(MarkerTweakConfigTypeEnum::PreserveItem).unwrap(),
+            serde_json::json!("preserveItem")
+        );
+    }
+
+    /// 一个完整的 tweak 请求体（与前端实际发出的形状一致）：物品关联 +
+    /// `removeItem` 必须能解析成 `MarkerTweakRequest`，而不是在枚举上失败。
+    #[test]
+    fn tweak_request_with_remove_item_parses() {
+        let req: MarkerTweakRequest = serde_json::from_value(serde_json::json!({
+            "markerIds": [1, 2],
+            "tweaks": [{
+                "meta": { "itemList": [{ "itemId": 1001, "count": 1 }] },
+                "prop": "itemList",
+                "type": "removeItem"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(req.marker_ids, vec![1, 2]);
+        assert_eq!(req.tweaks.len(), 1);
+        assert_eq!(req.tweaks[0].prop, MarkerTweakConfigPropEnum::ItemList);
+        assert_eq!(
+            req.tweaks[0].marker_tweak_config_type,
+            MarkerTweakConfigTypeEnum::RemoveItem
+        );
     }
 }

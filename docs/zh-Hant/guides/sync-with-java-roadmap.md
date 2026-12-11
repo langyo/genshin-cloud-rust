@@ -801,6 +801,34 @@ Java 回 `R<List<BinaryMD5Vo>>`，Rust 也是同樣的 JSON 信封。兩端的�
   60 秒請求逾時並回 408。不要拿它當批次清理手段；要清就按列軟刪（見
   `deploy/README.md` 第六節）。
 
+## 2026-12-11 第三波修復（按類別審計的發現）
+
+2026-12-08 報告的 45 條已經閉合，但改用「這一類缺陷還在何處」的視角重讀程式碼後，
+又查出六處報告未覆蓋的缺陷。本波逐條修復，並各配一條回歸測試。
+
+- **`itemList` 批量調整** —— 前端提供「刪除條目 / 保留條目」，Java 也註冊了
+  `(itemList, removeItem)` / `(itemList, preserveItem)`，但 Rust 列舉沒有這兩個
+  變體，整個請求在反序列化階段就被 400 拒絕、根本到不了處理函式。現已補齊兩個
+  變體，並複用文字側 `RemoveLeft` / `TrimLeft` 的同語意實作。
+- **`area` 寫路徑從不失效檔案快取** —— `item_doc` / `marker_doc` 按「地區覆蓋後的
+  生效 flag」分組，而覆蓋表正取自地區的 `is_final` / `hidden_flag`，但 `area.rs`
+  一次失效呼叫都沒有。`do_add` / `do_update` / `do_delete` 現均在提交後失效，
+  與 item / icon / marker 一致。
+- **`delete_safety` / `restore_safety` 不刷新 `update_time`** —— 軟刪也是一次修改，
+  但此前只有顯式 `update_safety` 會蓋章，刪除動作在按時間排序的稽核裡不可見。
+  兩者現均蓋章，與 `update_safety` 對齊。
+- **弱密碼回真實 400** —— Java 根本沒有強度策略，而 alova 在解析回應體之前就按
+  `statusText` 拋出，用戶端只能看到 "Bad Request"、拿不到具體原因。策略保留
+  （屬 Rust 加固），但改回業務信封。
+- **`icon_type` / `tag_type` 在 `commit` 之後重算父級 `is_final`** —— 一旦失敗就會
+  永久留下「子級已刪、父級仍非末端」且無從回滾。重算已移進交易，且不再吞錯。
+- **`item_type` 刪除的 BFS 快照在交易外讀取** —— 讀與刪之間新建的子類型會成為
+  孤兒。快照現在直接在交易上載入。
+
+順帶查到、並有意保留的兩處加固（現予登記，不再是靜默偏離）：邀請碼不可授予
+Admin（`invitation.rs`）、非管理員改自己資料時 `role_id` / `accessPolicy` 被忽略
+（`user.rs`）——Java 側這兩處都允許自提權。
+
 ### 標籤域（tag / tag_type）
 
 Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` 相同契約的變更。

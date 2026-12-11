@@ -457,10 +457,11 @@ pub async fn do_update_password(
     let Some(new_password) = non_empty(new_password) else {
         return Err(DomainError::Business("密码不允许为空".into()).into());
     };
-    // 密码最小强度：400（客户端输入错误，先于库查询与旧密码校验拒绝弱密码）。
-    // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
-    // 该端点「弱密码 → 真实 400」的原有契约。
-    ensure_password_policy(&new_password).map_err(|e| DomainError::BadRequest(e.to_string()))?;
+    // 密码最小强度：按业务错误返回（HTTP 200 + errorStatus 500 + 原因文案）。
+    // 此前这里转写成真实 400，前端 alova 在解析响应体前就按 statusText 抛出，
+    // 用户只看到 "Bad Request"、拿不到「密码至少 N 位」这类具体原因；Java 侧
+    // 没有强度策略，这一条属 Rust 的有意加固，按要求走业务信封而非 4xx。
+    ensure_password_policy(&new_password)?;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;

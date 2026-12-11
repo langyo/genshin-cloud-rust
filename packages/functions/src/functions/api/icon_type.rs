@@ -30,10 +30,14 @@ fn check_id_parent(id: Option<i64>, parent_id: Option<i64>) -> Result<()> {
 }
 
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateIconTypeIsFinal）。
-/// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
-/// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
-    let _ = super::set_derived_is_final(
+/// 实现统一见 super::set_derived_is_final；失败向上传播（调用方在事务内，
+/// 重算失败必须回滚，不能再静默吞掉）。
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    parent_id: i64,
+    is_final: bool,
+) -> Result<()> {
+    super::set_derived_is_final(
         db,
         icon_type_model::Entity,
         icon_type_model::Column::Id,
@@ -43,7 +47,7 @@ async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64
         parent_id,
         is_final,
     )
-    .await;
+    .await
 }
 
 /// 父级 isFinal 重算（Java recalculateIconTypeIsFinal）：
@@ -52,21 +56,20 @@ async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
     db: &C,
     parent_id: i64,
     before_modify: bool,
-) {
+) -> Result<()> {
     if parent_id <= 0 {
-        return;
+        return Ok(());
     }
     let count = icon_type_model::Entity::find_safety()
         .filter(icon_type_model::Column::ParentId.eq(parent_id))
         .count(db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let target = if before_modify {
         count == 1
     } else {
         count == 0
     };
-    set_parent_is_final(db, parent_id, target).await;
+    set_parent_is_final(db, parent_id, target).await
 }
 
 // 更新图标类型（Java IconTypeService.updateIconType:111-137：自环校验 + 父级 isFinal 联动 + 自身重算）
@@ -106,8 +109,8 @@ pub async fn do_update(
     if let Some(new_parent_id) = payload.base.parent_id
         && item.parent_id != new_parent_id
     {
-        set_parent_is_final(&txn, new_parent_id, false).await;
-        recalc_parent_is_final(&txn, item.parent_id, true).await;
+        set_parent_is_final(&txn, new_parent_id, false).await?;
+        recalc_parent_is_final(&txn, item.parent_id, true).await?;
     }
 
     let mut am: icon_type_model::ActiveModel = item.into();
@@ -275,9 +278,11 @@ pub async fn do_delete(
         }
         now = children;
     }
+    // 父级 is_final 重算必须在同一事务内：提交后再算，一旦计数或更新失败
+    // 就会永久留下「子级已删、父级仍非末端」的状态且无法回滚。此前这里在
+    // commit 之后用自动提交连接重算，属于事务边界画错。
+    recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-
-    recalc_parent_is_final(pg, parent_id, false).await;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -316,7 +321,7 @@ pub async fn do_add(
     let txn = pg.begin().await?;
     let res = active.insert(&txn).await?;
     // 父级不再是末端
-    set_parent_is_final(&txn, parent_id, false).await;
+    set_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(res.id)

@@ -960,7 +960,9 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
     .await
     .expect_err("the empty check runs before the user lookup");
     assert_eq!(err.to_string(), "密码不允许为空");
-    //     - 弱密码仍是真实 400（不是 200/500 业务错误）
+    //     - 弱密码改走业务错误（HTTP 200 + errorStatus 500），不再回真实 400：
+    //       真实 4xx 会让前端 alova 在解析响应体前按 statusText 抛出，把
+    //       「密码至少 N 位」的具体原因吞成 "Bad Request"。
     let err = user_fns::do_update_password(
         map,
         as_self.clone(),
@@ -975,8 +977,8 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
         .find_map(|cause| cause.downcast_ref::<_utils::errors::DomainError>())
         .expect("weak password is a DomainError");
     assert!(
-        matches!(domain, _utils::errors::DomainError::BadRequest(_)),
-        "weak password stays a real 400 (Rust hardening): {domain:?}"
+        matches!(domain, _utils::errors::DomainError::Business(_)),
+        "weak password must surface as a business error so the reason reaches          the client: {domain:?}"
     );
 
     // (g) 正确的旧密码 + 合规新密码 → 成功；落库的新口令可验证

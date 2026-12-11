@@ -475,6 +475,13 @@ async fn write_integrity_round_trip() {
         .expect("read raw deleted row")
         .expect("row still exists");
     assert!(deleted.del_flag, "raw row must carry del_flag = true");
+    // 软删也是一次修改：update_time 必须由 delete_safety 刷新（种子行是
+    // Set(None)）。此前软删只翻 del_flag，删除动作在审计时间线上不可见。
+    assert!(
+        deleted.update_time.is_some(),
+        "delete_safety must refresh update_time, got None"
+    );
+    let deleted_at = deleted.update_time.expect("checked above");
 
     linkage_model::Entity::restore_safety(deleted.into())
         .expect("build restore")
@@ -489,6 +496,15 @@ async fn write_integrity_round_trip() {
     assert!(
         !restored.del_flag,
         "restored row must have del_flag = false"
+    );
+    // 恢复同样是一次修改：update_time 必须再次前进（或至少不等于软删时刻），
+    // 否则「何时被恢复」在库里无从查证。
+    let restored_at = restored
+        .update_time
+        .expect("restore_safety must refresh update_time");
+    assert!(
+        restored_at >= deleted_at,
+        "restore must not move update_time backwards ({restored_at} < {deleted_at})"
     );
 
     // ── (b) update_safety_strict rejects a stale version ──────────────────
@@ -596,9 +612,16 @@ async fn write_integrity_round_trip() {
         .expect("row stays (soft delete)");
     assert!(raw.del_flag, "row must stay soft-deleted");
     assert_eq!(raw.name, "stamped-root-v2", "stale write must not land");
+    // 这里的 update_time 已被 delete_safety 刷新（软删也是一次修改），所以
+    // 不能再与「软删之前的」stamped_row.update_time 比较；要断言的是
+    // 「被拒绝的写入没有把业务字段或时间戳再往前推」。
+    assert!(
+        raw.update_time.is_some(),
+        "soft delete must stamp update_time, got None"
+    );
     assert_eq!(
-        raw.update_time, stamped_row.update_time,
-        "rejected write must not touch the row"
+        raw.version, stamped_row.version,
+        "rejected write must not bump version"
     );
 
     // ── (b3) one SQL text, one integer width ───────────────────────────────

@@ -612,7 +612,11 @@ async fn tweak_item_list<C: sea_orm::ConnectionTrait + Send + Sync>(
                 insert_item_link(db, operator_id, marker_id, item_id, count).await?;
             }
         },
-        MarkerTweakConfigTypeEnum::RemoveLeft | MarkerTweakConfigTypeEnum::RemoveRight => {
+        // 删除列出的条目：itemList 侧的 removeItem（Java `applyRemoveItemListItem`）
+        // 与文本侧的 RemoveLeft/RemoveRight 同语义——本请求列出的 item 一律软删。
+        MarkerTweakConfigTypeEnum::RemoveItem
+        | MarkerTweakConfigTypeEnum::RemoveLeft
+        | MarkerTweakConfigTypeEnum::RemoveRight => {
             for (item_id, _count) in entries {
                 if let Some(mut link) = existing_map.remove(&item_id) {
                     // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
@@ -632,8 +636,11 @@ async fn tweak_item_list<C: sea_orm::ConnectionTrait + Send + Sync>(
                 }
             }
         },
-        // Trim：只保留 item_list 中列出的关联（其余软删）。
-        MarkerTweakConfigTypeEnum::TrimLeft | MarkerTweakConfigTypeEnum::TrimRight => {
+        // 只保留列出的条目：itemList 侧的 preserveItem（Java `applyPreserveItemListItem`）
+        // 与文本侧的 TrimLeft/TrimRight 同语义——不在列表里的关联一律软删。
+        MarkerTweakConfigTypeEnum::PreserveItem
+        | MarkerTweakConfigTypeEnum::TrimLeft
+        | MarkerTweakConfigTypeEnum::TrimRight => {
             let keep: HashSet<i64> = entries.iter().map(|(id, _)| *id).collect();
             for (item_id, link) in existing_map.iter() {
                 if !keep.contains(item_id) {

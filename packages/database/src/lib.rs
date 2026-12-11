@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
 use std::{sync::Arc, time::Duration};
 
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait};
 
 #[derive(Debug, Clone)]
 pub struct DatabaseConnectionMap {
@@ -132,9 +132,20 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
         .with_context(|| format!("connect to {url}"))?;
 
     let schema = default_schema();
-    db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+    // `CREATE SCHEMA IF NOT EXISTS` is still racy: two sessions can both miss
+    // the catalog lookup and one then trips `pg_namespace_nspname_index`.
+    // Take a transaction-scoped advisory lock keyed on the schema name so
+    // concurrent test binaries (and concurrent tests in one binary) serialise.
+    let txn = db.begin().await.context("begin schema txn")?;
+    txn.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('gcs:create_schema:{schema}'))"
+    ))
+    .await
+    .context("advisory lock for schema creation")?;
+    txn.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
         .await
         .context("create schema")?;
+    txn.commit().await.context("commit schema txn")?;
     Ok(db)
 }
 
