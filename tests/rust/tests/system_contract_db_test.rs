@@ -707,7 +707,7 @@ async fn notice_contract_follows_java_service() {
 
     // 2. add 正常路径
     let payload = NoticeAddRequest {
-        channel: Some(vec![NoticeChannel::Web]),
+        channel: Some(vec![NoticeChannel::from("WEB")]),
         content: Some("<p>内容</p>".into()),
         sort_index: Some(7),
         title: Some("原标题".into()),
@@ -723,7 +723,7 @@ async fn notice_contract_follows_java_service() {
     // 3. update 部分更新：只带 channel —— 其余字段保持库中原值，updater_id 写当前
     // 操作者（修复前 updater_id 不写、必填字段缺省 400）
     let partial = NoticeUpdateRequest {
-        channel: Some(vec![NoticeChannel::ClientApp]),
+        channel: Some(vec![NoticeChannel::from("CLIENT_APP")]),
         content: None,
         id,
         sort_index: None,
@@ -768,7 +768,7 @@ async fn notice_contract_follows_java_service() {
     //     匹配的版本 → true 并递增；不带 version 不比较（Java 同样不比较）。
     let stored_version = row.version;
     let with_version = |version: Option<i64>| NoticeUpdateRequest {
-        channel: Some(vec![NoticeChannel::ClientApp]),
+        channel: Some(vec![NoticeChannel::from("CLIENT_APP")]),
         content: None,
         id,
         sort_index: None,
@@ -840,7 +840,7 @@ async fn notice_contract_follows_java_service() {
 
     // 5. update / delete 不存在的公告 → data:false（Java `1 == mapper.update/deleteById`）
     let payload = NoticeUpdateRequest {
-        channel: Some(vec![NoticeChannel::Web]),
+        channel: Some(vec![NoticeChannel::from("WEB")]),
         content: None,
         id: 987654,
         sort_index: None,
@@ -867,7 +867,7 @@ async fn notice_contract_follows_java_service() {
     // 7. 列表：createTime 恒为 null（Java NoticeDto 无该字段）、未知 transformer
     // 忽略、`"Unity"` 未实装时内容原样返回（与 Java 未命中转换器一致）
     let add2 = NoticeAddRequest {
-        channel: Some(vec![NoticeChannel::Web]),
+        channel: Some(vec![NoticeChannel::from("WEB")]),
         content: Some("<p>keep</p>".into()),
         sort_index: Some(1),
         title: Some("列表契约".into()),

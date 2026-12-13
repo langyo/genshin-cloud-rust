@@ -233,9 +233,14 @@ async fn run_tag_type_list(req: TagTypeListRequest) -> Vec<String> {
 /// 主键列 `id`），不是 exec 结果。
 #[tokio::test]
 async fn tag_add_returns_the_common_response_envelope() {
-    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results([[
-        std::collections::BTreeMap::from([("id".to_string(), sea_orm::Value::from(42i64))]),
-    ]]);
+    // 查询顺序：查重 count（0）→ 图标存在性（该图标行）→ INSERT RETURNING。
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(0)]])
+        .append_query_results([[icon_row(30, "https://example.com/arrow.png")]])
+        .append_query_results([[std::collections::BTreeMap::from([(
+            "id".to_string(),
+            sea_orm::Value::from(42i64),
+        )])]]);
     let db = db_map(mock);
     let resp = tag_fns::do_add(
         &db,
@@ -250,6 +255,71 @@ async fn tag_add_returns_the_common_response_envelope() {
     let wire = serde_json::to_value(&resp).expect("serialize response");
     assert_success_envelope(&wire);
     assert_eq!(wire["data"], json!(42), "envelope data carries the new id");
+}
+
+/// 标签名不得与未软删的标签重名，图标必须存在——该域 Java 侧不存在，
+/// 此前两条校验都没有，重名会破坏「按 tag 解析图标」的链路。
+#[tokio::test]
+async fn tag_add_rejects_duplicate_name_and_missing_icon() {
+    // 重名：查重 count 命中 1。
+    let db = db_map(
+        sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(1)]]),
+    );
+    let err = tag_fns::do_add(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        TagAddRequest {
+            tag: "arrow".into(),
+            icon_id: 30,
+        },
+    )
+    .await
+    .expect_err("duplicate tag name must be rejected");
+    assert!(
+        err.to_string().contains("已存在"),
+        "duplicate name message: {err}"
+    );
+
+    // 空白标签同样拒绝（此前只有非空校验缺失）。
+    let db = db_map(sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres));
+    let err = tag_fns::do_add(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        TagAddRequest {
+            tag: "   ".into(),
+            icon_id: 0,
+        },
+    )
+    .await
+    .expect_err("blank tag name must be rejected");
+    assert!(
+        err.to_string().contains("不能为空"),
+        "blank name message: {err}"
+    );
+
+    // 图标不存在：查重 0，但图标查询空。
+    let db = db_map(
+        sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(0)]])
+            .append_query_results([
+                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+            ]),
+    );
+    let err = tag_fns::do_add(
+        &db,
+        auth(7, SystemUserRole::MapManager),
+        TagAddRequest {
+            tag: "arrow".into(),
+            icon_id: 999,
+        },
+    )
+    .await
+    .expect_err("missing icon must be rejected");
+    assert!(
+        err.to_string().contains("图标不存在"),
+        "missing icon message: {err}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

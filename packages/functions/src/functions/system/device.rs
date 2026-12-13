@@ -228,7 +228,9 @@ pub async fn do_update(
     }
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
-    device_model::Entity::update_safety(am)?.exec(pg).await?;
+    // 严格更新：行在本次读取之后被并发软删时不静默返回成功，而是按乐观锁
+    // 冲突走业务错误（其余 update 端点同口径）。
+    device_model::Entity::update_safety_strict(am, pg).await?;
 
     // 封禁/解封状态变化后吊销该用户**全部** Redis 会话（粗粒度：踢全端，不
     // 区分设备——会话 key 是 `jwt:access/refresh:{uid}:{jti}`，没有设备→jti

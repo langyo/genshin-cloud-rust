@@ -168,6 +168,29 @@ pub async fn do_move_to_target(
     // Java `moveItemType:189-215` 不要求目标类型存在（`updateItemTypeIsFinal`
     // 对 `parentId <= 0` 直接跳过），允许 `POST /api/item_type/move/-1` 把子分类
     // 提升为根分类；正数目标不存在时 `refresh_is_final` 同样静默跳过。
+    //
+    // 父子环防护：Java 只挡「目标在移动集合内」，这里额外挡「目标本身是待移动
+    // 类型的后代」——A 挂到自己的孙节点下同样成环，且不会出现在 payload 里。
+    if target_type_id > 0 {
+        for type_id in &payload {
+            if super::creates_parent_cycle(
+                pg,
+                item_type_model::Entity,
+                item_type_model::Column::Id,
+                item_type_model::Column::ParentId,
+                item_type_model::Column::DelFlag,
+                *type_id,
+                target_type_id,
+            )
+            .await?
+            {
+                return Err(DomainError::Business(
+                    "不能把物品类型移动到自己的子类型下，会造成父子环".into(),
+                )
+                .into());
+            }
+        }
+    }
     // 整批移动加上目标 / 原父级的末端重算包入同一事务（Java `@Transactional`）。
     let txn = pg.begin().await?;
     // 记录被移动类型的原父级，移动后重算 is_final。

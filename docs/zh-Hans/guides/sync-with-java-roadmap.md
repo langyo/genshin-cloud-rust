@@ -825,6 +825,32 @@ Java 返回 `R<List<BinaryMD5Vo>>`，Rust 也是同样的 JSON 信封。两端�
 Admin（`invitation.rs`）、非管理员改自己资料时 `role_id` / `accessPolicy` 被忽略
 （`user.rs`）——Java 侧这两处都允许自提权。
 
+## 2026-12-14 第四波修复（剩余 P3 项）
+
+第三轮审计剩下的所有条目，本轮全部修掉或登记：
+
+- **关联表保留审计轨迹。** `icon_type_link` 的重写改为软删旧行（不再物理删除），
+  `tag/delete` 按 id 删除时也像按名删除那样先清 `tag_type_link`。两张关联表从此
+  与其它关联表口径一致，两个标签删除入口也留下同一种终态。
+- **`device/update` 改严格更新。** 行被并发软删时按乐观锁冲突报业务错误，不再
+  静默返回 `data:true`。
+- **父子环防护。** `area`、`icon_type/update`、`item_type/move` 均拒绝「把节点
+  移动到自己的后代下」。Java 只挡自指，A→B→A 照样能造出来；本实现的检查沿祖先
+  链上溯并带 visited 集合，库里已存在的脏环也不会让它死循环。
+- **`tag/add` 补校验。** 空白名、重名、不存在的 `icon_id` 一律拒绝（该域 Java 侧
+  不存在，此前三者都放行）。
+- **公告频道改为自由字符串。** Java 的 `channel` 是 `List<String>`；Rust 原先是
+  封闭枚举，未知频道回读被丢弃、写入被 400。现改为字符串新类型，未知值原样往返。
+- **登记而不改动：**
+  - **VO 键序。** 十个核心 VO 与 Java 字段完全一致，只是序列化顺序不同（Lombok
+    声明序 vs Rust 声明序）。JSON 对象无序，只影响字节级比对。
+  - **`marker.extra` 的 null 语义。** 缺省或显式 `null` 都会清空已存对象，与其
+    它字段「缺省保持原值」相反。这是 Java `JsonUtils.merge` 的等价行为（把入参
+    对象的每个字段都写回，含 null），属有意的不对称。
+  - **`item_type` 列表的自指根。** 根类型查询的过滤条件是
+    `parent_id IN (…) OR parent_id = id`，即把自指的顶层行也算进来。这是前端
+    树契约（`typeManager` 用 `[-1]` 取根）依赖的行为。
+
 ### 标签域（tag / tag_type）
 
 Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` 相同契约的变更。
