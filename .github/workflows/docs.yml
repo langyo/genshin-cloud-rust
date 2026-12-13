@@ -61,6 +61,27 @@ jobs:
           pnpm --dir lagrange/packages/webui install --no-frozen-lockfile
           pnpm --dir lagrange/packages/webui build:docs:all
 
+      # lagrange v0.3.48 ships no Cargo.lock, so every run re-resolves the
+      # tairitsu/hikari 0.6 line from crates.io. The tairitsu family
+      # republished 0.6.3+ on 2026-12-11 and those versions' scss! importer
+      # no longer synthesizes the `variables` module the hikari-components
+      # sheets import — the engine build dies with "Can't find stylesheet to
+      # import" (arrow.scss:2 et al). v0.3.48 was validated against the
+      # 2026-12-10 resolution (last green docs run: tairitsu-* 0.6.2,
+      # hikari-* 0.6.5), so pin the family there until upstream ships a
+      # lockfile or a fixed macro line. Every requirement in the graph is a
+      # bare `^0.6`, so the pins are legal.
+      - name: Pin the tairitsu/hikari families to the resolution this tag was validated against
+        run: |
+          cd lagrange
+          cargo generate-lockfile
+          for crate in tairitsu-macros tairitsu-style tairitsu-vdom tairitsu-hooks; do
+            cargo update -p "$crate" --precise 0.6.2
+          done
+          for crate in hikari-components hikari-builder hikari-icons hikari-palette; do
+            cargo update -p "$crate" --precise 0.6.5
+          done
+
       - name: Build multilingual docs with lagrange
         # Run from the lagrange checkout so the engine finds its renderer;
         # LAGRANGE_SKIP_LIVE skips the live-example lane (this site's docs
