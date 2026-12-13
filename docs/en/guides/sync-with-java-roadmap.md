@@ -1052,6 +1052,40 @@ silently divergent): invitations cannot grant the Admin role
 (`invitation.rs`), and a non-admin editing their own profile has `role_id` /
 `accessPolicy` ignored (`user.rs`) — Java lets both self-promote.
 
+## 2026-12-14 fourth fix wave (remaining P3 items)
+
+Everything left over from the third-round audit, fixed or registered:
+
+- **Relation tables keep their audit trail.** `icon_type_link` rewrites now
+  soft-delete the previous rows instead of hard-deleting them, and `tag/delete`
+  by id clears `tag_type_link` like the by-name path does. Both relation tables
+  now leave the same trail as every other link table, and the two tag delete
+  entry points end in the same state.
+- **`device/update` is strict.** A concurrent soft delete now surfaces as an
+  optimistic-lock conflict instead of a silent `data:true`.
+- **Parent/child cycle guards.** `area`, `icon_type/update` and
+  `item_type/move` reject moving a node under its own descendant. Java only
+  blocks self-parenting, which leaves A→B→A constructible; the guard walks the
+  ancestor chain with a visited set so a pre-existing dirty cycle cannot hang it.
+- **`tag/add` validates.** Blank and duplicate names, and a non-existent
+  `icon_id`, are rejected (the domain has no Java counterpart, and previously
+  accepted all three).
+- **Notice channels are free strings.** Java's `channel` is a `List<String>`;
+  Rust used a closed enum, so an unknown channel was dropped on read and
+  answered 400 on write. It is now a string newtype: unknown values round-trip.
+- **Registered, not changed:**
+  - **VO key order.** Ten core VOs match Java field-for-field; only the
+    serialization order differs (Lombok declaration order vs Rust's). JSON
+    objects are unordered, so this only matters for byte-level diffing.
+  - **`marker.extra` null semantics.** An absent or explicit `null` `extra` both
+    clear the stored object, unlike the other fields where absent keeps the
+    value. This mirrors Java's `JsonUtils.merge` (which writes every field of
+    the incoming object, including nulls), but is intentionally asymmetric.
+  - **`item_type` list self-reference.** For root-type queries the filter is
+    `parent_id IN (…) OR parent_id = id`, i.e. self-referencing top-level rows
+    are included. That is the tree contract the frontend relies on
+    (`typeManager` asks with `[-1]`).
+
 ### Tag domain (tag / tag_type)
 
 Java has neither domain; the following changes bring them onto the same

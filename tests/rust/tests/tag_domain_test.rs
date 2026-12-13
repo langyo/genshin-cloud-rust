@@ -237,9 +237,10 @@ async fn tag_add_returns_the_common_response_envelope() {
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[count_row(0)]])
         .append_query_results([[icon_row(30, "https://example.com/arrow.png")]])
-        .append_query_results([[
-            std::collections::BTreeMap::from([("id".to_string(), sea_orm::Value::from(42i64))]),
-        ]]);
+        .append_query_results([[std::collections::BTreeMap::from([(
+            "id".to_string(),
+            sea_orm::Value::from(42i64),
+        )])]]);
     let db = db_map(mock);
     let resp = tag_fns::do_add(
         &db,
@@ -301,7 +302,9 @@ async fn tag_add_rejects_duplicate_name_and_missing_icon() {
     let db = db_map(
         sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
             .append_query_results([[count_row(0)]])
-            .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()]),
+            .append_query_results([
+                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+            ]),
     );
     let err = tag_fns::do_add(
         &db,

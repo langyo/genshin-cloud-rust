@@ -56,8 +56,8 @@ fn global_auth_db() -> Arc<_database::DatabaseConnectionMap> {
     for _ in 0..16 {
         queue.push(vec![user_row(7)]);
     }
-    let database = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
-        .append_query_results(queue);
+    let database =
+        sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results(queue);
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn: database.into_connection(),
         redis_conn: None,
@@ -135,8 +135,14 @@ async fn thin_routes_require_auth_and_reach_the_handler() {
 
     for (method, uri, body) in cases {
         // 匿名：路由层网关拒绝。空体 403（与 Java SecurityFilter 同形）。
-        let (status, _headers, bytes) =
-            call(router_with(handler_db()).await, method.clone(), uri, None, body).await;
+        let (status, _headers, bytes) = call(
+            router_with(handler_db()).await,
+            method.clone(),
+            uri,
+            None,
+            body,
+        )
+        .await;
         // 无 Authorization 头 → 401（Java SecurityFilter 的入口拒绝形态）；
         // 带一个「格式合法但不是登录用户」的令牌才会走到 403。两种都算被拒。
         assert!(
@@ -150,8 +156,14 @@ async fn thin_routes_require_auth_and_reach_the_handler() {
 
         // 带令牌：进入 handler。这里不断言业务结果（handler 的 mock 库是空的），
         // 只断言「不是鉴权拒绝」——那正是路由层挂错提取器时唯一会暴露的问题。
-        let (status, _headers, bytes) =
-            call(router_with(handler_db()).await, method.clone(), uri, Some(&tok), body).await;
+        let (status, _headers, bytes) = call(
+            router_with(handler_db()).await,
+            method.clone(),
+            uri,
+            Some(&tok),
+            body,
+        )
+        .await;
         assert_ne!(
             status,
             StatusCode::FORBIDDEN,

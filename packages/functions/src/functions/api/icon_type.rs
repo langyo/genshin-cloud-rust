@@ -115,10 +115,10 @@ pub async fn do_update(
         )
         .await?
     {
-        return Err(
-            DomainError::Business("不能把图标类型移动到自己的子类型下，会造成父子环".into())
-                .into(),
-        );
+        return Err(DomainError::Business(
+            "不能把图标类型移动到自己的子类型下，会造成父子环".into(),
+        )
+        .into());
     }
 
     // Java `updateIconType` 是 `@Transactional`：新旧父级末端标志与本类型行一起

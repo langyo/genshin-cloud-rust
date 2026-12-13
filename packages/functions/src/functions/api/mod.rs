@@ -27,8 +27,8 @@ pub mod tag_type;
 use std::collections::HashSet;
 
 use anyhow::Result;
-use sea_orm::prelude::*;
 use sea_orm::QuerySelect;
+use sea_orm::prelude::*;
 
 use _database::models::system::sys_user as sys_user_model;
 
