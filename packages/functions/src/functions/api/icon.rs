@@ -108,12 +108,28 @@ async fn write_icon_type_links<C: sea_orm::ConnectionTrait>(
     if existing.len() != type_ids.len() {
         return Err(DomainError::Business("类型ID错误".into()).into());
     }
-    // replace semantics: clear then insert
-    icon_type_link_model::Entity::delete_many()
+    // replace semantics: soft-delete the old links, then insert the new set.
+    // 物理删除会绕过 `before_delete` 的「禁止硬删」钩子、丢掉关联表的审计
+    // 轨迹，也与其它关联表（marker_item_link / tag_type_link）的软删口径
+    // 不一致——同一个图标换分类后，旧关联应当留痕可查。
+    let now = chrono::Utc::now().naive_utc();
+    icon_type_link_model::Entity::update_many()
+        .col_expr(
+            icon_type_link_model::Column::DelFlag,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            icon_type_link_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(operator_id)),
+        )
+        .col_expr(
+            icon_type_link_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(now)),
+        )
         .filter(icon_type_link_model::Column::IconId.eq(icon_id))
+        .filter(icon_type_link_model::Column::DelFlag.eq(false))
         .exec(db)
         .await?;
-    let now = chrono::Utc::now().naive_utc();
     for tid in type_ids {
         icon_type_link_model::ActiveModel {
             version: Set(1),

@@ -1,19 +1,41 @@
 use serde::{Deserialize, Serialize};
 
-/// 公告频道枚举
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NoticeChannel {
-    Application,
-    #[serde(rename = "CLIENT_APP")]
-    ClientApp,
-    #[serde(rename = "CLIENT_PC")]
-    ClientPc,
-    Common,
-    Dadian,
-    Dashboard,
-    Tianli,
-    Web,
+/// 公告频道枚举（Java `Notice` 的 `channel` 是 `List<String>`，自由字符串）。
+///
+/// 历史实现是封闭枚举，未知频道在反序列化阶段直接 400、列表回读时被静默
+/// 丢弃——与 Java 的自由字符串契约不符。现在改为「已知常量 + 任意其它值」
+/// 的新类型：`NoticeChannel::KNOWN` 列出前端实际使用的 7 个常量，比较与
+/// 过滤按原样字符串进行，未知值原样保留与回显。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NoticeChannel(pub String);
+
+impl NoticeChannel {
+    /// 前端与 Java 侧实际使用的频道常量（大写蛇形）。
+    pub const KNOWN: [&'static str; 7] = [
+        "APPLICATION",
+        "CLIENT_APP",
+        "CLIENT_PC",
+        "COMMON",
+        "DADIAN",
+        "DASHBOARD",
+        "WEB",
+    ];
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 是否已知常量（仅用于日志/诊断；过滤按原样字符串比较）。
+    pub fn is_known(&self) -> bool {
+        Self::KNOWN.contains(&self.0.as_str())
+    }
+}
+
+impl From<&str> for NoticeChannel {
+    fn from(value: &str) -> Self {
+        NoticeChannel(value.to_string())
+    }
 }
 
 /// 公告排序（Java `NoticeService.listNotice` 的 `PgsqlUtils.SortConfig` 条目：

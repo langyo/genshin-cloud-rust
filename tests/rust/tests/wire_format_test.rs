@@ -270,7 +270,7 @@ fn notice_channel_array_wire() {
         updater_id: None,
         title: "待生效公告".into(),
         content: Some("<p>你好世界</p>".into()),
-        channels: vec![NoticeChannel::Dashboard, NoticeChannel::Common],
+        channels: vec![NoticeChannel::from("DASHBOARD"), NoticeChannel::from("COMMON")],
         sort_index: 10,
         valid_time_start: None,
         valid_time_end: None,
@@ -296,7 +296,7 @@ fn notice_channel_array_wire() {
     let back: NoticeVO = serde_json::from_value(json).expect("deserialize NoticeVO");
     assert_eq!(
         back.channels,
-        vec![NoticeChannel::Dashboard, NoticeChannel::Common]
+        vec![NoticeChannel::from("DASHBOARD"), NoticeChannel::from("COMMON")]
     );
 }
 

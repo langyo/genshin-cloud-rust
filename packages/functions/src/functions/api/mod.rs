@@ -28,6 +28,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use sea_orm::prelude::*;
+use sea_orm::QuerySelect;
 
 use _database::models::system::sys_user as sys_user_model;
 
@@ -232,4 +233,51 @@ where
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// 把 `node_id` 挂到 `candidate_parent_id` 下是否会造出环？
+///
+/// 自指（parent == self）各域已单独挡掉；这里挡的是更长的一条：
+/// 把 A 挂到自己的后代 B 之下（A → … → B → A）。做法是从候选父级沿
+/// `parent_id` 向上走到根，途中若遇到 `node_id` 就是环。
+///
+/// 只遍历未软删的行，并对重复访问去重：脏数据里若已存在环，本函数会终止
+/// 而不是死循环。`parent_id <= 0` 视为根，直接放行。
+pub(super) async fn creates_parent_cycle<E, C>(
+    db: &C,
+    _entity: E,
+    id_col: E::Column,
+    parent_id_col: E::Column,
+    del_flag_col: E::Column,
+    node_id: i64,
+    candidate_parent_id: i64,
+) -> Result<bool>
+where
+    E: EntityTrait,
+    C: ConnectionTrait,
+{
+    if candidate_parent_id <= 0 || candidate_parent_id == node_id {
+        // 根级 / 自指：自指由调用方按 Java 文案单独报错，这里不重复判。
+        return Ok(false);
+    }
+    let mut current = candidate_parent_id;
+    let mut visited: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    while current > 0 && visited.insert(current) {
+        if current == node_id {
+            return Ok(true);
+        }
+        let next: Option<i64> = E::find()
+            .filter(del_flag_col.eq(false))
+            .filter(id_col.eq(current))
+            .select_only()
+            .column(parent_id_col)
+            .into_tuple::<i64>()
+            .one(db)
+            .await?;
+        match next {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    Ok(false)
 }

@@ -226,6 +226,25 @@ pub async fn do_update(
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
 
+    // 父子环防护：Java 只挡自指，这里额外挡「把地区挂到自己的后代下」。
+    // 读路径 list_descendants 有 seen 去重不会死循环，但写路径放过去就会在
+    // 库里留下环，之后任何「沿 parent 上溯」的逻辑都得靠防环兜底。
+    if super::creates_parent_cycle(
+        db,
+        area_model::Entity,
+        area_model::Column::Id,
+        area_model::Column::ParentId,
+        area_model::Column::DelFlag,
+        id,
+        parent_id,
+    )
+    .await?
+    {
+        return Err(
+            DomainError::Business("不能把地区移动到自己的子地区下，会造成父子环".into()).into(),
+        );
+    }
+
     // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
     // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
     // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。

@@ -102,6 +102,25 @@ pub async fn do_update(
         return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
     }
 
+    // 父子环防护：Java 只挡自指，这里额外挡「挂到自己的后代下」。
+    if let Some(new_parent_id) = payload.base.parent_id
+        && super::creates_parent_cycle(
+            pg,
+            icon_type_model::Entity,
+            icon_type_model::Column::Id,
+            icon_type_model::Column::ParentId,
+            icon_type_model::Column::DelFlag,
+            id,
+            new_parent_id,
+        )
+        .await?
+    {
+        return Err(
+            DomainError::Business("不能把图标类型移动到自己的子类型下，会造成父子环".into())
+                .into(),
+        );
+    }
+
     // Java `updateIconType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
     // 提交或回滚。
     let txn = pg.begin().await?;

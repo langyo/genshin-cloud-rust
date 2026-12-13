@@ -36,6 +36,32 @@ pub async fn do_add(
     let pg = &db.pg_conn;
     let now = Utc::now().naive_utc();
 
+    // 与 icon 域同口径的输入校验（该域 Java 侧不存在，此前只查了非空都没做）：
+    // 标签名去空白后不得为空，且不得与未软删的标签重名——重名会破坏「按 tag
+    // 解析图标」的链路。文案沿用 icon 域的「图标标签…」形态的同类措辞。
+    let tag_name = payload.tag.trim().to_string();
+    if tag_name.is_empty() {
+        return Err(DomainError::Business("标签名不能为空".into()).into());
+    }
+    let duplicate = tag_model::Entity::find_safety()
+        .filter(tag_model::Column::Tag.eq(&tag_name))
+        .count(pg)
+        .await?
+        > 0;
+    if duplicate {
+        return Err(DomainError::Business(format!("标签 [{tag_name}] 已存在")).into());
+    }
+    // icon_id 指向的图标必须存在且未删（缺省 0 表示不绑定）。
+    if payload.icon_id > 0 {
+        let icon_exists = _database::models::icon::icon::Entity::find_safety_by_id(payload.icon_id)
+            .one(pg)
+            .await?
+            .is_some();
+        if !icon_exists {
+            return Err(DomainError::Business("图标不存在".into()).into());
+        }
+    }
+
     let am = tag_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -45,7 +71,7 @@ pub async fn do_add(
         creator_id: Set(Some(auth.info.id)),
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
-        tag: Set(payload.tag),
+        tag: Set(tag_name),
         icon_id: Set(payload.icon_id),
         hidden_flag: Set(Some(0)),
         sort_index: Set(Some(0)),
@@ -244,11 +270,34 @@ pub async fn do_delete(
 
     let t = tag_model::Entity::find_safety_by_id(id).one(pg).await?;
     let t = t.ok_or_else(|| DomainError::Business("Tag not found".into()))?;
+    let tag_name = t.tag.clone();
+    // 与按名删除（do_delete_by_name）同口径：先清 tag_type_link 再软删 tag，
+    // 两步同一事务。此前按 id 删除只翻 tag 本体，关联行留在库里成为孤儿，
+    // 两个删除入口因此留下两种终态。
+    let txn = pg.begin().await?;
+    ttl_model::Entity::update_many()
+        .col_expr(
+            ttl_model::Column::DelFlag,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            ttl_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            ttl_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(Utc::now().naive_utc())),
+        )
+        .filter(ttl_model::Column::TagName.eq(&tag_name))
+        .filter(ttl_model::Column::DelFlag.eq(false))
+        .exec(&txn)
+        .await?;
     let mut am: tag_model::ActiveModel = t.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    tag_model::Entity::delete_safety(am)?.exec(pg).await?;
+    tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",

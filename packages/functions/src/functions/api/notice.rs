@@ -321,22 +321,14 @@ pub async fn do_get_notice_list(
     // Rust 的输出一致（content 原文），不在此复刻。
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
-        // map channel wrapper (Vec<String>) to NoticeChannel enum where possible
+        // 频道按原样字符串回显（与 Java `List<String>` 一致）：已知常量与
+        // 未知值都保留。此前未知频道在回读时被静默丢弃，与写入侧的自由
+        // 字符串契约不一致。
         let mut channels: Vec<NoticeChannel> = Vec::new();
         if let serde_json::Value::Array(arr_val) = serde_json::to_value(&it.channel)? {
             for v in arr_val {
                 if let Some(s) = v.as_str() {
-                    match s {
-                        "APPLICATION" => channels.push(NoticeChannel::Application),
-                        "CLIENT_APP" => channels.push(NoticeChannel::ClientApp),
-                        "CLIENT_PC" => channels.push(NoticeChannel::ClientPc),
-                        "COMMON" => channels.push(NoticeChannel::Common),
-                        "DADIAN" => channels.push(NoticeChannel::Dadian),
-                        "DASHBOARD" => channels.push(NoticeChannel::Dashboard),
-                        "TIANLI" => channels.push(NoticeChannel::Tianli),
-                        "WEB" => channels.push(NoticeChannel::Web),
-                        _ => {},
-                    }
+                    channels.push(NoticeChannel::from(s));
                 }
             }
         }
