@@ -30,7 +30,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Schema,
     sea_query::TableCreateStatement,
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 
 use _database::DatabaseConnectionMap;
 use _database::models::system::{sys_action_log, sys_user, sys_user_device};
@@ -42,9 +42,6 @@ use _utils::{
     types::{AccessPolicyItemEnum, AccessPolicyList, SystemUserRole},
 };
 
-/// 自持连接映射（不写 `DB_CONN` 全局单例，避免与其它测试套件互相污染）。
-static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
-
 /// 本 binary 的用例共用一个 schema 并各自重建表，必须串行。
 static DB_LOCK: Mutex<()> = Mutex::const_new(());
 
@@ -53,21 +50,20 @@ const SEED_PASSWORD: &str = "init_pw_123";
 /// 一个满足 Rust 弱密码策略（≥8 字符）的新口令。
 const NEW_PASSWORD: &str = "new_pw_123456";
 
-async fn map() -> Option<&'static DatabaseConnectionMap> {
+/// 每个测试自建一个连接池：连接池绑定在创建它的 tokio runtime 上，而
+/// `#[tokio::test]` 每个用例各起一个 runtime —— 共享静态池会在先结束的
+/// runtime 被拆除后报 `A Tokio 1.x context was found, but it is being
+/// shutdown`。改为每次调用新建（与 tag_domain / write_validation 同模式）。
+async fn map() -> Option<Arc<DatabaseConnectionMap>> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
         return None;
     }
-    let arc = MAP
-        .get_or_init(|| async {
-            Arc::new(
-                _database::connect_db_map()
-                    .await
-                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
-            )
-        })
-        .await;
-    Some(arc)
+    Some(Arc::new(
+        _database::connect_db_map()
+            .await
+            .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+    ))
 }
 
 fn setup_env() {
@@ -269,7 +265,7 @@ async fn block_disallow_only_hits_blocked_rows() {
             .expect("seed device");
 
         let resp = oauth_fns::oauth_password_login(
-            map,
+            &map,
             "block-matrix-user".into(),
             SEED_PASSWORD.into(),
             sockaddr("203.0.113.10"),
@@ -321,7 +317,7 @@ async fn same_last_policies_fold_with_or() {
 
     // (a) 换 IP、同设备 → OR 通过
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "or-group-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.20"),
@@ -336,7 +332,7 @@ async fn same_last_policies_fold_with_or() {
 
     // 回到原 IP 再走一次（让「上次登录」重新落回 (A, x)）
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "or-group-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -348,7 +344,7 @@ async fn same_last_policies_fold_with_or() {
 
     // (b) 同 IP、换设备 → OR 通过
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "or-group-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -363,7 +359,7 @@ async fn same_last_policies_fold_with_or() {
 
     // (c) IP 与设备都换 → 两条都 false → 不通过（警告）
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "or-group-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.30"),
@@ -414,7 +410,7 @@ async fn pass_allow_uses_the_valid_whitelist() {
 
     // 白名单内（IP + UA 都在 VALID 行）→ 通过
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "pass-allow-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -426,7 +422,7 @@ async fn pass_allow_uses_the_valid_whitelist() {
 
     // UA 不在白名单（IP 在）→ dev 策略失败；OR 组只剩 ip 一条 true → 仍通过
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "pass-allow-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -438,7 +434,7 @@ async fn pass_allow_uses_the_valid_whitelist() {
 
     // IP 与 UA 都不在白名单 → 两条 false → 警告
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "pass-allow-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.99"),
@@ -488,7 +484,7 @@ async fn block_policy_truncates_access_paths() {
         .expect("seed BLOCKED row for the IP");
 
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "truncate-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -528,7 +524,7 @@ async fn device_rows_are_keyed_by_ip_and_ua() {
 
     // 第一次登录 (A, x)：新行，status=0，last_login_time 由「策略通过」刷新
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "device-key-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -547,7 +543,7 @@ async fn device_rows_are_keyed_by_ip_and_ua() {
 
     // 第二次登录 (B, x)：同 UA 换 IP → 第二行；第一行 IP 不被覆写
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "device-key-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.20"),
@@ -574,7 +570,7 @@ async fn device_rows_are_keyed_by_ip_and_ua() {
     .await
     .expect("seed user 2");
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "device-null-time-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -584,7 +580,7 @@ async fn device_rows_are_keyed_by_ip_and_ua() {
     .expect("first login (no history, same_last passes)");
     // 第二次从新 IP 登录：same_last_ip 失败 → 行照建、时间不刷
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "device-null-time-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.40"),
@@ -634,7 +630,7 @@ async fn block_on_ip_pair_survives_later_logins() {
 
     // 先正常登录一次，登记 (A, x)
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "block-pair-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -650,7 +646,7 @@ async fn block_on_ip_pair_survives_later_logins() {
 
     // 管理员经 /system/device/update 把该行标禁用
     let updated = _functions::functions::system::device::do_update(
-        map,
+        &map,
         auth(admin_id, SystemUserRole::Admin),
         Some(row.id),
         Some(2),
@@ -664,7 +660,7 @@ async fn block_on_ip_pair_survives_later_logins() {
     // 关键序列：封禁后先换到 IP B 登录一次（修复前会把那一行的 IP 覆写成 B），
     // 再回到 A 登录。
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "block-pair-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.20"),
@@ -676,7 +672,7 @@ async fn block_on_ip_pair_survives_later_logins() {
     // 回到 A：修复后 (A, x) 行仍是 BLOCKED → 警告；修复前那一行已被漂移到 B，
     // 按 IP 查封禁查不到 → 不警告（这正是本用例要区分的点）。
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "block-pair-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -727,7 +723,7 @@ async fn login_log_records_policy_outcome() {
 
     // 首次登录（无历史）：两条 same_last 都通过 → is_error=false，两条 passed=true
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "login-log-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -747,7 +743,7 @@ async fn login_log_records_policy_outcome() {
 
     // 两者都换：两条 false → is_error=true（Java 语义：不是密码错）
     oauth_fns::oauth_password_login(
-        map,
+        &map,
         "login-log-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.30"),
@@ -768,7 +764,7 @@ async fn login_log_records_policy_outcome() {
     // 密码错误：单独一行 is_error=true、accessPaths=[]（Rust 审计加固，Java 无此
     // 行——这里锁定「加固行不冒充策略结果」）。
     let err = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "login-log-user".into(),
         "wrong-password".into(),
         sockaddr("203.0.113.10"),
@@ -814,7 +810,7 @@ async fn skip_access_policy_passes_but_still_registers_devices() {
     // 先证明这套数据在 SKIP=false 下确实会告警（否则下面的「不告警」不能说明
     // 是 SKIP 生效了）。
     let warned = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "skip-policy-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -830,7 +826,7 @@ async fn skip_access_policy_passes_but_still_registers_devices() {
     // SAFETY: 本用例独占（DB_LOCK），结束后恢复。
     unsafe { std::env::set_var("SKIP_ACCESS_POLICY", "true") };
     let resp = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "skip-policy-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -885,7 +881,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
 
     // (a) 两个都空
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid,
         Some(String::new()),
@@ -897,7 +893,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
 
     // (b) 只有旧密码空
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid,
         Some(String::new()),
@@ -909,7 +905,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
 
     // (c) 只有新密码空
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid,
         Some(SEED_PASSWORD.into()),
@@ -920,14 +916,14 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
     assert_eq!(err.to_string(), "密码不允许为空");
 
     // (d) 缺字段（Jackson → null）
-    let err = user_fns::do_update_password(map, as_self.clone(), uid, None, None)
+    let err = user_fns::do_update_password(&map, as_self.clone(), uid, None, None)
         .await
         .expect_err("missing password fields are rejected");
     assert_eq!(err.to_string(), "密码不允许为空");
 
     // (e) 空白串不算空（Java StrUtil.isEmpty），落到旧密码比对 → 「密码错误」
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid,
         Some("   ".into()),
@@ -940,7 +936,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
     // (f) 顺序：权限 → 空校验 → 用户不存在 → 旧密码 → 弱密码（400）
     //     - 权限先于空校验（他人 id + 空密码 → 权限文案）
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid + 1,
         Some(String::new()),
@@ -951,7 +947,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
     assert_eq!(err.to_string(), "无法更改其他用户的密码！");
     //     - 空校验先于「用户不存在」（缺密码 + 不存在的本人 → 空密码文案）
     let err = user_fns::do_update_password(
-        map,
+        &map,
         auth(uid + 100, SystemUserRole::MapUser),
         uid + 100,
         None,
@@ -964,7 +960,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
     //       真实 4xx 会让前端 alova 在解析响应体前按 statusText 抛出，把
     //       「密码至少 N 位」的具体原因吞成 "Bad Request"。
     let err = user_fns::do_update_password(
-        map,
+        &map,
         as_self.clone(),
         uid,
         Some(SEED_PASSWORD.into()),
@@ -983,7 +979,7 @@ async fn update_password_rejects_empty_passwords_with_java_message() {
 
     // (g) 正确的旧密码 + 合规新密码 → 成功；落库的新口令可验证
     user_fns::do_update_password(
-        map,
+        &map,
         as_self,
         uid,
         Some(SEED_PASSWORD.into()),
@@ -1019,31 +1015,31 @@ async fn admin_password_reset_rejects_empty_password_with_java_message() {
     let admin = auth(1, SystemUserRole::Admin);
 
     // 空串 →「密码不允许为空」
-    let err = user_fns::do_update_password_by_admin(map, admin.clone(), Some(String::new()), uid)
+    let err = user_fns::do_update_password_by_admin(&map, admin.clone(), Some(String::new()), uid)
         .await
         .expect_err("an empty password is rejected");
     assert_eq!(err.to_string(), "密码不允许为空");
 
     // null（缺字段）→ 同文案
-    let err = user_fns::do_update_password_by_admin(map, admin.clone(), None, uid)
+    let err = user_fns::do_update_password_by_admin(&map, admin.clone(), None, uid)
         .await
         .expect_err("a missing password is rejected");
     assert_eq!(err.to_string(), "密码不允许为空");
 
     // 空校验先于「用户不存在」
-    let err = user_fns::do_update_password_by_admin(map, admin.clone(), None, uid + 999)
+    let err = user_fns::do_update_password_by_admin(&map, admin.clone(), None, uid + 999)
         .await
         .expect_err("the empty check runs before the user lookup");
     assert_eq!(err.to_string(), "密码不允许为空");
 
     // 弱密码仍是业务错误（Rust 加固；该通道没有 400 契约）
-    let err = user_fns::do_update_password_by_admin(map, admin.clone(), Some("short".into()), uid)
+    let err = user_fns::do_update_password_by_admin(&map, admin.clone(), Some("short".into()), uid)
         .await
         .expect_err("a weak password is rejected");
     assert_eq!(err.to_string(), "password must be at least 8 characters");
 
     // 合规口令 → 成功且可验证
-    let ok = user_fns::do_update_password_by_admin(map, admin, Some(NEW_PASSWORD.into()), uid)
+    let ok = user_fns::do_update_password_by_admin(&map, admin, Some(NEW_PASSWORD.into()), uid)
         .await
         .expect("admin reset succeeds")
         .data
@@ -1079,7 +1075,7 @@ async fn register_ignores_policy_logo_remark_and_records_the_admin() {
         .expect("seed admin row");
 
     let new_id = user_fns::do_register(
-        map,
+        &map,
         auth(admin_id, SystemUserRole::Admin),
         Some(vec![AccessPolicyItemEnum::IpBlockDisallowIp]),
         Some("https://cdn.example.test/logo.png".into()),
@@ -1152,7 +1148,7 @@ async fn refresh_only_judges_without_registering() {
 
     // 先登录拿一个 refresh token（从 A 登录：same_last 通过）
     let login = oauth_fns::oauth_password_login(
-        map,
+        &map,
         "refresh-judge-user".into(),
         SEED_PASSWORD.into(),
         sockaddr("203.0.113.10"),
@@ -1170,7 +1166,7 @@ async fn refresh_only_judges_without_registering() {
 
     // 从 B 刷新：策略不通过（message 非空），但不新增设备行 / 日志
     let refreshed = oauth_fns::oauth_refresh(
-        map,
+        &map,
         login.refresh_token.clone(),
         sockaddr("203.0.113.20"),
         "ua-y".into(),

@@ -327,6 +327,65 @@ async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
     Some(conn)
 }
 
+/// 独立 Redis 客户端：与 `_database::connect_db_map` 同一 URL 形态（db 1 +
+/// 可选凭据），但不经过共享 [`MAP`]。
+///
+/// 共享 `MAP` 的连接池归属「首个使用它的测试」的 tokio runtime：那个测试
+/// 先结束、runtime 被拆除后，另一个测试再取连接就会撞 `A Tokio 1.x context
+/// was found, but it is being shutdown`。集成测试的每个 `#[tokio::test]` 各
+/// 起一个 runtime，所以不共用 `MAP` 的探针测试必须自持连接，才能与主测试
+/// 并行排队时保持确定。
+fn standalone_redis_client() -> Option<redis::Client> {
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("REDIS_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(6379);
+    let username = std::env::var("REDIS_USERNAME").unwrap_or_default();
+    let auth = match std::env::var("REDIS_PASSWORD") {
+        Ok(p) => format!("{username}:{p}@"),
+        Err(_) => format!("{username}@"),
+    };
+    match redis::Client::open(format!("redis://{auth}{host}:{port}/1")) {
+        Ok(c) => Some(c),
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but the Redis URL is invalid: {e}")
+        },
+        Err(e) => {
+            eprintln!("skipped: invalid Redis URL ({e}); set GCS_TEST_REDIS=1 to require Redis");
+            None
+        },
+    }
+}
+
+/// 独立 Redis 连接 + PING 校验，错误语义与 [`oauth_redis_conn`] 一致
+/// （`GCS_TEST_REDIS` 设置时 fail-closed，否则 skip）。
+async fn standalone_redis_conn() -> Option<(redis::Client, redis::aio::MultiplexedConnection)> {
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let client = standalone_redis_client()?;
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+        },
+        Err(e) => {
+            eprintln!(
+                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
+            );
+            return None;
+        },
+    };
+    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
+        if require_redis {
+            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
+        }
+        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
+        return None;
+    }
+    Some((client, conn))
+}
+
 #[tokio::test]
 async fn area_and_item_doc_business_assertions() {
     // Gate before generating the 2048-bit RSA key so skipped runs (GCS_TEST_DB
@@ -1485,7 +1544,7 @@ async fn area_and_item_doc_business_assertions() {
     // its own IP: the login rate limiter is global per IP (5 failures/min/IP,
     // Redis-backed with an in-process fallback) and shared with the policy
     // assertions above.
-    let ip_issue = "10.80.1.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_issue = "203.0.113.11:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_issue = seed_user(db, "oauth_issue", vec![], None, now)
         .await
         .expect("seed oauth_issue user");
@@ -1606,7 +1665,7 @@ async fn area_and_item_doc_business_assertions() {
     }
 
     // ── Assertion 11: refresh rotation (GETDEL atomic consume) ───────────────
-    let ip_refresh = "10.80.2.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_refresh = "203.0.113.21:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_refresh = seed_user(db, "oauth_refresh", vec![], None, now)
         .await
         .expect("seed oauth_refresh user");
@@ -1795,10 +1854,10 @@ async fn area_and_item_doc_business_assertions() {
     }
 
     // ── Assertion 13: revocation (do_kick_out → revoke_user_sessions) ────────
-    let ip_kick_a = "10.80.3.1:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_b = "10.80.3.2:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_c = "10.80.3.3:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_d = "10.80.3.4:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_a = "203.0.113.31:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_b = "203.0.113.32:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_c = "203.0.113.33:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_d = "203.0.113.34:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_kick = seed_user(db, "oauth_kick", vec![], None, now)
         .await
         .expect("seed oauth_kick user");
@@ -1898,8 +1957,8 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 14: refresh evaluates access_policy like Java — a violation
     //    from a different IP only warns, the refresh still succeeds and the
     //    returned pair stays usable (in-place rotation on the next refresh). ──
-    let ip_pa = "10.80.5.1:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_pb = "10.80.5.2:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_pa = "203.0.113.51:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_pb = "203.0.113.52:5678".parse::<std::net::SocketAddr>().unwrap();
     seed_user(
         db,
         "policy_refresh",
@@ -1940,7 +1999,7 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 15: device block revokes the user's sessions (coarse-
     //    grained, all devices). Blocking a device must kill the already-issued
     //    access/refresh pairs, not just gate future logins. ────────────────
-    let ip_bk = "10.80.6.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_bk = "203.0.113.61:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_bk = seed_user(db, "oauth_device_block", vec![], None, now)
         .await
         .expect("seed oauth_device_block user");
@@ -1993,7 +2052,7 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 16: login rate limit — Redis-backed when reachable, with
     //    the in-process HashMap fallback otherwise. 5 failed attempts from a
     //    fresh IP within the 60s window block the 6th. ─────────────────────
-    let ip_lim = "10.80.7.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_lim = "203.0.113.71:5678".parse::<std::net::SocketAddr>().unwrap();
     for _ in 0..5 {
         let err = oauth_fns::oauth_password_login(
             map,
@@ -2846,10 +2905,14 @@ async fn seed_snapshot_mil(
 /// 断言对地区集合敏感）。
 #[tokio::test]
 async fn area_writes_invalidate_binary_doc_cache() {
-    let Some(base) = map().await else {
+    // 本测试不碰共享 `MAP`：PG 与 Redis 均自持连接（见 `standalone_redis_conn`
+    // 的注释——共享池绑定在首个使用者的 tokio runtime 上，跨 runtime 复用
+    // 在并行调度下会撞「Tokio context is being shutdown」）。
+    if std::env::var("GCS_TEST_DB").is_err() {
+        eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
         return;
-    };
-    let Some(mut redis) = oauth_redis_conn().await else {
+    }
+    let Some((redis_client, mut redis)) = standalone_redis_conn().await else {
         return;
     };
 
@@ -2876,11 +2939,12 @@ async fn area_writes_invalidate_binary_doc_cache() {
         db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
             .await
             .expect("create isolated schema");
-        // 复用共享连接上的 Redis（epoch 是跨副本的，必须与生产同一份）。
+        // 同一 Redis（同 host/port/db1，epoch 是跨副本的必须与生产同一份），
+        // 但用本测试自己的 client —— 不借用共享 MAP 里绑在别的 runtime 上的池。
         _database::DatabaseConnectionMap {
             pg_conn: db,
-            redis_conn: base.redis_conn.clone(),
-            minio_conn: base.minio_conn.clone(),
+            redis_conn: Some(redis_client.clone()),
+            minio_conn: None,
         }
     };
 
