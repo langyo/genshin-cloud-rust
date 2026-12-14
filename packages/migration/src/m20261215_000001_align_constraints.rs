@@ -84,34 +84,38 @@ pub const EXPECTED_UNIQUE_INDEXES: &[(&str, &str, &str)] = &[
     (
         "uq_sys_user_username_live",
         "sys_user",
-        r#""username" WHERE "del_flag" = false"#,
+        r#"("username") WHERE "del_flag" = false"#,
     ),
     (
         "uq_sys_user_qq_live",
         "sys_user",
-        r#""qq" WHERE "del_flag" = false AND "qq" IS NOT NULL"#,
+        r#"("qq") WHERE "del_flag" = false AND "qq" IS NOT NULL"#,
     ),
     (
         "uq_sys_user_invitation_username_live",
         "sys_user_invitation",
-        r#""username" WHERE "del_flag" = false"#,
+        r#"("username") WHERE "del_flag" = false"#,
     ),
     (
         "uq_sys_user_invitation_code_live",
         "sys_user_invitation",
-        r#""code" WHERE "del_flag" = false"#,
+        r#"("code") WHERE "del_flag" = false"#,
     ),
     (
         "uq_oauth_client_details_client_id_live",
         "oauth_client_details",
-        r#""client_id" WHERE "del_flag" = false"#,
+        r#"("client_id") WHERE "del_flag" = false"#,
     ),
     (
         "uq_sys_user_archive_slot_live",
         "sys_user_archive",
-        r#""user_id", "slot_index" WHERE "del_flag" = false"#,
+        r#"("user_id", "slot_index") WHERE "del_flag" = false"#,
     ),
 ];
+
+fn create_unique_index_sql(schema: &str, name: &str, table: &str, definition: &str) -> String {
+    format!(r#"CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "{schema}"."{table}" {definition}"#)
+}
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -127,11 +131,9 @@ impl MigrationTrait for Migration {
             ))
             .await?;
         }
-        for (name, table, columns) in EXPECTED_UNIQUE_INDEXES {
-            conn.execute_unprepared(&format!(
-                r#"CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "{schema}"."{table}" ({columns})"#
-            ))
-            .await?;
+        for (name, table, definition) in EXPECTED_UNIQUE_INDEXES {
+            conn.execute_unprepared(&create_unique_index_sql(&schema, name, table, definition))
+                .await?;
         }
         Ok(())
     }
@@ -146,5 +148,24 @@ impl MigrationTrait for Migration {
         // 不恢复外键：它们与共享 Java schema 不兼容（见文件头）；恢复只会重新
         // 制造结构分叉与写入失败。
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXPECTED_UNIQUE_INDEXES, INFERRED_FOREIGN_KEYS, create_unique_index_sql};
+
+    #[test]
+    fn unique_index_sql_places_predicate_after_column_list() {
+        for (name, table, definition) in EXPECTED_UNIQUE_INDEXES {
+            let sql = create_unique_index_sql("genshin_map", name, table, definition);
+            assert!(sql.starts_with(&format!(
+                r#"CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "genshin_map"."{table}" ("#
+            )));
+            // Parenthesized column list must close before WHERE.
+            assert!(sql.contains(") WHERE "), "bad predicate placement: {sql}");
+        }
+        assert_eq!(EXPECTED_UNIQUE_INDEXES.len(), 6);
+        assert_eq!(INFERRED_FOREIGN_KEYS.len(), 62);
     }
 }
