@@ -68,14 +68,16 @@ pub(super) fn path_marker_ids(vos: &[MarkerLinkVO]) -> Vec<i64> {
 pub(super) async fn path_marker_coords(
     db: &sea_orm::DatabaseConnection,
     ids: &[i64],
+    allowed: &[i32],
 ) -> Result<HashMap<i64, (f64, f64)>> {
     let mut coords: HashMap<i64, (f64, f64)> = HashMap::new();
     if ids.is_empty() {
         return Ok(coords);
     }
     for chunk in ids.chunks(1000) {
-        for (id, position) in marker_model::Entity::find()
+        for (id, position) in marker_model::Entity::find_safety()
             .filter(marker_model::Column::Id.is_in(chunk))
+            .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
             .select_only()
             .column(marker_model::Column::Id)
             .column(marker_model::Column::Position)
@@ -148,14 +150,70 @@ pub(super) fn patch_path_coords(vos: &mut [MarkerLinkVO], coords: &HashMap<i64, 
     }
 }
 
-/// 载入关联并完成 Java 读侧两步变换（reverse + 坐标回填）。
-async fn finish_vos(
+/// 可见点位集合：给定 id 中未删且 `hidden_flag ∈ allowed` 的集合。
+async fn visible_marker_ids(
+    db: &sea_orm::DatabaseConnection,
+    ids: &HashSet<i64>,
+    allowed: &[i32],
+) -> Result<HashSet<i64>> {
+    let mut wanted: Vec<i64> = ids.iter().copied().filter(|id| *id > 0).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut visible = HashSet::new();
+    for chunk in wanted.chunks(1000) {
+        for id in marker_model::Entity::find_safety()
+            .filter(marker_model::Column::Id.is_in(chunk))
+            .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
+            .select_only()
+            .column(marker_model::Column::Id)
+            .into_tuple::<i64>()
+            .all(db)
+            .await?
+        {
+            visible.insert(id);
+        }
+    }
+    Ok(visible)
+}
+
+/// 读侧可见性过滤 + Java 读侧两步变换（reverse + 坐标回填）。
+/// 只保留两端点位均对调用者可见的关联，路径边里不可见端点的边丢弃，坐标回填
+/// 只针对可见且未删点位（防止隐藏/已删点位坐标经连线图泄漏）。
+pub(super) async fn finish_vos(
     db: &sea_orm::DatabaseConnection,
     mut vos: Vec<MarkerLinkVO>,
+    allowed: &[i32],
 ) -> Result<Vec<MarkerLinkVO>> {
     reverse_linkage_vos(&mut vos);
+    let mut referenced: HashSet<i64> = HashSet::new();
+    for vo in &vos {
+        referenced.insert(vo.from_id);
+        referenced.insert(vo.to_id);
+        for edge in vo.path.iter().flatten().flatten() {
+            if let Some(id) = edge.id1 {
+                referenced.insert(id);
+            }
+            if let Some(id) = edge.id2 {
+                referenced.insert(id);
+            }
+        }
+    }
+    let visible = visible_marker_ids(db, &referenced, allowed).await?;
+    vos.retain(|vo| visible.contains(&vo.from_id) && visible.contains(&vo.to_id));
+    for vo in &mut vos {
+        if let Some(paths) = vo.path.as_mut() {
+            paths.retain(|edge_opt| match edge_opt {
+                Some(edge) => {
+                    let id1_ok = edge.id1.is_none_or(|id| id <= 0 || visible.contains(&id));
+                    let id2_ok = edge.id2.is_none_or(|id| id <= 0 || visible.contains(&id));
+                    id1_ok && id2_ok
+                },
+                None => true,
+            });
+        }
+    }
     let path_ids = path_marker_ids(&vos);
-    let coords = path_marker_coords(db, &path_ids).await?;
+    let coords = path_marker_coords(db, &path_ids, allowed).await?;
     patch_path_coords(&mut vos, &coords);
     Ok(vos)
 }
@@ -164,6 +222,7 @@ async fn finish_vos(
 async fn load_group_vos(
     db: &sea_orm::DatabaseConnection,
     group_ids: &[String],
+    allowed: &[i32],
 ) -> Result<Vec<MarkerLinkVO>> {
     let mut vos: Vec<MarkerLinkVO> = Vec::new();
     for chunk in group_ids.chunks(1000) {
@@ -175,18 +234,21 @@ async fn load_group_vos(
             vos.push(model_to_vo(it));
         }
     }
-    finish_vos(db, vos).await
+    finish_vos(db, vos, allowed).await
 }
 
 /// 载入全部关联（Java `getLinkageList(isTraverse=true)` 的全表分支）。
-async fn load_all_vos(db: &sea_orm::DatabaseConnection) -> Result<Vec<MarkerLinkVO>> {
+async fn load_all_vos(
+    db: &sea_orm::DatabaseConnection,
+    allowed: &[i32],
+) -> Result<Vec<MarkerLinkVO>> {
     let vos: Vec<MarkerLinkVO> = linkage_model::Entity::find_safety()
         .all(db)
         .await?
         .into_iter()
         .map(model_to_vo)
         .collect();
-    finish_vos(db, vos).await
+    finish_vos(db, vos, allowed).await
 }
 
 /// Java `MarkerLinkageHelperService.getLinkageList` 的取数分支：
@@ -195,11 +257,12 @@ async fn load_vos(
     db: &sea_orm::DatabaseConnection,
     is_traverse: bool,
     group_ids: &[String],
+    allowed: &[i32],
 ) -> Result<Option<Vec<MarkerLinkVO>>> {
     if is_traverse {
-        Ok(Some(load_all_vos(db).await?))
+        Ok(Some(load_all_vos(db, allowed).await?))
     } else if !group_ids.is_empty() {
-        Ok(Some(load_group_vos(db, group_ids).await?))
+        Ok(Some(load_group_vos(db, group_ids, allowed).await?))
     } else {
         Ok(None)
     }
@@ -469,15 +532,17 @@ pub async fn do_link(
 
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
-    _auth: AuthInfo,
+    auth: AuthInfo,
     payload: MarkerLinkListRequest,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     // 与 Java 实现一致：isTraverse 全量优先，否则按组，皆未指定时返回空 map
     let Some(vos) = load_vos(
         db,
         payload.is_traverse.unwrap_or(false),
         &payload.group_ids.unwrap_or_default(),
+        &allowed,
     )
     .await?
     else {
@@ -810,15 +875,17 @@ fn patch_edge_coords(edge: &mut serde_json::Value, coords: &HashMap<i64, (f64, f
 
 pub async fn do_get_graph(
     db: &DatabaseConnectionMap,
-    _auth: AuthInfo,
+    auth: AuthInfo,
     payload: MarkerLinkGraphRequest,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     // 与 Java 实现一致：isTraverse 全量优先，否则按组，皆未指定时返回空 map
     let Some(vos) = load_vos(
         db,
         payload.is_traverse.unwrap_or(false),
         &payload.group_ids.unwrap_or_default(),
+        &allowed,
     )
     .await?
     else {
@@ -836,7 +903,8 @@ pub async fn do_get_graph(
             }
         }
     }
-    let coords = path_marker_coords(db, &path_ids).await?;
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    let coords = path_marker_coords(db, &path_ids, &allowed).await?;
     patch_graph_coords(&mut graphs, &coords);
     Ok(CommonResponse::new(Ok(serde_json::to_value(graphs)?)))
 }

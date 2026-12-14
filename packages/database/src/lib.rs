@@ -125,11 +125,18 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
     );
     // 实体不带 schema 限定；未限定的 DDL/查询经连接 `search_path` 落进
     // 配置的 schema（与主服务一致）。
-    let mut opt = ConnectOptions::new(url.clone());
+    let mut opt = ConnectOptions::new(url);
     opt.set_schema_search_path(default_schema());
-    let db = Database::connect(opt)
-        .await
-        .with_context(|| format!("connect to {url}"))?;
+    let db = Database::connect(opt).await.with_context(|| {
+        // Never put `url` (which carries the percent-encoded password) into an
+        // error context that may be printed to stdout/CI/deploy logs.
+        format!(
+            "connect to Postgres {}:{}/{}",
+            default_db_host(),
+            db_port,
+            std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into())
+        )
+    })?;
 
     let schema = default_schema();
     // `CREATE SCHEMA IF NOT EXISTS` is still racy: two sessions can both miss
@@ -194,6 +201,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
     info!("Postgres is ready");
 
     // ── Redis (optional — graceful degradation for e2e mode) ──────────────
+    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let redis_conn = match redis::Client::open(format!(
         "redis://{}{}@{}:{}/{}",
         encode_url_component(&std::env::var("REDIS_USERNAME").unwrap_or("".into())),
@@ -208,11 +216,34 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
         1,
     )) {
         Ok(client) => {
-            info!("Redis is ready");
-            Some(client)
+            let reachable = tokio::time::timeout(Duration::from_secs(2), async {
+                match client.get_multiplexed_async_connection().await {
+                    Ok(mut conn) => redis::cmd("PING")
+                        .query_async::<String>(&mut conn)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if reachable {
+                info!("Redis is ready");
+                Some(client)
+            } else if redis_required {
+                return Err(anyhow!(
+                    "Redis is unreachable but REDIS_REQUIRED=true (fail-closed at startup)"
+                ));
+            } else {
+                warn!("Redis client configured but unreachable; running in degraded mode");
+                Some(client)
+            }
         },
         Err(e) => {
-            warn!("Redis connection failed, running in degraded mode: {e}");
+            if redis_required {
+                return Err(anyhow!("Invalid Redis configuration: {e}"));
+            }
+            warn!("Redis client configuration failed, running in degraded mode: {e}");
             None
         },
     };

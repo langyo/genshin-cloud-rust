@@ -12,7 +12,7 @@ use sea_orm::{
 
 use _database::{DatabaseConnectionMap, models};
 use _utils::{
-    bcrypt::verify_password,
+    bcrypt::verify_password_async,
     db_operations::SafeEntityTrait,
     env_flags::env_flag,
     errors::DomainError,
@@ -432,35 +432,20 @@ async fn issue_token(
     let id = item.id;
     let vo: SysUserVO = item.clone().into();
 
-    // Store token in Redis if available (graceful degradation for e2e mode
-    // where Redis is not running — oauth_parse_token will fall back to
-    // JWT + DB validation without Redis session lookup).
-    if let Some(redis_client) = &db.redis_conn
-        && let Ok(mut redis_conn) = redis_client.get_multiplexed_async_connection().await
-    {
-        let _ = redis_conn
-            .set_options(
-                format!("jwt:access:{}:{}", id, access_jti),
-                serde_json::to_string(&vo)?,
-                SetOptions::default()
-                    .conditional_set(redis::ExistenceCheck::NX)
-                    .with_expiration(redis::SetExpiry::EX(
-                        EXPIRED_APPEND_DURATION.as_seconds_f32() as u64,
-                    )),
-            )
-            .await;
-        let _ = redis_conn
-            .set_options(
-                format!("jwt:refresh:{}:{}", id, refresh_jti),
-                access_jti.to_string(),
-                SetOptions::default()
-                    .conditional_set(redis::ExistenceCheck::NX)
-                    .with_expiration(redis::SetExpiry::EX(
-                        REFRESH_APPEND_DURATION.as_seconds_f32() as u64,
-                    )),
-            )
-            .await;
-    }
+    // Store the session pair in Redis. With REDIS_REQUIRED=true a failed
+    // write must fail the login (a token that oauth_parse_token immediately
+    // rejects is worse than an explicit error); otherwise keep the documented
+    // best-effort degradation for e2e/dev without Redis.
+    let access_key = format!("jwt:access:{}:{}", id, access_jti);
+    let refresh_key = format!("jwt:refresh:{}:{}", id, refresh_jti);
+    store_session_pair(
+        db,
+        access_key,
+        serde_json::to_string(&vo)?,
+        refresh_key,
+        access_jti.to_string(),
+    )
+    .await?;
 
     Ok(OauthLoginResponse {
         access_token,
@@ -514,7 +499,7 @@ async fn oauth_password_login_inner(
     ip: SocketAddr,
     user_agent: &str,
 ) -> Result<LoginOutcome> {
-    if !verify_password(password_raw, item.password.clone())? {
+    if !verify_password_async(password_raw, item.password.clone()).await? {
         return Err(DomainError::Business("Invalid username or password".into()).into());
     }
 
@@ -629,20 +614,24 @@ fn parse_cached_payload(item: &str, claims: &Claims) -> Result<(SysUserVO, Claim
     Ok((serde_json::from_value::<SysUserVO>(value)?, claims.clone()))
 }
 
-/// 登录暴力破解限流：按 IP 固定窗口（每分钟最多 5 次失败的密码登录尝试，
-/// 窗口自首次失败起算，不随后续失败滑动）。只计数失败尝试（成功登录不
-/// 消耗额度），窗口过后自动重置。
+/// 登录暴力破解限流：按 IP 固定窗口（每窗口最多 5 次口令尝试，成功登录
+/// 退还额度），窗口自首次尝试起算，不随后续尝试滑动。计数在 bcrypt 校验
+/// **之前**原子占用（SET NX EX + INCR），并发请求无法在首败落账前同时通过
+/// 检查（旧的两段式 check→verify→record 可被并发突发放大）。
 ///
-/// 计数优先走 Redis（key `login_fail:{ip}`，自首次失败起 60 秒的固定窗口，
-/// SET NX EX + INCR 模式）：
-/// 多实例部署共享同一计数，攻击者无法靠打 N 个副本把额度放大 N 倍。Redis
-/// 不可用/命令失败时降级为进程内 HashMap（保留原有单实例行为，避免 Redis
-/// 抖动导致全站拒绝登录）。
+/// 计数优先走 Redis（key `login_fail:{ip}`），多实例共享；Redis 不可用时
+/// 降级为进程内 HashMap。
 const LOGIN_RATE_LIMIT_PER_MINUTE: u32 = 5;
 const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 
 static LOGIN_FAILURES: Lazy<std::sync::Mutex<std::collections::HashMap<String, (u32, i64)>>> =
     Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginCounterSource {
+    Redis,
+    Local,
+}
 
 /// 清理窗口已过期的限流条目（防止 `LOGIN_FAILURES` 按唯一 IP 无限累积）。
 fn sweep_stale_login_failures(map: &mut std::collections::HashMap<String, (u32, i64)>, now: i64) {
@@ -651,122 +640,156 @@ fn sweep_stale_login_failures(map: &mut std::collections::HashMap<String, (u32, 
     });
 }
 
-/// 两条路径（Redis 与进程内兜底）统一为**固定窗口**：自**首次失败**起 60 秒
-/// 内持续计数，窗口起点不随后续失败滑动。此前的「时钟分钟桶」实现（本地，
-/// `now / 60` 分桶）会在分钟边界把计数清零——5 次失败跨过整分后第 6 次
-/// 放行（CI 无 Redis 走本路径时为确定性抖动源）；Redis 侧曾用无条件
-/// EXPIRE 续期，把窗口劣化为随每次失败滑动的滚动窗口，与本地路径不一致。
-///
-/// Redis 侧失败计数。返回 `None` 表示 Redis 不可用/命令失败，由调用方降级
-/// 到进程内 HashMap。
-///
-/// `record=true` 用 SET NX + INCR 模式写入：`SET key 1 NX EX 60` 原子创建
-/// 窗口（并发首击不会重复建键），已有键则 INCR 累加且**不**续期（保持首次
-/// 失败锚定的固定窗口）；仅当 INCR 返回 1（键在 SET 与 INCR 之间恰好过期、
-/// 被 INCR 重建为无 TTL 的键）时补设一次过期，防止计数键永不过期。
-async fn login_failure_count_redis(
-    db: &DatabaseConnectionMap,
-    ip: SocketAddr,
-    record: bool,
-) -> Option<u32> {
+/// Redis 原子占位：`SET key 1 NX EX 60` 建立固定窗口，已有键只 `INCR` 不
+/// 续期（锚定首次尝试）；仅当 INCR 返回 1（键在 SET 与 INCR 之间过期被重建）
+/// 时补一次 EXPIRE。返回 None 表示 Redis 不可用/命令失败，由调用方降级。
+async fn reserve_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr) -> Option<u32> {
     let client = db.redis_conn.as_ref()?;
     let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-    // 关键 key 只取 IP（不含端口）
     let key = format!("login_fail:{}", ip.ip());
-    if record {
-        let created: bool = redis::cmd("SET")
+    let created: bool = redis::cmd("SET")
+        .arg(&key)
+        .arg(1)
+        .arg("NX")
+        .arg("EX")
+        .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
+        .query_async(&mut conn)
+        .await
+        .ok()?;
+    let count: u32 = if created {
+        1
+    } else {
+        let n: i64 = redis::cmd("INCR")
             .arg(&key)
-            .arg(1)
-            .arg("NX")
-            .arg("EX")
-            .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
             .query_async(&mut conn)
             .await
             .ok()?;
-        let count: u32 = if created {
-            1
-        } else {
-            let n: i64 = redis::cmd("INCR")
+        if n == 1 {
+            let _: i64 = redis::cmd("EXPIRE")
                 .arg(&key)
+                .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
                 .query_async(&mut conn)
                 .await
                 .ok()?;
-            // 仅当 INCR 返回 1（键在 SET 与 INCR 之间恰好过期、被 INCR 重建
-            // 为无 TTL 的键）时补一次 EXPIRE；无条件续期会把窗口劣化为随
-            // 每次失败滑动的滚动窗口，与本地兜底的「锚定首次失败」固定
-            // 窗口语义不一致。
-            if n == 1 {
-                let _: i64 = redis::cmd("EXPIRE")
-                    .arg(&key)
-                    .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
-                    .query_async(&mut conn)
-                    .await
-                    .ok()?;
-            }
-            n.max(0) as u32
-        };
-        Some(count)
-    } else {
-        let count: i64 = redis::cmd("GET")
-            .arg(&key)
-            .query_async(&mut conn)
-            .await
-            .ok()?;
-        Some(count.max(0) as u32)
-    }
+        }
+        n.max(0) as u32
+    };
+    Some(count)
 }
 
-/// 限流检查主入口：Redis 可用时以 Redis 计数为准（跨实例一致），Redis 不可
-/// 用时降级到进程内 map（保留原单实例行为）。
-async fn check_login_rate_limit(db: &DatabaseConnectionMap, ip: SocketAddr) -> Result<()> {
-    match login_failure_count_redis(db, ip, false).await {
-        Some(count) if count >= LOGIN_RATE_LIMIT_PER_MINUTE => Err(DomainError::Business(
-            "Too many failed login attempts; try again in a minute".into(),
-        )
-        .into()),
-        Some(_) => Ok(()),
-        None => check_login_rate_limit_local(ip),
-    }
+/// 退还一次占位（成功登录不消耗配额）。Lua 保证键已过期时不会 DECR 出一个
+/// 无 TTL 的负计数键。
+async fn refund_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr) {
+    let Some(client) = db.redis_conn.as_ref() else {
+        return;
+    };
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return;
+    };
+    const REFUND_SCRIPT: &str = r#"local v = redis.call('GET', KEYS[1])
+if v and tonumber(v) and tonumber(v) > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0"#;
+    let _: Result<i64, redis::RedisError> = redis::cmd("EVAL")
+        .arg(REFUND_SCRIPT)
+        .arg(1)
+        .arg(format!("login_fail:{}", ip.ip()))
+        .query_async(&mut conn)
+        .await;
 }
 
-/// 进程内 HashMap 兜底实现（Redis 不可用时的降级路径）。
-fn check_login_rate_limit_local(ip: SocketAddr) -> Result<()> {
+fn reserve_login_attempt_local(ip: SocketAddr) -> u32 {
     let now = chrono::Utc::now().timestamp();
-    let mut map = LOGIN_FAILURES.lock().unwrap();
+    let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     sweep_stale_login_failures(&mut map, now);
-    // 同 login_failure_count_redis：key 仅取 IP 不含临时端口
     let entry = map.entry(ip.ip().to_string()).or_insert((0, now));
     if now.saturating_sub(entry.1) >= LOGIN_RATE_LIMIT_WINDOW_SECS as i64 {
         *entry = (0, now);
     }
-    if entry.0 >= LOGIN_RATE_LIMIT_PER_MINUTE {
-        return Err(DomainError::Business(
-            "Too many failed login attempts; try again in a minute".into(),
+    entry.0 = entry.0.saturating_add(1);
+    entry.0
+}
+
+fn refund_login_attempt_local(ip: SocketAddr) {
+    let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&ip.ip().to_string()) {
+        entry.0 = entry.0.saturating_sub(1);
+    }
+}
+
+/// 在口令校验前原子占用一次尝试额度；返回 (当前计数, 计数来源)。
+async fn reserve_login_attempt(
+    db: &DatabaseConnectionMap,
+    ip: SocketAddr,
+) -> (u32, LoginCounterSource) {
+    match reserve_login_attempt_redis(db, ip).await {
+        Some(count) => (count, LoginCounterSource::Redis),
+        None => (reserve_login_attempt_local(ip), LoginCounterSource::Local),
+    }
+}
+
+/// 成功登录后归还占位（不消耗本窗口额度）。
+async fn refund_login_attempt(
+    db: &DatabaseConnectionMap,
+    ip: SocketAddr,
+    source: LoginCounterSource,
+) {
+    match source {
+        LoginCounterSource::Redis => refund_login_attempt_redis(db, ip).await,
+        LoginCounterSource::Local => refund_login_attempt_local(ip),
+    }
+}
+
+/// 写入 access / refresh 两个会话键。`REDIS_REQUIRED=true` 时 Redis 缺失或
+/// 任一 SET 失败即返回错误（fail-closed，避免签发无法被解析的令牌）；否则
+/// 保持降级语义（e2e/dev 无 Redis 时静默跳过）。
+async fn store_session_pair(
+    db: &DatabaseConnectionMap,
+    access_key: String,
+    access_value: String,
+    refresh_key: String,
+    refresh_value: String,
+) -> Result<()> {
+    let required = env_flag("REDIS_REQUIRED");
+    let Some(redis_client) = db.redis_conn.as_ref() else {
+        if required {
+            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
+        }
+        return Ok(());
+    };
+    let Ok(mut redis_conn) = redis_client.get_multiplexed_async_connection().await else {
+        if required {
+            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
+        }
+        return Ok(());
+    };
+    let access_res = redis_conn
+        .set_options(
+            access_key,
+            access_value,
+            SetOptions::default()
+                .conditional_set(redis::ExistenceCheck::NX)
+                .with_expiration(redis::SetExpiry::EX(
+                    EXPIRED_APPEND_DURATION.as_seconds_f32() as u64,
+                )),
         )
-        .into());
+        .await;
+    let refresh_res = redis_conn
+        .set_options(
+            refresh_key,
+            refresh_value,
+            SetOptions::default()
+                .conditional_set(redis::ExistenceCheck::NX)
+                .with_expiration(redis::SetExpiry::EX(
+                    REFRESH_APPEND_DURATION.as_seconds_f32() as u64,
+                )),
+        )
+        .await;
+    if required && (access_res.is_err() || refresh_res.is_err()) {
+        return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
     }
     Ok(())
-}
-
-/// 失败计数入口：Redis 可用时写 Redis，不可用时降级到进程内 map。
-async fn record_login_failure(db: &DatabaseConnectionMap, ip: SocketAddr) {
-    if login_failure_count_redis(db, ip, true).await.is_some() {
-        return;
-    }
-    record_login_failure_local(ip);
-}
-
-/// 进程内 HashMap 兜底实现（Redis 不可用时的降级路径）。
-fn record_login_failure_local(ip: SocketAddr) {
-    let now = chrono::Utc::now().timestamp();
-    let mut map = LOGIN_FAILURES.lock().unwrap();
-    sweep_stale_login_failures(&mut map, now);
-    // 同 check_login_rate_limit_local：key 仅取 IP 不含临时端口
-    let entry = map.entry(ip.ip().to_string()).or_insert((0, now));
-    if now.saturating_sub(entry.1) >= LOGIN_RATE_LIMIT_WINDOW_SECS as i64 {
-        *entry = (0, now);
-    }
-    entry.0 += 1;
 }
 
 /// 写登录审计日志（成功/失败统一入口）。失败路径（限流命中、用户不存在、
@@ -822,11 +845,16 @@ pub async fn oauth_password_login(
     ip: SocketAddr,
     user_agent: String,
 ) -> Result<OauthLoginResponse> {
-    // 限流检查在用户名查询之前：避免攻击者用无效用户名做无代价探测。
-    if let Err(e) = check_login_rate_limit(db, ip).await {
+    // 在用户名查询与 bcrypt 之前原子占用一次尝试额度：并发请求不能一起
+    // 通过「失败计数尚未落账」的窗口；成功登录随后退还占位。
+    let (attempts, counter_source) = reserve_login_attempt(db, ip).await;
+    if attempts > LOGIN_RATE_LIMIT_PER_MINUTE {
         // 限流命中同样写失败审计日志（user_id 未知，记 None）
         let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
-        return Err(e);
+        return Err(DomainError::Business(
+            "Too many failed login attempts; try again in a minute".into(),
+        )
+        .into());
     }
 
     let item = models::system::sys_user::Entity::find()
@@ -836,9 +864,7 @@ pub async fn oauth_password_login(
         .await
         .map_err(internal_error)?;
     let Some(item) = item else {
-        // 与“密码错误”返回同一文案并同样计入失败限流，
-        // 避免用户名枚举与无代价探测。
-        record_login_failure(db, ip).await;
+        // 与“密码错误”返回同一文案；额度已占用，不退还。
         // 用户不存在同样写失败审计日志（user_id 未知，记 None）
         let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
         return Err(DomainError::Business("Invalid username or password".into()).into());
@@ -849,6 +875,7 @@ pub async fn oauth_password_login(
 
     match &ret {
         Ok(outcome) => {
+            refund_login_attempt(db, ip, counter_source).await;
             // 登录成功：is_error = !isDeviceAccessible（Java
             // AuthorizationServerConfiguration.java:84），accessPaths 填逐策略结果。
             record_login_log(
@@ -862,9 +889,8 @@ pub async fn oauth_password_login(
             .await?;
         },
         Err(_) => {
-            // 密码错误 / 内部故障：Rust 审计加固（Java 不落日志），恒
-            // is_error = true、accessPaths = []。
-            record_login_failure(db, ip).await;
+            // 密码错误 / 内部故障：额度已占用；Rust 审计加固（Java 不落日志），
+            // 恒 is_error = true、accessPaths = []。
             record_login_log(db, Some(user_id), ip, &user_agent, true, &[]).await?;
         },
     }
@@ -1134,38 +1160,11 @@ pub async fn oauth_client_credentials(
     let _refresh_token =
         generate_token(now, id, refresh_jti, "refresh", chrono::Duration::days(30)).await?;
 
-    // Redis 不可用时静默跳过（与 issue_token 一致）：降级模式下
-    // `oauth_parse_token` 对 sub=0 特判构造匿名 VO，不发 Redis 键也能解析；
-    // REDIS_REQUIRED=true 的 fail-closed 语义由解析侧（oauth_parse_token）保证。
-    if let Some(redis_client) = &db.redis_conn
-        && let Ok(mut redis_conn) = redis_client.get_multiplexed_async_connection().await
-    {
-        // 对于匿名/客户端凭据，存储一个空的 payload 或简单标记
-        let payload = serde_json::to_string(&serde_json::json!({"anon": true}))?;
-
-        let _ = redis_conn
-            .set_options(
-                format!("jwt:access:{}:{}", id, access_jti),
-                payload,
-                SetOptions::default()
-                    .conditional_set(redis::ExistenceCheck::NX)
-                    .with_expiration(redis::SetExpiry::EX(
-                        EXPIRED_APPEND_DURATION.as_seconds_f32() as u64,
-                    )),
-            )
-            .await;
-        let _ = redis_conn
-            .set_options(
-                format!("jwt:refresh:{}:{}", id, refresh_jti),
-                access_jti.to_string(),
-                SetOptions::default()
-                    .conditional_set(redis::ExistenceCheck::NX)
-                    .with_expiration(redis::SetExpiry::EX(
-                        REFRESH_APPEND_DURATION.as_seconds_f32() as u64,
-                    )),
-            )
-            .await;
-    }
+    // 对于匿名/客户端凭据，存储一个简单的标记。
+    let payload = serde_json::to_string(&serde_json::json!({"anon": true}))?;
+    let access_key = format!("jwt:access:{}:{}", id, access_jti);
+    let refresh_key = format!("jwt:refresh:{}:{}", id, refresh_jti);
+    store_session_pair(db, access_key, payload, refresh_key, access_jti.to_string()).await?;
 
     Ok(OauthAnonymousResponse {
         access_token,

@@ -1,10 +1,6 @@
 use anyhow::Result;
 
-use axum::{
-    extract::FromRequestParts,
-    http::{StatusCode, request::Parts},
-    response::{IntoResponse, Response},
-};
+use axum::{extract::FromRequestParts, http::request::Parts, response::Response};
 
 #[allow(dead_code)]
 pub struct ExtractUserAgent(pub String);
@@ -18,19 +14,12 @@ where
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         let headers = parts.headers.clone();
 
-        match headers.get("User-Agent") {
-            Some(user_agent) => {
-                let user_agent = user_agent.to_str().map_err(|err| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Cannot parse User-Agent: {}", err),
-                    )
-                        .into_response()
-                })?;
-
-                Ok(Self(user_agent.to_string()))
-            },
-            None => Ok(Self("".to_string())),
-        }
+        // Header values may legally contain non-ASCII bytes; Java's getHeader
+        // returns them as an opaque string. Decode lossily instead of turning a
+        // malformed request header into a global HTTP 500.
+        Ok(Self(match headers.get("User-Agent") {
+            Some(user_agent) => String::from_utf8_lossy(user_agent.as_bytes()).into_owned(),
+            None => String::new(),
+        }))
     }
 }

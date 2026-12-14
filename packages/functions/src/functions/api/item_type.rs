@@ -80,6 +80,35 @@ pub async fn do_update(
     {
         return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
     }
+    super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
+
+    // 父子环防护：Java 只挡自指，这里额外挡「挂到自己的后代下」。
+    if let Some(new_parent_id) = payload.parent_id
+        && super::creates_parent_cycle(
+            &db.pg_conn,
+            item_type_model::Entity,
+            item_type_model::Column::Id,
+            item_type_model::Column::ParentId,
+            item_type_model::Column::DelFlag,
+            id,
+            new_parent_id,
+        )
+        .await?
+    {
+        return Err(DomainError::Business(
+            "不能把物品类型移动到自己的子类型下，会造成父子环".into(),
+        )
+        .into());
+    }
+
+    if let Some(new_parent_id) = payload.parent_id
+        && new_parent_id > 0
+        && let Some(parent) = item_type_model::Entity::find_safety_by_id(new_parent_id)
+            .one(&db.pg_conn)
+            .await?
+    {
+        super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+    }
 
     // Java `updateItemType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
     // 提交或回滚（乐观锁拒绝时不能留下父级标志已改的中间态）。
@@ -88,8 +117,8 @@ pub async fn do_update(
     if let Some(new_parent_id) = payload.parent_id
         && item.parent_id != new_parent_id
     {
-        set_parent_is_final(&txn, new_parent_id, false).await;
-        recalc_parent_is_final(&txn, item.parent_id, true).await;
+        set_parent_is_final(&txn, new_parent_id, false).await?;
+        recalc_parent_is_final(&txn, item.parent_id, true).await?;
     }
 
     let mut am: item_type_model::ActiveModel = item.into();
@@ -124,6 +153,7 @@ pub async fn do_update(
         .await?;
     am.is_final = Set(children == 0);
     if let Some(hidden_flag) = payload.hidden_flag {
+        super::ensure_hidden_flag_allowed(&auth, hidden_flag as i32)?;
         am.hidden_flag = Set(hidden_flag);
     }
     if let Some(si) = payload.sort_index {
@@ -172,6 +202,12 @@ pub async fn do_move_to_target(
     // 父子环防护：Java 只挡「目标在移动集合内」，这里额外挡「目标本身是待移动
     // 类型的后代」——A 挂到自己的孙节点下同样成环，且不会出现在 payload 里。
     if target_type_id > 0 {
+        if let Some(target) = item_type_model::Entity::find_safety_by_id(target_type_id)
+            .one(pg)
+            .await?
+        {
+            super::ensure_hidden_flag_allowed(&auth, target.hidden_flag as i32)?;
+        }
         for type_id in &payload {
             if super::creates_parent_cycle(
                 pg,
@@ -204,6 +240,7 @@ pub async fn do_move_to_target(
         else {
             continue;
         };
+        super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
         moved_any = true;
         if item.parent_id != target_type_id {
             old_parents.insert(item.parent_id);
@@ -233,8 +270,12 @@ pub async fn do_move_to_target(
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateItemTypeIsFinal）。
 /// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
 /// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64, is_final: bool) {
-    let _ = super::set_derived_is_final(
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait + Send + Sync>(
+    db: &C,
+    parent_id: i64,
+    is_final: bool,
+) -> Result<()> {
+    super::set_derived_is_final(
         db,
         item_type_model::Entity,
         item_type_model::Column::Id,
@@ -244,29 +285,28 @@ async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(db: &C, parent_id: i64
         parent_id,
         is_final,
     )
-    .await;
+    .await
 }
 
 /// 父级 isFinal 重算（Java recalculateItemTypeIsFinal）。
-async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
+async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait + Send + Sync>(
     db: &C,
     parent_id: i64,
     before_modify: bool,
-) {
+) -> Result<()> {
     if parent_id <= 0 {
-        return;
+        return Ok(());
     }
     let count = item_type_model::Entity::find_safety()
         .filter(item_type_model::Column::ParentId.eq(parent_id))
         .count(db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let target = if before_modify {
         count == 1
     } else {
         count == 0
     };
-    set_parent_is_final(db, parent_id, target).await;
+    set_parent_is_final(db, parent_id, target).await
 }
 
 pub async fn do_get_list(
@@ -467,6 +507,12 @@ pub async fn do_delete(
         }
     }
 
+    // 写路径可见性对称：删除整棵子树前确认每个节点都在调用者可见集合内。
+    for model in &all {
+        if to_delete.contains(&model.id) {
+            super::ensure_hidden_flag_allowed(&auth, model.hidden_flag as i32)?;
+        }
+    }
     // 软删自身与所有后代
     for tid in &to_delete {
         if let Some(model) = all.iter().find(|t| t.id == *tid) {
@@ -509,6 +555,14 @@ pub async fn do_add(
     payload: ItemTypeAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
+    super::ensure_hidden_flag_allowed(&auth, payload.hidden_flag as i32)?;
+    if payload.parent_id > 0
+        && let Some(parent) = item_type_model::Entity::find_safety_by_id(payload.parent_id)
+            .one(&db.pg_conn)
+            .await?
+    {
+        super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+    }
     let now = chrono::Utc::now().naive_utc();
     // name 在逻辑上为必填
     let name = payload

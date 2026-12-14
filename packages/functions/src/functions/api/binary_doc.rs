@@ -117,6 +117,10 @@ const REDIS_RESULT_PREFIX: &str = "binmd5:result:";
 const REDIS_EPOCH_KEY: &str = "binmd5:epoch";
 /// Redis entry TTL (matches the in-process moka TTL).
 const REDIS_RESULT_TTL_SECS: u64 = 3600;
+/// 单个结果缓存条目写入 Redis 的最大序列化体积；超过时只保留进程内 moka
+/// 缓存（大型 marker/item 档案 base64 后可达数十 MB，写进与会话共享的 Redis
+/// 会耗尽 maxmemory 并触发 LRU 驱逐会话键）。
+const REDIS_RESULT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// A `ResultEntry` serialized for Redis: bytes travel as base64 (JSON
 /// carries `Vec<u8>` as a number array otherwise — 4-5x bigger).
@@ -207,6 +211,15 @@ async fn redis_store(db: &DatabaseConnectionMap, key: &str, entries: &[ResultEnt
         Ok(r) => r,
         Err(_) => return,
     };
+    if raw.len() > REDIS_RESULT_MAX_BYTES {
+        tracing::debug!(
+            key,
+            bytes = raw.len(),
+            limit = REDIS_RESULT_MAX_BYTES,
+            "skipping Redis binmd5 result cache entry larger than limit"
+        );
+        return;
+    }
     let _: Result<(), redis::RedisError> = c
         .set_ex(
             format!("{REDIS_RESULT_PREFIX}{epoch}:{key}"),

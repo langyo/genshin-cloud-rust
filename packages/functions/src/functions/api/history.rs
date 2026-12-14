@@ -64,6 +64,24 @@ fn history_timestamp_to_naive(ms: i64) -> Result<chrono::NaiveDateTime> {
         .ok_or_else(|| anyhow!("createTime filter timestamp out of range: {ms}"))
 }
 
+/// 历史记录内容 JSON 中的隐藏等级是否对当前角色可见。历史行本身不存
+/// hidden_flag 列，但 marker/item 的历史内容都带 `hiddenFlag`（marker_history_content /
+/// item_history_content）；缺失或非数字（旧数据）按可见处理，避免误伤其他域。
+fn history_content_visible(content: &str, allowed: &[i32]) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return true;
+    };
+    let flag = value.get("hiddenFlag").and_then(|flag| match flag {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    match flag {
+        Some(flag) => allowed.contains(&(flag as i32)),
+        None => true,
+    }
+}
+
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -133,7 +151,11 @@ pub async fn do_get_list(
     let win = payload.page.resolve();
     select = select.limit(win.limit).offset(win.offset);
 
-    let items = select.all(&db.pg_conn).await?;
+    let mut items = select.all(&db.pg_conn).await?;
+    // 可见性：当前页再按内容里的 hiddenFlag 过滤一次，禁止隐藏/测试服点位/物品
+    // 的历史快照通过 history 端点泄漏给低权限角色。
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    items.retain(|it| history_content_visible(&it.content, &allowed));
     // Java HistoryController：对当前页记录各调一次 appendUser（creatorId、
     // updaterId）—— users 同时覆盖创建者与最后编辑者。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
@@ -164,4 +186,39 @@ pub async fn do_get_list(
         items: arr,
     }))
     .with_users(users))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_content_visible;
+
+    #[test]
+    fn hidden_history_content_is_filtered_by_role_visibility() {
+        let map_user = [0, 3];
+        let manager = [0, 1, 3];
+        assert!(history_content_visible(
+            r#"{"markerTitle":"ok","hiddenFlag":0}"#,
+            &map_user
+        ));
+        assert!(history_content_visible(
+            r#"{"markerTitle":"egg","hiddenFlag":3}"#,
+            &map_user
+        ));
+        assert!(!history_content_visible(
+            r#"{"markerTitle":"beta","hiddenFlag":2}"#,
+            &map_user
+        ));
+        assert!(!history_content_visible(
+            r#"{"markerTitle":"hidden","hiddenFlag":"1"}"#,
+            &map_user
+        ));
+        assert!(history_content_visible(
+            r#"{"markerTitle":"hidden","hiddenFlag":1}"#,
+            &manager
+        ));
+        // Missing / legacy / non-JSON content stays visible (other history domains).
+        assert!(history_content_visible("{}", &map_user));
+        assert!(history_content_visible("not-json", &map_user));
+        assert!(history_content_visible(r#"{"hiddenFlag":99}"#, &manager).eq(&false));
+    }
 }

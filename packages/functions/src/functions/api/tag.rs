@@ -111,7 +111,23 @@ pub async fn do_update(
     }
 
     let old_tag = t.tag.clone();
-    let new_tag = payload.base.tag;
+    // trim + 非空 / 重名校验（与 do_add 同口径；tag_type_link 以 tag_name 为键，
+    // 空名/重名会破坏按名称关联）。
+    let new_tag = payload.base.tag.map(|tag| tag.trim().to_string());
+    if let Some(tag) = new_tag.as_deref() {
+        if tag.is_empty() {
+            return Err(DomainError::Business("标签名不能为空".into()).into());
+        }
+        let duplicate = tag_model::Entity::find_safety()
+            .filter(tag_model::Column::Tag.eq(tag))
+            .filter(tag_model::Column::Id.ne(payload.id))
+            .count(pg)
+            .await?
+            > 0;
+        if duplicate {
+            return Err(DomainError::Business(format!("标签 [{tag}] 已存在")).into());
+        }
+    }
     let mut am: tag_model::ActiveModel = t.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));

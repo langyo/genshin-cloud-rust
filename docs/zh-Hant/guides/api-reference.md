@@ -72,7 +72,7 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 
 | 端點 | 說明 |
 | --- | --- |
-| `GET /health` | 存活／就緒探測：以 `SELECT 1` 探測 Postgres，設定 Redis 時以 `PING` 探測。DB 不可達 → 503 `{"status":"unavailable","db":false,...}`；Redis 不可達 → 200 `{"status":"degraded",...}`；未設定 Redis 視為不參與（`"redis":null`）。 |
+| `GET /health` | 存活／就緒探測：以 `SELECT 1` 探測 Postgres，設定 Redis 時以 `PING` 探測。DB 不可達 → 503 `{"status":"unavailable","db":false,...}`；Redis 不可達 → 200 `{"status":"degraded",...}`（`REDIS_REQUIRED=true` 時改為 503 `{"status":"unavailable",...}`）；未設定 Redis 視為不參與（`"redis":null`）。 |
 | `GET /metrics` | Prometheus 文字（`text/plain; version=0.0.4`）：HTTP 請求計數 `http_requests_total{method,status}` 與延遲直方圖 `http_request_duration_seconds{method}`。 |
 
 HTTP 訪問日誌在 info 級輸出 method、path、status 與耗時（target `genshin_cloud::access`）。

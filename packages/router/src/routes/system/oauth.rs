@@ -32,6 +32,7 @@ use _functions::functions::system::oauth::{
     AuthenticatedClient, ClientCredentials, ClientCredentialsChannel, OauthClientAuthError,
     authenticate_oauth_client, oauth_client_credentials, oauth_password_login, oauth_refresh,
 };
+use _utils::errors::DomainError;
 
 /// 本端点支持的 grant（Java 注册了 password / client_credentials / refresh_token
 /// 三个 TokenGranter）。
@@ -606,8 +607,30 @@ async fn token_endpoint(
             let token = oauth_password_login(db, username, password, ip, user_agent)
                 .await
                 .map_err(|err| {
-                    tracing::warn!("password grant failed: {err}");
-                    oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Bad credentials")
+                    let business =
+                        err.chain()
+                            .find_map(|cause| match cause.downcast_ref::<DomainError>() {
+                                Some(DomainError::Business(message)) => Some(message.clone()),
+                                _ => None,
+                            });
+                    match business {
+                        Some(message) if message.contains("Too many failed login attempts") => {
+                            tracing::warn!("password grant rate limited");
+                            oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", &message)
+                        },
+                        Some(_) => {
+                            tracing::warn!("password grant failed: {err}");
+                            oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Bad credentials")
+                        },
+                        None => {
+                            tracing::error!("password grant internal error: {err:#}");
+                            oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                "Internal server error",
+                            )
+                        },
+                    }
                 })?;
             Ok(token_response(Json(token).into_response()))
         },
@@ -616,8 +639,26 @@ async fn token_endpoint(
             let token = oauth_client_credentials(db, ip, scope.clone().unwrap_or_default())
                 .await
                 .map_err(|err| {
-                    tracing::warn!("client_credentials grant failed: {err}");
-                    oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", &err.to_string())
+                    let business =
+                        err.chain()
+                            .find_map(|cause| match cause.downcast_ref::<DomainError>() {
+                                Some(DomainError::Business(message)) => Some(message.clone()),
+                                _ => None,
+                            });
+                    match business {
+                        Some(message) => {
+                            tracing::warn!("client_credentials grant failed: {message}");
+                            oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", &message)
+                        },
+                        None => {
+                            tracing::error!("client_credentials grant internal error: {err:#}");
+                            oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                "Internal server error",
+                            )
+                        },
+                    }
                 })?;
             Ok(token_response(Json(token).into_response()))
         },

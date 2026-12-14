@@ -37,20 +37,33 @@ const MAX_BATCH: usize = 1000;
 /// Java `ItemCommonController.listCommonItem` 不追加 `users`。
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
-    _auth: AuthInfo,
+    auth: AuthInfo,
     payload: Pagination,
 ) -> Result<CommonResponse<ItemAreaPublicListResponse>> {
     let db = &db.pg_conn;
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
 
     // 分页（Java ItemSearchDto 继承 PageSearchDto：current=0、size=10；
     // MyBatis-Plus `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限
     // 封顶，登记偏离）。
     let win = payload.resolve();
 
-    let total = iap_model::Entity::find_safety().clone().count(db).await?;
+    // 可见性：公用物品详情只能来自调用者可见 hidden_flag 的未删物品（关联行
+    // 指向隐藏/测试服物品时同样从 total 与 page 中排除）。
+    let visible_items = sea_orm::sea_query::Query::select()
+        .column(item_model::Column::Id)
+        .from(item_model::Entity)
+        .and_where(item_model::Column::DelFlag.eq(false))
+        .and_where(item_model::Column::HiddenFlag.is_in(allowed.clone()))
+        .to_owned();
+    let total = iap_model::Entity::find_safety()
+        .filter(iap_model::Column::ItemId.in_subquery(visible_items.clone()))
+        .count(db)
+        .await?;
     // Java ItemCommonService.listCommonItem：分页查询没有 ORDER BY，取到当前页
     // 后在内存里按 id 升序排。此前 Rust 侧按 id 倒序取页，行集与 Java 不同。
     let links = iap_model::Entity::find_safety()
+        .filter(iap_model::Column::ItemId.in_subquery(visible_items))
         .limit(win.limit)
         .offset(win.offset)
         .all(db)
@@ -61,6 +74,7 @@ pub async fn do_get_list(
     if !ids.is_empty() {
         for it in item_model::Entity::find_safety()
             .filter(item_model::Column::Id.is_in(ids))
+            .filter(item_model::Column::HiddenFlag.is_in(allowed))
             .all(db)
             .await?
         {
@@ -129,6 +143,7 @@ pub async fn do_add(
     }
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
 
     // 已存在的公用名称集合（Java：过滤掉名称已存在的）。
     let existing_links = iap_model::Entity::find_safety().all(pg).await?;
@@ -137,6 +152,7 @@ pub async fn do_add(
     if !existing_ids.is_empty() {
         for it in item_model::Entity::find_safety()
             .filter(item_model::Column::Id.is_in(existing_ids))
+            .filter(item_model::Column::HiddenFlag.is_in(allowed.clone()))
             .all(pg)
             .await?
         {
@@ -144,9 +160,11 @@ pub async fn do_add(
         }
     }
 
-    // 候选 item：按名称分组去重，取每组的第一个 id（Java 逻辑）。
+    // 候选 item：按名称分组去重，取每组的第一个 id（Java 逻辑）；隐藏等级不在
+    // 调用者可见集合内的物品不参与标记（写路径可见性对称）。
     let candidates = item_model::Entity::find_safety()
         .filter(item_model::Column::Id.is_in(item_id_list))
+        .filter(item_model::Column::HiddenFlag.is_in(allowed))
         .all(pg)
         .await?;
     let mut first_by_name: std::collections::BTreeMap<String, i64> =
@@ -194,6 +212,9 @@ pub async fn do_delete(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
+    if let Some(item) = item_model::Entity::find_safety_by_id(id).one(pg).await? {
+        super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
+    }
     let now = Utc::now().naive_utc();
     let res = iap_model::Entity::update_many()
         .col_expr(

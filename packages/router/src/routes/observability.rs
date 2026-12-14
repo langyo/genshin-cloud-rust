@@ -123,7 +123,8 @@ pub async fn metrics() -> Response {
 ///
 /// Response shapes:
 /// - DB down: `503 {"status":"unavailable","db":false,...}`
-/// - Redis configured but down: `200 {"status":"degraded","db":true,"redis":false}`
+/// - Redis configured but down: `200 {"status":"degraded",...}`（REDIS_REQUIRED=true
+///   时为 `503 {"status":"unavailable",...}`）
 /// - Redis not configured: `200 {"status":"ok","db":true,"redis":null}`
 /// - all good: `200 {"status":"ok","db":true,"redis":true}`
 pub async fn health(State(db): State<SharedDb>) -> Response {
@@ -136,7 +137,12 @@ pub async fn health(State(db): State<SharedDb>) -> Response {
     };
     let (db_ok, redis_state) = tokio::join!(db_probe, redis_probe);
 
+    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let (status_code, status) = if !db_ok {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    } else if redis_state == Some(false) && redis_required {
+        // REDIS_REQUIRED=true 时所有令牌校验/刷新都 fail-closed；Redis 故障是
+        // 服务不可用，而不是「降级可用」。
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     } else if redis_state == Some(false) {
         (StatusCode::OK, "degraded")
