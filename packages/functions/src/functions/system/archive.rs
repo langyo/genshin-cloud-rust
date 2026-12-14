@@ -266,7 +266,7 @@ pub async fn do_save(
             // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(user_id));
             am.update_time = Set(Some(now));
-            archive_model::Entity::update_safety(am)?.exec(db).await?;
+            archive_model::Entity::update_safety_strict(am, db).await?;
         },
         None => {
             let am = archive_model::ActiveModel {
@@ -308,7 +308,7 @@ pub async fn do_rename_by_slot(
     am.name = Set(Some(new_name));
     // 审计字段：修改时设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    archive_model::Entity::update_safety(am)?.exec(db).await?;
+    archive_model::Entity::update_safety_strict(am, db).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -340,7 +340,7 @@ pub async fn do_restore_slot(
     // 审计字段：修改时设置 update 组
     am.updater_id = Set(Some(auth.info.id));
     am.update_time = Set(Some(now));
-    archive_model::Entity::update_safety(am)?.exec(db).await?;
+    archive_model::Entity::update_safety_strict(am, db).await?;
     Ok(CommonResponse::new(Ok(entry_to_vo(&removed, 1))))
 }
 

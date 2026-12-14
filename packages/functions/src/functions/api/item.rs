@@ -9,10 +9,10 @@ use sea_orm::{
 };
 
 use _database::{
-    DatabaseConnectionMap, models::area::item_area_public as common_item_model,
-    models::item::item as item_model, models::item::item_type as item_type_model,
-    models::item::item_type_link as link_model, models::marker::marker as marker_model,
-    models::marker::marker_item_link as marker_link_model,
+    DatabaseConnectionMap, models::area::area as area_model,
+    models::area::item_area_public as common_item_model, models::item::item as item_model,
+    models::item::item_type as item_type_model, models::item::item_type_link as link_model,
+    models::marker::marker as marker_model, models::marker::marker_item_link as marker_link_model,
 };
 use _utils::{
     db_operations::SafeEntityTrait,
@@ -178,6 +178,20 @@ pub async fn do_update(
             .await?;
         if existing_items.is_empty() {
             continue;
+        }
+        // 写路径可见性对称：目标行与请求设置的新等级都必须在调用者可见集合内。
+        for it in &existing_items {
+            super::ensure_hidden_flag_allowed(&auth, it.hidden_flag as i32)?;
+        }
+        if let Some(flag) = p.hidden_flag {
+            super::ensure_hidden_flag_allowed(&auth, flag as i32)?;
+        }
+        if let Some(area_id) = p.area_id
+            && let Some(area) = area_model::Entity::find_safety_by_id(area_id)
+                .one(&txn)
+                .await?
+        {
+            super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
         }
 
         // 3) 历史记录（Java saveHistoryItem:210）：在变更类型关联与物品字段之前记录旧状态；
@@ -490,25 +504,27 @@ pub async fn do_join_type(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
     // 校验类型存在（item_type 表）
-    if item_type_model::Entity::find_safety_by_id(type_id)
+    let Some(type_row) = item_type_model::Entity::find_safety_by_id(type_id)
         .one(pg)
         .await?
-        .is_none()
-    {
+    else {
         return Err(DomainError::Business("类型ID错误".into()).into());
-    }
+    };
+    super::ensure_hidden_flag_allowed(&auth, type_row.hidden_flag as i32)?;
     // Java ItemService.joinItemsInType：全部 itemId 必须存在，否则「物品ID存在错误」
     {
         let ids: Vec<i64> = payload.clone();
-        let existing: std::collections::HashSet<i64> = item_model::Entity::find_safety()
+        let existing_models = item_model::Entity::find_safety()
             .filter(item_model::Column::Id.is_in(ids))
             .all(pg)
-            .await?
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
+            .await?;
+        let existing: std::collections::HashSet<i64> =
+            existing_models.iter().map(|m| m.id).collect();
         if payload.iter().any(|id| !existing.contains(id)) {
             return Err(DomainError::Business("物品ID存在错误".into()).into());
+        }
+        for model in &existing_models {
+            super::ensure_hidden_flag_allowed(&auth, model.hidden_flag as i32)?;
         }
     }
     // Java `joinItemsInType` 是 `@Transactional`：整批 link 插入要么全成、要么全回滚。
@@ -599,6 +615,7 @@ pub async fn do_delete(
         // Java deleteItem：不存在的 id 返回 data:false（200 + R）
         return Ok(CommonResponse::new(Ok(false)));
     };
+    super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
 
     // Java ItemService：公共物品（item_common 命中）不允许删除
     let is_common = common_item_model::Entity::find_safety()
@@ -694,8 +711,14 @@ pub async fn do_copy_to_area(
     // Java `copyItemToArea` 是 `@Transactional`：整批复制（物品行 + 类型关联）要么
     // 全成、要么全回滚。
     let txn = db.pg_conn.begin().await?;
+    let target_area = area_model::Entity::find_safety_by_id(area_id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| DomainError::Business("地区不存在".into()))?;
+    super::ensure_hidden_flag_allowed(&auth, target_area.hidden_flag as i32)?;
     for id in payload {
         if let Some(item) = item_model::Entity::find_safety_by_id(id).one(&txn).await? {
+            super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
             let mut am: item_model::ActiveModel = item.into();
             // 复制为新行：IDENTITY 列走自增（显式 Set(0) 会在第二次复制时撞主键）
             am.id = NotSet;
@@ -750,6 +773,13 @@ pub async fn do_add(
     payload: ItemAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
+    super::ensure_hidden_flag_allowed(&auth, payload.hidden_flag as i32)?;
+    if let Some(area) = area_model::Entity::find_safety_by_id(payload.area_id)
+        .one(&db.pg_conn)
+        .await?
+    {
+        super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
+    }
     let now = chrono::Utc::now().naive_utc();
 
     let icon_id =

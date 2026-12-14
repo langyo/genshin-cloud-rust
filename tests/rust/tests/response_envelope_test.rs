@@ -1644,8 +1644,11 @@ async fn invitation_create_ignores_request_code_and_issues_a_signed_one() {
     existing.username = "invitee".into();
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[count_row(0)]])
-        .append_query_results([[existing.clone()]])
-        .append_query_results([[existing]]);
+        .append_query_results([[existing]])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
     let db = db_map(mock);
     let resp = invitation::do_update(
         &db,
@@ -1979,10 +1982,19 @@ async fn marker_page_matches_java_vo_and_item_link_vo() {
 /// `"extra": null`，非空时透传对象）。
 #[tokio::test]
 async fn marker_link_list_matches_java_vo_with_nullable_extra() {
-    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results([[
-        marker_linkage_row(1, 10, 20, None),
-        marker_linkage_row(2, 20, 30, Some(json!({"label": "portal"}))),
-    ]]);
+    let marker_id_row =
+        |id: i64| BTreeMap::from([("id".to_string(), sea_orm::Value::BigInt(Some(id)))]);
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[
+            marker_linkage_row(1, 10, 20, None),
+            marker_linkage_row(2, 20, 30, Some(json!({"label": "portal"}))),
+        ]])
+        // visibility query for the referenced marker ids (10, 20, 30)
+        .append_query_results([vec![
+            marker_id_row(10),
+            marker_id_row(20),
+            marker_id_row(30),
+        ]]);
     let db = db_map(mock);
 
     let resp = marker_link::do_get_list(

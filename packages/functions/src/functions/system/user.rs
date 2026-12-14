@@ -27,7 +27,7 @@ use _utils::{
 /// 入口共用，防止空/极短密码进入 bcrypt 落库（短密码可被离线秒级爆破）。
 /// 弱密码文案对客户端可见：注册流程按 Business（200）返回；改密流程在
 /// 调用点转写为 BadRequest（真实 400，见 do_update_password）。
-fn ensure_password_policy(password: &str) -> Result<()> {
+pub(crate) fn ensure_password_policy(password: &str) -> Result<()> {
     if password.chars().count() < 8 || password.trim().is_empty() {
         return Err(DomainError::Business("password must be at least 8 characters".into()).into());
     }
@@ -184,6 +184,7 @@ pub async fn do_register(
         return Err(DomainError::Business("用户已存在，请检查是否输入正确".into()).into());
     }
 
+    let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
         version: Set(1),
@@ -197,7 +198,7 @@ pub async fn do_register(
         del_flag: Set(false),
 
         username: Set(username),
-        password: Set(_utils::bcrypt::generate_storage_password(&password)?),
+        password: Set(password_hash),
         nickname: Set(None),
         qq: Set(None),
         phone: Set(None),
@@ -284,6 +285,7 @@ pub async fn do_register_qq_with_fetcher(
 
     // (5) 落库：username = qq，nickname = qqName，logo = q1.qlogo.cn，
     // role = MAP_USER；请求中的 logo / remark / accessPolicy 在此接口中忽略。
+    let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
         version: Set(1),
@@ -295,7 +297,7 @@ pub async fn do_register_qq_with_fetcher(
         del_flag: Set(false),
 
         username: Set(qq.clone()),
-        password: Set(_utils::bcrypt::generate_storage_password(&password)?),
+        password: Set(password_hash),
         nickname: Set(Some(qq_name)),
         qq: Set(Some(qq.clone())),
         phone: Set(None),
@@ -470,17 +472,20 @@ pub async fn do_update_password(
 
     // 校验旧密码：Java `SysUserService.updatePassword`（:143-145）抛业务异常
     // 「密码错误」（HTTP 200 + errorStatus 500），不是真实 400。
-    if !_utils::bcrypt::verify_password(old_password, m.password.clone())
+    if !_utils::bcrypt::verify_password_async(old_password, m.password.clone())
+        .await
         .map_err(|_| anyhow!("Internal server error"))?
     {
         return Err(DomainError::Business("密码错误".into()).into());
     }
 
+    let new_password_hash = _utils::bcrypt::generate_storage_password_async(new_password)
+        .await
+        .map_err(|_| anyhow!("Internal server error"))?;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(user_id));
-    am.password = Set(_utils::bcrypt::generate_storage_password(&new_password)
-        .map_err(|_| anyhow!("Internal server error"))?);
+    am.password = Set(new_password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 改密成功后吊销该用户全部会话（含其他设备）：已签发 token 一律失效。
     // Redis 不可用时忽略错误（降级）。
@@ -509,10 +514,11 @@ pub async fn do_update_password_by_admin(
         .await?;
     // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
     let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
+    let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
-    am.password = Set(_utils::bcrypt::generate_storage_password(password)?);
+    am.password = Set(password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 管理员重置密码后吊销该用户全部会话，旧 token 一律失效（无旧密码
     // 校验的管理员通道同样生效）。Redis 不可用时忽略错误（降级）。

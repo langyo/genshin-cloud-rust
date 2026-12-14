@@ -16,17 +16,24 @@ fn cdn_upstream() -> String {
         .to_string()
 }
 
-/// 从 URL 字符串中提取 host（小写、去 userinfo、去端口）；解析失败返回 None。
-/// 简单字符串解析即可满足白名单精确匹配，无需引入 url crate。
+/// 从 URL 字符串中提取 host（小写、去端口）；解析失败、非 http(s)、带 userinfo
+/// 或畸形 URI 一律返回 None。必须使用与 reqwest 相同的 WHATWG 解析器，手写
+/// 切分会在反斜杠/编码上与真实请求目标产生分歧（SSRF 白名单绕过）。
 fn url_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() {
+    // Parse with the same WHATWG URL parser reqwest uses; the previous manual
+    // split treated `\@` as a userinfo separator while the URL parser treats
+    // the backslash as a path delimiter, letting `http://127.0.0.1\@allowed`
+    // pass the whitelist as `allowed` and then fetch 127.0.0.1 (SSRF).
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // Whitelist entries are bare hosts; userinfo only creates ambiguity.
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(host)
 }
 
 /// `u=` 图片代理的 host 白名单（小写、无端口）。functions 层图片地址改写的
@@ -248,7 +255,41 @@ fn bz2_bump(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::IMG_PROXY_ALLOWED_HOSTS;
+    use super::{IMG_PROXY_ALLOWED_HOSTS, url_host};
+
+    /// 白名单 host 解析必须与 reqwest 的 WHATWG 解析一致：反斜杠 userinfo
+    /// 绕过（`http://127.0.0.1\@allowed`）必须解析成内网 Host 而不是 allowed。
+    #[test]
+    fn url_host_uses_whatwg_parsing_and_rejects_ambiguous_forms() {
+        assert_eq!(
+            url_host("https://v3.yuanshen.site/path.png").as_deref(),
+            Some("v3.yuanshen.site")
+        );
+        assert_eq!(
+            url_host("HTTPS://V3.YUANSHEN.SITE/a").as_deref(),
+            Some("v3.yuanshen.site")
+        );
+        // userinfo / 反斜杠 userinfo：不得把 @ 后面的白名单 host 当 Host。
+        assert_eq!(url_host("https://v3.yuanshen.site@127.0.0.1/x"), None);
+        assert_eq!(
+            url_host("http://127.0.0.1:80\\@v3.yuanshen.site/"),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(url_host("http://127.0.0.1%5c@v3.yuanshen.site/"), None);
+        // 非 HTTP(S) scheme / 畸形 URL 一律拒绝。
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://v3.yuanshen.site/x",
+            "not a url",
+            "//v3.yuanshen.site/x",
+            "",
+        ] {
+            assert_eq!(url_host(bad), None, "{bad:?}");
+        }
+        // 解析结果再由 whitelist 过滤：127.0.0.1 不在白名单里。
+        let parsed = url_host("http://127.0.0.1:80\\@v3.yuanshen.site/").unwrap();
+        assert!(!IMG_PROXY_ALLOWED_HOSTS.contains(&parsed.as_str()));
+    }
 
     /// 图片地址改写的触发 host 必须在 img-proxy 白名单内：functions 层把含
     /// 该 host 的地址改写为 `/cdn/img-proxy?u=`，这里不放行的话改写结果

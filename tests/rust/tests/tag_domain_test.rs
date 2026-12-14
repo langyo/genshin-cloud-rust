@@ -526,6 +526,7 @@ async fn tag_update_rejects_a_stale_version() {
 async fn tag_update_with_the_current_version_writes_and_increments() {
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[tag_row(1, "arrow", 30, 4)]])
+        .append_query_results([[count_row(0)]])
         .append_exec_results([sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,
@@ -574,6 +575,7 @@ async fn tag_update_with_the_current_version_writes_and_increments() {
 async fn tag_update_rename_syncs_tag_type_link() {
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[tag_row(1, "arrow", 30, 4)]])
+        .append_query_results([[count_row(0)]])
         .append_exec_results([sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

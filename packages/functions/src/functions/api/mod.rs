@@ -31,6 +31,17 @@ use sea_orm::QuerySelect;
 use sea_orm::prelude::*;
 
 use _database::models::system::sys_user as sys_user_model;
+use _utils::{errors::DomainError, jwt::AuthInfo};
+
+/// 写路径的隐藏内容等级授权（与 marker / marker_link 域同口径）：调用者只能
+/// 创建、修改、删除自己可见等级（`allowed_hidden_flags(role)`）内的对象。
+pub(super) fn ensure_hidden_flag_allowed(auth: &AuthInfo, flag: i32) -> Result<()> {
+    if _utils::types::allowed_hidden_flags(auth.info.role_id).contains(&flag) {
+        Ok(())
+    } else {
+        Err(DomainError::Business("无权操作该内容等级".into()).into())
+    }
+}
 
 /// 图片直链代理改写的触发 host：开发期 MinIO 图床（无 CORS 头，浏览器端
 /// fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。触发判定为**子串

@@ -42,7 +42,10 @@ services:
     image: redis:7-alpine
     container_name: gcs-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # noeviction: 会话键（jwt:access/refresh）绝不能被缓存压力驱逐；binmd5
+    # 结果缓存另在应用侧限制单值体积（>2MiB 不写 Redis）。内存满时写失败由
+    # REDIS_REQUIRED=true 的 fail-closed 路径显式暴露，而不是静默踢人下线。
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
     # 仅供本机运维检查，不暴露公网
     ports:
       - "127.0.0.1:16379:6379"

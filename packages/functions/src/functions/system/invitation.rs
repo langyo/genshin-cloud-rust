@@ -236,7 +236,7 @@ pub async fn do_update(
         am.remark = Set(Some(remark));
         am.access_policy = Set(Some(access_policy));
         am.updater_id = Set(Some(auth.info.id));
-        inv_model::Entity::update_safety(am)?.exec(db).await?;
+        inv_model::Entity::update_safety_strict(am, db).await?;
         return Ok(CommonResponse::new(Ok(SysUserInvitationSmallVo {
             code: code.unwrap_or_default(),
             username,
@@ -404,6 +404,17 @@ pub async fn do_consume(
     }
     let db = &db.pg_conn;
 
+    // 先确认 (code, username) 命中未消费邀请再做密码哈希/策略校验：否则
+    // 合法格式但不存在的邀请码也能触发一次 bcrypt（公开端点 CPU 放大面）。
+    // 真正消费仍在事务内原子抢占（防并发重复消费）。
+    inv_model::Entity::find_safety()
+        .filter(inv_model::Column::Code.eq(&code))
+        .filter(inv_model::Column::Username.eq(&username))
+        .one(db)
+        .await?
+        // Java consumeInvitation：邀请码无效（不存在 / 已消费被软删 / 与用户名不匹配）同文案
+        .ok_or_else(|| DomainError::Business(ERR_CODE_INVALID.into()))?;
+
     let now = Utc::now().naive_utc();
     // 前端注册流程必带密码；缺省时生成随机密码（邀请人可再通过管理员改密）。
     // 随机短串（uuid 前 12 位）替代 `{code}_{timestamp}`：后者可从邀请码与
@@ -411,6 +422,10 @@ pub async fn do_consume(
     let password = password
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    // 与注册 / 改密共用同一强度策略；哈希（CPU 密集）放在事务开启之前，
+    // 避免在异步 worker 上阻塞并缩短行锁持有时间。
+    super::user::ensure_password_policy(&password)?;
+    let password_hash = bcrypt::generate_storage_password_async(password).await?;
 
     // 事务内完成「查邀请 → 抢占消费 → 建用户」，防并发重复消费
     let txn = db.begin().await?;
@@ -474,7 +489,7 @@ pub async fn do_consume(
         del_flag: Set(false),
 
         username: Set(username),
-        password: Set(bcrypt::generate_storage_password(&password)?),
+        password: Set(password_hash),
         // Java `StrUtil.blankToDefault(invitationDto.getNickname(), "")`
         nickname: Set(Some(non_blank(nickname).unwrap_or_default())),
         qq: Set(None),

@@ -105,6 +105,7 @@ pub async fn do_add(
     payload: AreaAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
+    super::ensure_hidden_flag_allowed(&auth, payload.hidden_flag.unwrap_or_default() as i32)?;
     let map = db;
     let db = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
@@ -113,6 +114,14 @@ pub async fn do_add(
 
     // 缺省 / null 的可空字段按 Java「INSERT 省略 null 列 → 数据库默认值」落库：
     // icon_id / hidden_flag / sort_index / special_flag 默认均为 0。
+    if parent_id > 0
+        && let Some(parent) = area_model::Entity::find_safety_by_id(parent_id)
+            .one(db)
+            .await?
+    {
+        super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+    }
+
     let icon_id = resolve_icon_id(
         db,
         payload.icon_id.unwrap_or(0),
@@ -225,6 +234,7 @@ pub async fn do_update(
         .one(db)
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
+    super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
 
     // 父子环防护：Java 只挡自指，这里额外挡「把地区挂到自己的后代下」。
     // 读路径 list_descendants 有 seen 去重不会死循环，但写路径放过去就会在
@@ -288,6 +298,7 @@ pub async fn do_update(
     // 客户端传入的 isFinal 被忽略。
     am.is_final = Set(is_leaf(&txn, id).await?);
     if let Some(hidden_flag) = payload.hidden_flag {
+        super::ensure_hidden_flag_allowed(&auth, hidden_flag as i32)?;
         am.hidden_flag = Set(hidden_flag);
     }
     if let Some(sort_index) = payload.sort_index {
@@ -500,6 +511,7 @@ pub async fn do_delete(
         .one(pg)
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
+    super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
     let parent_area_id = item.parent_id;
 
     // Java `AreaService.deleteArea` 标注 `@Transactional`：子树地区、其下物品、
@@ -513,6 +525,15 @@ pub async fn do_delete(
     visited.insert(area_id);
     let mut now_ids: Vec<i64> = vec![area_id];
     while !now_ids.is_empty() {
+        // 软删前检查本层及其后代等级：不可见子树（如隐藏 Beta 子地区）不能被
+        // 经由可见父地区级联删除。
+        for area in area_model::Entity::find_safety()
+            .filter(area_model::Column::Id.is_in(&now_ids))
+            .all(&txn)
+            .await?
+        {
+            super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
+        }
         // 软删本层地区
         area_model::Entity::update_many()
             .col_expr(area_model::Column::DelFlag, Expr::value(true))
@@ -525,7 +546,7 @@ pub async fn do_delete(
             .filter(area_model::Column::Id.is_in(&now_ids))
             .exec(&txn)
             .await?;
-        delete_marker_and_item_in_area(&txn, auth.info.id, now, &now_ids).await?;
+        delete_marker_and_item_in_area(&txn, &auth, now, &now_ids).await?;
         let next_ids: Vec<i64> = area_model::Entity::find_safety()
             .filter(area_model::Column::ParentId.is_in(&now_ids))
             .select_only()
@@ -552,17 +573,19 @@ pub async fn do_delete(
 /// 物品时按 itemIdList（Java 原样复刻会把 areaIdList 当 itemIdList 用）。
 async fn delete_marker_and_item_in_area<C: sea_orm::ConnectionTrait + Send + Sync>(
     db: &C,
-    operator_id: i64,
+    auth: &AuthInfo,
     now: chrono::NaiveDateTime,
     area_ids: &[i64],
 ) -> Result<()> {
-    let item_ids: Vec<i64> = item_model::Entity::find_safety()
+    let operator_id = auth.info.id;
+    let items = item_model::Entity::find_safety()
         .filter(item_model::Column::AreaId.is_in(area_ids.to_vec()))
-        .select_only()
-        .column(item_model::Column::Id)
-        .into_tuple::<i64>()
         .all(db)
         .await?;
+    for item in &items {
+        super::ensure_hidden_flag_allowed(auth, item.hidden_flag as i32)?;
+    }
+    let item_ids: Vec<i64> = items.iter().map(|item| item.id).collect();
     if item_ids.is_empty() {
         return Ok(());
     }
@@ -614,6 +637,13 @@ async fn delete_marker_and_item_in_area<C: sea_orm::ConnectionTrait + Send + Syn
         .filter(|mid| !surviving.contains(mid))
         .collect();
     if !to_delete.is_empty() {
+        for marker in marker_model::Entity::find_safety()
+            .filter(marker_model::Column::Id.is_in(&to_delete))
+            .all(db)
+            .await?
+        {
+            super::ensure_hidden_flag_allowed(auth, marker.hidden_flag as i32)?;
+        }
         marker_model::Entity::update_many()
             .col_expr(marker_model::Column::DelFlag, Expr::value(true))
             .col_expr(

@@ -13,7 +13,7 @@
 //! CDN or reverse proxy rewrites the address between the backend and the
 //! public internet.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use _database::DatabaseConnectionMap;
 use _utils::{errors::DomainError, jwt::AuthInfo, models::wrapper::CommonResponse};
@@ -107,9 +107,10 @@ pub async fn do_get(
     // 对象不存在（S3 NoSuchKey / 404）→ 未命中；bucket 缺失按 Java
     // `BucketNotFoundException` 文案；其他错误（网络/凭据）按业务错误
     // 上抛，前端降级为直接上传。
-    let stat = client
-        .stat_object("images", &key)
-        .map_err(|e| anyhow!("stat build failed: {e}"))?;
+    let stat = client.stat_object("images", &key).map_err(|e| {
+        tracing::error!("res get stat build failed: {e}");
+        DomainError::Business("读取文件失败".into())
+    })?;
     let exists = stat_build_send(stat, "存储空间不存在，无法读取文件").await?;
 
     let body = if exists {
@@ -166,7 +167,8 @@ async fn stat_build_send(
             } else if msg.contains("nosuchbucket") || msg.contains("bucket does not exist") {
                 Err(DomainError::Business(bucket_missing.into()).into())
             } else {
-                Err(DomainError::Business(format!("读取文件失败：{e}")).into())
+                tracing::error!("res stat failed: {e}");
+                Err(DomainError::Business("读取文件失败".into()).into())
             }
         },
     }
@@ -240,25 +242,44 @@ pub async fn do_upload_image(
     // 同路径已存在 → 显式拒绝（Java「当前文件已存在，请更换文件路径」）。
     // 前端依赖该报错兜底 `GET /res/get` 未命中后的并发/重试重复上传。
     // bucket 缺失对齐 Java `BucketNotFoundException` 文案。
-    let stat = client
-        .stat_object("images", &key)
-        .map_err(|e| anyhow!("stat build failed: {e}"))?;
+    let stat = client.stat_object("images", &key).map_err(|e| {
+        tracing::error!("res upload stat build failed: {e}");
+        DomainError::Business("文件上传失败".into())
+    })?;
     if stat_build_send(stat, "存储空间不存在，无法上传文件").await? {
         return Err(DomainError::Business("当前文件已存在，请更换文件路径".into()).into());
     }
 
     // 落盘失败对齐 Java `ObjectPutException` 缺省文案「文件上传失败」
     // （MinIO 错误细节进日志，不回显给客户端）。
+    // Conditional write closes the stat→put race: two concurrent uploads for
+    // the same key can both pass stat_object; MinIO honors If-None-Match: * and
+    // rejects the second writer with 412 PreconditionFailed.
+    let mut condition_headers = minio::s3::multimap_ext::Multimap::new();
+    condition_headers.insert("If-None-Match".to_string(), "*".to_string());
     client
         .put_object_content("images", &key, f.bytes)
-        .map_err(|e| anyhow!("upload build failed: {e}"))?
+        .map_err(|e| {
+            tracing::error!("res upload build failed: {e}");
+            DomainError::Business("文件上传失败".into())
+        })?
+        .extra_headers(Some(condition_headers))
         .content_type(f.content_type.clone())
         .build()
         .send()
         .await
         .map_err(|e| {
-            tracing::error!("res upload to MinIO failed for key '{key}': {e}");
-            DomainError::Business("文件上传失败".into())
+            let message = format!("{e}").to_lowercase();
+            if message.contains("precondition")
+                || message.contains("if-none-match")
+                || message.contains("already exists")
+                || message.contains("412")
+            {
+                DomainError::Business("当前文件已存在，请更换文件路径".into())
+            } else {
+                tracing::error!("res upload to MinIO failed for key '{key}': {e}");
+                DomainError::Business("文件上传失败".into())
+            }
         })?;
 
     let file_url = super::rewrite_image_url(&public_url(&public_base, "images", &key));

@@ -105,7 +105,8 @@ async fn main() -> Result<()> {
         // 业务数据；播种只在普通模式分支执行。
         let report = _migration::for_each_entity!(check_drift, &db, schema.as_str());
         let has_missing = print_drift_report(&report);
-        if has_missing {
+        let has_constraint_drift = check_schema_constraints(&db, &schema).await?;
+        if has_missing || has_constraint_drift {
             // 漂移是「检测结果」而非异常链：完整报告已打印到 stdout，再走
             // anyhow 只会把摘要重复打印一遍——直接以退出码表达部署阻断。
             std::process::exit(1);
@@ -168,6 +169,67 @@ async fn ensure_admin_account(db: &sea_orm::DatabaseConnection) -> Result<()> {
          (dev only — override via INIT_ADMIN_USERNAME / INIT_ADMIN_PASSWORD)"
     );
     Ok(())
+}
+
+/// 约束 / 唯一索引基线检查：共享 Java schema 规范为 0 外键；上列业务唯一
+/// 索引必须存在（由 m20261215 迁移创建）。返回是否存在漂移。
+async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str) -> Result<bool> {
+    let fk_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT conrelid::regclass::text AS table_name, conname \
+         FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace \
+         WHERE n.nspname = $1 AND c.contype = 'f' ORDER BY 1, 2",
+        [schema.into()],
+    );
+    let mut fks: Vec<(String, String)> = Vec::new();
+    for row in db.query_all_raw(fk_stmt).await? {
+        let table: String = row.try_get("", "table_name").unwrap_or_default();
+        let name: String = row.try_get("", "conname").unwrap_or_default();
+        fks.push((table, name));
+    }
+    let idx_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT indexname FROM pg_indexes WHERE schemaname = $1",
+        [schema.into()],
+    );
+    let existing_indexes: BTreeSet<String> = db
+        .query_all_raw(idx_stmt)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.try_get("", "indexname").ok())
+        .collect();
+    let missing: Vec<&str> = _migration::EXPECTED_UNIQUE_INDEXES
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| !existing_indexes.contains(*name))
+        .collect();
+    println!("── 约束 / 唯一索引检查 ──");
+    let mut drift = false;
+    if fks.is_empty() {
+        println!("  ok       外键约束：0 条（与共享 Java schema 一致）");
+    } else {
+        drift = true;
+        println!(
+            "  drift    发现 {} 条外键约束（共享 schema 规范为 0 条）：",
+            fks.len()
+        );
+        for (table, name) in &fks {
+            println!("      - {table}.{name}");
+        }
+    }
+    if missing.is_empty() {
+        println!(
+            "  ok       唯一索引：{} 条期望索引全部存在",
+            _migration::EXPECTED_UNIQUE_INDEXES.len()
+        );
+    } else {
+        drift = true;
+        println!("  missing  缺少 {} 个期望唯一索引：", missing.len());
+        for name in &missing {
+            println!("      - {name}");
+        }
+    }
+    Ok(drift)
 }
 
 // ── 漂移检测（--check）────────────────────────────────────────────────────

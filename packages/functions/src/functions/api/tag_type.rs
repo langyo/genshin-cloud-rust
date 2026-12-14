@@ -96,6 +96,24 @@ pub async fn do_update(
     {
         return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
     }
+    // 父子环防护：与 area / icon_type / item_type 同口径，禁止挂到自己的后代下。
+    if let Some(new_parent_id) = payload.base.parent_id
+        && super::creates_parent_cycle(
+            pg,
+            tag_type_model::Entity,
+            tag_type_model::Column::Id,
+            tag_type_model::Column::ParentId,
+            tag_type_model::Column::DelFlag,
+            payload.id,
+            new_parent_id,
+        )
+        .await?
+    {
+        return Err(DomainError::Business(
+            "不能把标签类型移动到自己的子类型下，会造成父子环".into(),
+        )
+        .into());
+    }
     // 父级显式变更时联动新旧父级的末端标志；与本类型行同一事务。
     let txn = pg.begin().await?;
     if let Some(new_parent_id) = payload.base.parent_id
@@ -235,6 +253,8 @@ pub async fn do_delete(
     // 整棵子树的级联包单一事务（与 icon_type 删除同构）。
     let txn = pg.begin().await?;
     let mut now: Vec<i64> = vec![id];
+    let mut visited: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    visited.insert(id);
     while !now.is_empty() {
         for chunk in now.chunks(1000) {
             // 标签类型关联（tag → type）
@@ -276,7 +296,10 @@ pub async fn do_delete(
                     .await?,
             );
         }
-        now = children;
+        now = children
+            .into_iter()
+            .filter(|child| visited.insert(*child))
+            .collect();
     }
     // 与 icon_type 同理：父级 is_final 重算必须留在事务内，提交后再算一旦
     // 失败就会永久留下错误派生值且无法回滚。

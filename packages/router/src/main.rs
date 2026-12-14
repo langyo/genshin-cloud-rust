@@ -189,6 +189,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Fail fast on malformed RSA key material: parse failures used to leave
+    // is_rsa_signing() true while the signer fell back to HMAC, breaking every
+    // login/token verification and publishing an empty JWKS without failing
+    // startup.
+    _utils::jwt::validate_key_configuration()?;
+
     let port = std::env::var("PORT")
         .ok()
         .and_then(|s| s.parse().ok())

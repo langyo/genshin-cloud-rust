@@ -27,6 +27,21 @@ pub fn generate_storage_password(password_raw: impl ToString) -> Result<String> 
     Ok(format!("{}{}", BCRYPT_PREFIX, h))
 }
 
+/// [`verify_password`] 的异步形态：bcrypt 是同步 CPU 运算（默认 cost 12，
+/// 单次约数百毫秒），必须放到 blocking pool，不能占住 Tokio worker。
+pub async fn verify_password_async(input_raw: String, storage: String) -> Result<bool> {
+    tokio::task::spawn_blocking(move || verify_password(input_raw, storage))
+        .await
+        .map_err(|e| anyhow::anyhow!("password verification task failed: {e}"))?
+}
+
+/// [`generate_storage_password`] 的异步形态（blocking pool，理由同上）。
+pub async fn generate_storage_password_async(password_raw: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || generate_storage_password(password_raw))
+        .await
+        .map_err(|e| anyhow::anyhow!("password hashing task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

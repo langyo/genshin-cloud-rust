@@ -465,13 +465,18 @@ pub async fn do_tweak(
                             if let Some(val) = &tweak.meta.value
                                 && let Some(i) = tweak_int_value(val)
                             {
-                                // HiddenFlag 是一个枚举；utils 中定义。尝试从整数转换。
-                                let hf = match i.clamp(i32::MIN as i64, i32::MAX as i64) as i32 {
+                                // HiddenFlag 只接受 0..=3；越界值必须拒绝，不能静默
+                                // 映射成最宽松的 Visible。
+                                let hf = match i {
                                     0 => _utils::types::HiddenFlag::Visible,
                                     1 => _utils::types::HiddenFlag::Hidden,
                                     2 => _utils::types::HiddenFlag::Beta,
                                     3 => _utils::types::HiddenFlag::Suprise,
-                                    _ => _utils::types::HiddenFlag::Visible,
+                                    _ => {
+                                        return Err(
+                                            DomainError::Business("无效的内容等级".into()).into()
+                                        );
+                                    },
                                 };
                                 // 写路径可见性对称：不可借 tweak 把点位改成可见
                                 // 集合之外的等级（如 MapPunctate 不可自造 Beta 点位）
@@ -1094,9 +1099,26 @@ async fn search_marker_ids(
             marker_ids.insert(marker_id);
         }
     }
-    let mut ids: Vec<i64> = marker_ids.into_iter().collect();
-    ids.sort_unstable();
-    Ok(ids)
+    // 点位自身也按角色可见性收窄（隐藏/测试服点位 ID 不得经 searchMarkerId
+    // 暴露给低权限角色；Java 只滤 item.hidden_flag，但本仓库的可见性模型要求
+    // 点位侧对称过滤）。
+    let marker_ids: Vec<i64> = marker_ids.into_iter().collect();
+    let mut visible_ids: Vec<i64> = Vec::new();
+    for chunk in marker_ids.chunks(1000) {
+        for marker_id in marker_model::Entity::find_safety()
+            .filter(marker_model::Column::Id.is_in(chunk))
+            .filter(marker_model::Column::HiddenFlag.is_in(allowed.clone()))
+            .select_only()
+            .column(marker_model::Column::Id)
+            .into_tuple::<i64>()
+            .all(db)
+            .await?
+        {
+            visible_ids.push(marker_id);
+        }
+    }
+    visible_ids.sort_unstable();
+    Ok(visible_ids)
 }
 
 pub async fn do_get_id(

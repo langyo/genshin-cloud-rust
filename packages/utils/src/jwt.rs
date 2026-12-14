@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,45 @@ fn rsa_kid(index: usize) -> String {
     format!("genshin-cloud-rsa-v{}", index + 1)
 }
 
+/// Whether a PEM string is a valid RSA public key accepted by both the rsa
+/// parser (used for JWKS rendering) and jsonwebtoken's verifier.
+fn rsa_public_pem_parseable(pem: &str) -> bool {
+    <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_pem(pem).is_ok()
+        && DecodingKey::from_rsa_pem(pem.as_bytes()).is_ok()
+}
+
+/// Validate the RSA key environment up front. Startup calls this so a malformed
+/// `JWT_RSA_PRIVATE_KEY_PEM` / `JWT_RSA_VERIFY_KEYS` can never silently degrade
+/// into a state where `is_rsa_signing()` is true but the loaded keys are empty
+/// (all logins fail, all existing tokens become unverifiable, JWKS is empty).
+pub fn validate_key_configuration() -> Result<()> {
+    if let Some(pem) = jwt_rsa_private_key_pem() {
+        let private = rsa::RsaPrivateKey::from_pkcs8_pem(&pem)
+            .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(&pem))
+            .map_err(|e| anyhow!("JWT_RSA_PRIVATE_KEY_PEM is not a valid RSA private key: {e}"))?;
+        let public = private.to_public_key();
+        let public_pem = public
+            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+            .map_err(|e| anyhow!("JWT_RSA_PRIVATE_KEY_PEM public key derivation failed: {e}"))?;
+        if !rsa_public_pem_parseable(&public_pem) {
+            return Err(anyhow!(
+                "JWT_RSA_PRIVATE_KEY_PEM public key could not be loaded for verification"
+            ));
+        }
+        EncodingKey::from_rsa_pem(pem.as_bytes())
+            .map_err(|e| anyhow!("JWT_RSA_PRIVATE_KEY_PEM rejected by signer: {e}"))?;
+    }
+    for (index, pem) in jwt_rsa_verify_keys().iter().enumerate() {
+        if !rsa_public_pem_parseable(pem) {
+            return Err(anyhow!(
+                "JWT_RSA_VERIFY_KEYS entry #{} is not a valid RSA public key PEM",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Lazily parsed key material for both algorithms.
 pub struct JwtKeys {
     /// Key used to sign new tokens (HS256 secret or RS256 private key).
@@ -167,13 +206,19 @@ static JWT_KEYS: Lazy<JwtKeys> = Lazy::new(|| {
             let public = private.to_public_key();
             let public_pem = public.to_public_key_pem(rsa::pkcs8::LineEnding::LF).ok();
             let mut rsa_keys: Vec<(String, String)> = Vec::new(); // (kid, pem)
-            if let Some(p) = public_pem {
+            if let Some(p) = public_pem.filter(|p| rsa_public_pem_parseable(p)) {
                 rsa_keys.push((rsa_kid(0), p));
             }
-            // Historical verify keys follow the current one, in order.
+            // Historical verify keys follow the current one, in order. Invalid
+            // entries are skipped here (and rejected at startup by
+            // validate_key_configuration) so JWKS never fails to render.
             for (i, verify_pem) in jwt_rsa_verify_keys().iter().enumerate() {
                 // Dedup: skip a verify key that equals the current public key.
                 if rsa_keys.iter().any(|(_, p)| p == verify_pem) {
+                    continue;
+                }
+                if !rsa_public_pem_parseable(verify_pem) {
+                    eprintln!("ignoring invalid JWT_RSA_VERIFY_KEYS entry #{}", i + 1);
                     continue;
                 }
                 rsa_keys.push((rsa_kid(i + 1), verify_pem.clone()));

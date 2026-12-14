@@ -223,6 +223,13 @@ path = "tests/marker_create_validation_test.rs"
 name = "config_traps_test"
 path = "tests/config_traps_test.rs"
 
+# RSA key startup validation (blind round-6 B-03): malformed private/verify PEM
+# must be rejected by validate_key_configuration() instead of silently leaving
+# an inconsistent signing/verification state. Own process for its env vars.
+[[test]]
+name = "jwt_key_validation_test"
+path = "tests/jwt_key_validation_test.rs"
+
 # Score-generation parity (wave 2 T8): a hand-computed minimal dataset is
 # pushed through the generate path and the resulting score_stat rows are
 # compared key-by-key with the Java projection (null-normalised diff keys,

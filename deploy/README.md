@@ -47,7 +47,8 @@ JWT_RSA_PRIVATE_KEY_PEM=-----BEGIN PRIVATE KEY-----\nMIIEv...\n-----END PRIVATE 
 **历史坑**：在解码落地之前，单行写法会让后端拿到 `\n` 字面量而不是换行，
 解析失败后**静默回退 HS256**（日志出现 `failed to parse RSA private key PEM
 ... falling back to HS256`，JWKS 退化成 `{"keys":[]}`）。这种状态不会让任何
-请求失败，所以很难被注意到。
+请求失败，所以很难被注意到。现在启动期会校验 RSA 私钥与 verify keys，非法
+PEM 直接启动失败（fail-fast），不会再进入静默降级状态。
 
 **验证方法**：`curl -s localhost:$HOST_PORT/.well-known/jwks.json` 至少要
 看到 `genshin-cloud-rsa-v1` 一把钥匙；`{"keys":[]}` 说明私钥没被解析。
@@ -102,7 +103,7 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
 
    ```bash
    cargo run -p _migration -- up        # 应用全部待执行迁移
-   cargo run --bin init_db -- --check   # 可选：漂移检测（只读）
+   cargo run --bin init_db -- --check   # 应用迁移 + 列/约束/索引漂移检测（不播种）
    ```
 
 1. **写入客户端行**：`client_id` / `client_secret` 必须与前端构建时的
