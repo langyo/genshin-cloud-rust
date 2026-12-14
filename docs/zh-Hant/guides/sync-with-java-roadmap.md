@@ -548,45 +548,6 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
   省略 null 鍵——見上文 2026-12-08 節）；md5 **只在同一實作內穩定**，
   不能跨實作當快取鍵。
 
-### 登入存取策略
-
-對照 `SysUserDeviceService.checkDeviceAccess` 與 `AccessPolicyTester` 逐行走查後
-的修正。`sys_user_device` 的欄位不變，改的是寫進去的值。
-
-- **裝置列以 `(user_id, ipv4, device_id)` 鍵控**：每對 `(IP, UA)` 一列（Java
-  行為）。已存在的列不再用新 IP 覆寫；新列 `status = 0`、`last_login_time` 為
-  null。列已存在時，登入只寫 `last_login_time`。管理端裝置面板因此會比以前多出
-  卡片；舊資料（按 user + UA 建、IP 被反覆覆寫的列）就是普通歷史列，無需遷移。
-- **`status` 是 Java 的三態**：0 未知 / 1 有效（只有 `pass_allow_*` 把它算作白名單
-  命中）/ 2 禁用（`block_disallow_*` 唯一的攔截對象）。此前 Rust 把所有非零狀態都
-  當禁用，`pass_allow_*` 則完全沒生效。
-- **聚合按 Java 的單變數順序折疊**：OR 型 `previous | passed`、AND 型
-  `previous & passed`，AND 失敗立即返回。這是 Java 原樣的順序敏感語意（AND 通過後
-  再來一個 OR 失敗仍折出 true），不做「重新解釋」。`accessPaths` 記錄每條已判定的
-  策略 `{policy, passed}`，在第一個失敗的 AND 策略處截斷。
-- **空策略列表直接放行**（Java `CollUtil.isEmpty` 提前返回）。
-- **`lastLoginDevice`** 取 `last_login_time` 非空且最新的列；並列取 id 較小者
-  （Java 按 id 升冪 + 穩定排序）。
-- **登入稽核**：`is_error` 的含義是「裝置策略未通過」，不是「密碼錯誤」；
-  `extraData.accessPaths` 帶逐策略結果。密碼錯誤 / 限流 / 使用者不存在的失敗登入仍
-  寫一列 `is_error = true` 的 LOGIN 日誌——這是 Rust 的稽核加固，Java 沒有。
-- **改密**（`checkPasswordParamEmpty`）：`password` / `oldPassword` 為 null、
-  空字串或缺省 → 業務錯誤「密码不允许为空」，在權限校驗之後、弱密碼策略之前判定。
-  管理員重設通道同樣先判空再查使用者。註冊（`/system/user/register/qq`）忽略請求
-  裏的 `accessPolicy` / `logo` / `remark`，`remark` 落 NULL，`creatorId` /
-  `updaterId` 記操作者，對齊 Java `registerQQ`。
-- **登記差異**：三個地區策略（`ip:same_last_region` / `ip:pass_allow_region` /
-  `ip:block_disallow_region`）未實作、繼續放行（需要 ip2region 庫與 MD5 地區
-  hash）；User-Agent 沒有 Java 的 500 字元截斷；IPv6 來源位址原樣入庫（Java 校驗
-  點分四段、否則記 `N/A`）；裝置列登記失敗不攔截登入（記 warn）；未知使用者的稽核
-  列 `creator_id = 0`。
-- **refresh**：Rust 只做策略判定（影響回應 `message`），不登記裝置列、不寫 LOGIN
-  稽核列。Java 的 refresh 是否也走 token enhancer 離線無法定讞（本地沒有
-  spring-security-oauth2 的 jar）。`refresh_only_judges_without_registering` 鎖定
-  當前行為；線上若確認 Java 也寫，該測試隨實作一起改。
-- 新增 `login_policy_db` 套件（真庫，12 個用例）覆蓋策略鏈、三態 status、
-  `(IP, UA)` 鍵控、稽核 `accessPaths`、refresh 只判定與空密碼文案。
-
 ### 執行與測試
 
 - **`DB_HOST` / `REDIS_HOST` 預設值從 `localhost` 改爲 `127.0.0.1`**：
@@ -801,60 +762,6 @@ Java 回 `R<List<BinaryMD5Vo>>`，Rust 也是同樣的 JSON 信封。兩端的�
   60 秒請求逾時並回 408。不要拿它當批次清理手段；要清就按列軟刪（見
   `deploy/README.md` 第六節）。
 
-## 2026-12-11 第三波修復（按類別審計的發現）
-
-2026-12-08 報告的 45 條已經閉合，但改用「這一類缺陷還在何處」的視角重讀程式碼後，
-又查出六處報告未覆蓋的缺陷。本波逐條修復，並各配一條回歸測試。
-
-- **`itemList` 批量調整** —— 前端提供「刪除條目 / 保留條目」，Java 也註冊了
-  `(itemList, removeItem)` / `(itemList, preserveItem)`，但 Rust 列舉沒有這兩個
-  變體，整個請求在反序列化階段就被 400 拒絕、根本到不了處理函式。現已補齊兩個
-  變體，並複用文字側 `RemoveLeft` / `TrimLeft` 的同語意實作。
-- **`area` 寫路徑從不失效檔案快取** —— `item_doc` / `marker_doc` 按「地區覆蓋後的
-  生效 flag」分組，而覆蓋表正取自地區的 `is_final` / `hidden_flag`，但 `area.rs`
-  一次失效呼叫都沒有。`do_add` / `do_update` / `do_delete` 現均在提交後失效，
-  與 item / icon / marker 一致。
-- **`delete_safety` / `restore_safety` 不刷新 `update_time`** —— 軟刪也是一次修改，
-  但此前只有顯式 `update_safety` 會蓋章，刪除動作在按時間排序的稽核裡不可見。
-  兩者現均蓋章，與 `update_safety` 對齊。
-- **弱密碼回真實 400** —— Java 根本沒有強度策略，而 alova 在解析回應體之前就按
-  `statusText` 拋出，用戶端只能看到 "Bad Request"、拿不到具體原因。策略保留
-  （屬 Rust 加固），但改回業務信封。
-- **`icon_type` / `tag_type` 在 `commit` 之後重算父級 `is_final`** —— 一旦失敗就會
-  永久留下「子級已刪、父級仍非末端」且無從回滾。重算已移進交易，且不再吞錯。
-- **`item_type` 刪除的 BFS 快照在交易外讀取** —— 讀與刪之間新建的子類型會成為
-  孤兒。快照現在直接在交易上載入。
-
-順帶查到、並有意保留的兩處加固（現予登記，不再是靜默偏離）：邀請碼不可授予
-Admin（`invitation.rs`）、非管理員改自己資料時 `role_id` / `accessPolicy` 被忽略
-（`user.rs`）——Java 側這兩處都允許自提權。
-
-## 2026-12-14 第四波修復（剩餘 P3 項）
-
-第三輪審計剩下的所有條目，本輪全部修掉或登記：
-
-- **關聯表保留稽核軌跡。** `icon_type_link` 的重寫改為軟刪舊列（不再實體刪除），
-  `tag/delete` 按 id 刪除時也像按名刪除那樣先清 `tag_type_link`。兩張關聯表從此
-  與其它關聯表口徑一致，兩個標籤刪除入口也留下同一種終態。
-- **`device/update` 改嚴格更新。** 列被並發軟刪時按樂觀鎖衝突報業務錯誤，不再
-  靜默回傳 `data:true`。
-- **父子環防護。** `area`、`icon_type/update`、`item_type/move` 均拒絕「把節點
-  移動到自己的後代下」。Java 只擋自指，A→B→A 照樣能造出來；本實作的檢查沿祖先
-  鏈上溯並帶 visited 集合，庫裡已存在的髒環也不會讓它死迴圈。
-- **`tag/add` 補校驗。** 空白名、重名、不存在的 `icon_id` 一律拒絕（該域 Java 側
-  不存在，此前三者都放行）。
-- **公告頻道改為自由字串。** Java 的 `channel` 是 `List<String>`；Rust 原先是
-  封閉列舉，未知頻道回讀被丟棄、寫入被 400。現改為字串新型別，未知值原樣往返。
-- **登記而不改動：**
-  - **VO 鍵序。** 十個核心 VO 與 Java 欄位完全一致，只是序列化順序不同（Lombok
-    宣告序 vs Rust 宣告序）。JSON 物件無序，只影響位元組級比對。
-  - **`marker.extra` 的 null 語意。** 缺省或顯式 `null` 都會清空已存物件，與其
-    它欄位「缺省保持原值」相反。這是 Java `JsonUtils.merge` 的等價行為（把入參
-    物件的每個欄位都寫回，含 null），屬有意的不對稱。
-  - **`item_type` 列表的自指根。** 根類型查詢的過濾條件是
-    `parent_id IN (…) OR parent_id = id`，即把自指的頂層列也算進來。這是前端
-    樹契約（`typeManager` 用 `[-1]` 取根）依賴的行為。
-
 ### 標籤域（tag / tag_type）
 
 Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` 相同契約的變更。
@@ -1058,6 +965,45 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
   `new Page<>(null, null)` 拆箱 NPE（HTTP 500）；Rust 不複刻該崩潰，同樣回落
   第 1 頁 10 條。
 
+### 登入存取策略
+
+對照 `SysUserDeviceService.checkDeviceAccess` 與 `AccessPolicyTester` 逐行走查後
+的修正。`sys_user_device` 的欄位不變，改的是寫進去的值。
+
+- **裝置列以 `(user_id, ipv4, device_id)` 鍵控**：每對 `(IP, UA)` 一列（Java
+  行為）。已存在的列不再用新 IP 覆寫；新列 `status = 0`、`last_login_time` 為
+  null。列已存在時，登入只寫 `last_login_time`。管理端裝置面板因此會比以前多出
+  卡片；舊資料（按 user + UA 建、IP 被反覆覆寫的列）就是普通歷史列，無需遷移。
+- **`status` 是 Java 的三態**：0 未知 / 1 有效（只有 `pass_allow_*` 把它算作白名單
+  命中）/ 2 禁用（`block_disallow_*` 唯一的攔截對象）。此前 Rust 把所有非零狀態都
+  當禁用，`pass_allow_*` 則完全沒生效。
+- **聚合按 Java 的單變數順序折疊**：OR 型 `previous | passed`、AND 型
+  `previous & passed`，AND 失敗立即返回。這是 Java 原樣的順序敏感語意（AND 通過後
+  再來一個 OR 失敗仍折出 true），不做「重新解釋」。`accessPaths` 記錄每條已判定的
+  策略 `{policy, passed}`，在第一個失敗的 AND 策略處截斷。
+- **空策略列表直接放行**（Java `CollUtil.isEmpty` 提前返回）。
+- **`lastLoginDevice`** 取 `last_login_time` 非空且最新的列；並列取 id 較小者
+  （Java 按 id 升冪 + 穩定排序）。
+- **登入稽核**：`is_error` 的含義是「裝置策略未通過」，不是「密碼錯誤」；
+  `extraData.accessPaths` 帶逐策略結果。密碼錯誤 / 限流 / 使用者不存在的失敗登入仍
+  寫一列 `is_error = true` 的 LOGIN 日誌——這是 Rust 的稽核加固，Java 沒有。
+- **改密**（`checkPasswordParamEmpty`）：`password` / `oldPassword` 為 null、
+  空字串或缺省 → 業務錯誤「密码不允许为空」，在權限校驗之後、弱密碼策略之前判定。
+  管理員重設通道同樣先判空再查使用者。註冊（`/system/user/register/qq`）忽略請求
+  裏的 `accessPolicy` / `logo` / `remark`，`remark` 落 NULL，`creatorId` /
+  `updaterId` 記操作者，對齊 Java `registerQQ`。
+- **登記差異**：三個地區策略（`ip:same_last_region` / `ip:pass_allow_region` /
+  `ip:block_disallow_region`）未實作、繼續放行（需要 ip2region 庫與 MD5 地區
+  hash）；User-Agent 沒有 Java 的 500 字元截斷；IPv6 來源位址原樣入庫（Java 校驗
+  點分四段、否則記 `N/A`）；裝置列登記失敗不攔截登入（記 warn）；未知使用者的稽核
+  列 `creator_id = 0`。
+- **refresh**：Rust 只做策略判定（影響回應 `message`），不登記裝置列、不寫 LOGIN
+  稽核列。Java 的 refresh 是否也走 token enhancer 離線無法定讞（本地沒有
+  spring-security-oauth2 的 jar）。`refresh_only_judges_without_registering` 鎖定
+  當前行為；線上若確認 Java 也寫，該測試隨實作一起改。
+- 新增 `login_policy_db` 套件（真庫，12 個用例）覆蓋策略鏈、三態 status、
+  `(IP, UA)` 鍵控、稽核 `accessPaths`、refresh 只判定與空密碼文案。
+
 ### 執行與測試
 
 - **CI `DB integration` job 現在跑十一個二進位目標**（一次呼叫、按字母序、同一個
@@ -1076,6 +1022,60 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 - 各測試目標的用途見 `tests/rust/Cargo.toml` 裏每個 `[[test]]` 的註釋；新增的
   `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要資料庫，
   `login_policy_db` 是真庫套件（`res_db` 因需要 MinIO 不進 CI）。
+
+## 2026-12-11 第三波修復（按類別審計的發現）
+
+2026-12-08 報告的 45 條已經閉合，但改用「這一類缺陷還在何處」的視角重讀程式碼後，
+又查出六處報告未覆蓋的缺陷。本波逐條修復，並各配一條回歸測試。
+
+- **`itemList` 批量調整** —— 前端提供「刪除條目 / 保留條目」，Java 也註冊了
+  `(itemList, removeItem)` / `(itemList, preserveItem)`，但 Rust 列舉沒有這兩個
+  變體，整個請求在反序列化階段就被 400 拒絕、根本到不了處理函式。現已補齊兩個
+  變體，並複用文字側 `RemoveLeft` / `TrimLeft` 的同語意實作。
+- **`area` 寫路徑從不失效檔案快取** —— `item_doc` / `marker_doc` 按「地區覆蓋後的
+  生效 flag」分組，而覆蓋表正取自地區的 `is_final` / `hidden_flag`，但 `area.rs`
+  一次失效呼叫都沒有。`do_add` / `do_update` / `do_delete` 現均在提交後失效，
+  與 item / icon / marker 一致。
+- **`delete_safety` / `restore_safety` 不刷新 `update_time`** —— 軟刪也是一次修改，
+  但此前只有顯式 `update_safety` 會蓋章，刪除動作在按時間排序的稽核裡不可見。
+  兩者現均蓋章，與 `update_safety` 對齊。
+- **弱密碼回真實 400** —— Java 根本沒有強度策略，而 alova 在解析回應體之前就按
+  `statusText` 拋出，用戶端只能看到 "Bad Request"、拿不到具體原因。策略保留
+  （屬 Rust 加固），但改回業務信封。
+- **`icon_type` / `tag_type` 在 `commit` 之後重算父級 `is_final`** —— 一旦失敗就會
+  永久留下「子級已刪、父級仍非末端」且無從回滾。重算已移進交易，且不再吞錯。
+- **`item_type` 刪除的 BFS 快照在交易外讀取** —— 讀與刪之間新建的子類型會成為
+  孤兒。快照現在直接在交易上載入。
+
+順帶查到、並有意保留的兩處加固（現予登記，不再是靜默偏離）：邀請碼不可授予
+Admin（`invitation.rs`）、非管理員改自己資料時 `role_id` / `accessPolicy` 被忽略
+（`user.rs`）——Java 側這兩處都允許自提權。
+
+## 2026-12-14 第四波修復（剩餘 P3 項）
+
+第三輪審計剩下的所有條目，本輪全部修掉或登記：
+
+- **關聯表保留稽核軌跡。** `icon_type_link` 的重寫改為軟刪舊列（不再實體刪除），
+  `tag/delete` 按 id 刪除時也像按名刪除那樣先清 `tag_type_link`。兩張關聯表從此
+  與其它關聯表口徑一致，兩個標籤刪除入口也留下同一種終態。
+- **`device/update` 改嚴格更新。** 列被並發軟刪時按樂觀鎖衝突報業務錯誤，不再
+  靜默回傳 `data:true`。
+- **父子環防護。** `area`、`icon_type/update`、`item_type/move` 均拒絕「把節點
+  移動到自己的後代下」。Java 只擋自指，A→B→A 照樣能造出來；本實作的檢查沿祖先
+  鏈上溯並帶 visited 集合，庫裡已存在的髒環也不會讓它死迴圈。
+- **`tag/add` 補校驗。** 空白名、重名、不存在的 `icon_id` 一律拒絕（該域 Java 側
+  不存在，此前三者都放行）。
+- **公告頻道改為自由字串。** Java 的 `channel` 是 `List<String>`；Rust 原先是
+  封閉列舉，未知頻道回讀被丟棄、寫入被 400。現改為字串新型別，未知值原樣往返。
+- **登記而不改動：**
+  - **VO 鍵序。** 十個核心 VO 與 Java 欄位完全一致，只是序列化順序不同（Lombok
+    宣告序 vs Rust 宣告序）。JSON 物件無序，只影響位元組級比對。
+  - **`marker.extra` 的 null 語意。** 缺省或顯式 `null` 都會清空已存物件，與其
+    它欄位「缺省保持原值」相反。這是 Java `JsonUtils.merge` 的等價行為（把入參
+    物件的每個欄位都寫回，含 null），屬有意的不對稱。
+  - **`item_type` 列表的自指根。** 根類型查詢的過濾條件是
+    `parent_id IN (…) OR parent_id = id`，即把自指的頂層列也算進來。這是前端
+    樹契約（`typeManager` 用 `[-1]` 取根）依賴的行為。
 
 ## 跟進事項
 

@@ -797,60 +797,6 @@ Java 返回 `R<List<BinaryMD5Vo>>`，Rust 也是同样的 JSON 信封。两端�
   60 秒请求超时并回 408。不要拿它当批量清理手段；要清就按行软删（见
   `deploy/README.md` 第六节）。
 
-## 2026-12-11 第三波修复（按类别审计的发现）
-
-2026-12-08 报告的 45 条已经闭合，但换用「这一类缺陷还在哪儿」的视角重读代码后，
-又查出六处报告未覆盖的缺陷。本波逐条修复，并各配一条回归测试。
-
-- **`itemList` 批量调整** —— 前端提供「删除条目 / 保留条目」，Java 也注册了
-  `(itemList, removeItem)` / `(itemList, preserveItem)`，但 Rust 枚举没有这两个
-  变体，整个请求在反序列化阶段就被 400 拒绝、根本到不了处理函数。现已补齐两个
-  变体，并复用文本侧 `RemoveLeft` / `TrimLeft` 的同语义实现。
-- **`area` 写路径从不失效档案缓存** —— `item_doc` / `marker_doc` 按「地区覆盖后的
-  生效 flag」分组，而覆盖表正取自地区的 `is_final` / `hidden_flag`，但 `area.rs`
-  一次失效调用都没有。`do_add` / `do_update` / `do_delete` 现均在提交后失效，
-  与 item / icon / marker 一致。
-- **`delete_safety` / `restore_safety` 不刷新 `update_time`** —— 软删也是一次修改，
-  但此前只有显式 `update_safety` 会盖章，删除动作在按时间排序的审计里不可见。
-  两者现均盖章，与 `update_safety` 对齐。
-- **弱密码回真实 400** —— Java 根本没有强度策略，而 alova 在解析响应体之前就按
-  `statusText` 抛出，客户端只能看到 "Bad Request"、拿不到具体原因。策略保留
-  （属 Rust 加固），但改回业务信封。
-- **`icon_type` / `tag_type` 在 `commit` 之后重算父级 `is_final`** —— 一旦失败就会
-  永久留下「子级已删、父级仍非末端」且无从回滚。重算已移进事务，且不再吞错。
-- **`item_type` 删除的 BFS 快照在事务外读取** —— 读与删之间新建的子类型会成为
-  孤儿。快照现在直接在事务上加载。
-
-顺带查到、并有意保留的两处加固（现予登记，不再是静默偏离）：邀请码不可授予
-Admin（`invitation.rs`）、非管理员改自己资料时 `role_id` / `accessPolicy` 被忽略
-（`user.rs`）——Java 侧这两处都允许自提权。
-
-## 2026-12-14 第四波修复（剩余 P3 项）
-
-第三轮审计剩下的所有条目，本轮全部修掉或登记：
-
-- **关联表保留审计轨迹。** `icon_type_link` 的重写改为软删旧行（不再物理删除），
-  `tag/delete` 按 id 删除时也像按名删除那样先清 `tag_type_link`。两张关联表从此
-  与其它关联表口径一致，两个标签删除入口也留下同一种终态。
-- **`device/update` 改严格更新。** 行被并发软删时按乐观锁冲突报业务错误，不再
-  静默返回 `data:true`。
-- **父子环防护。** `area`、`icon_type/update`、`item_type/move` 均拒绝「把节点
-  移动到自己的后代下」。Java 只挡自指，A→B→A 照样能造出来；本实现的检查沿祖先
-  链上溯并带 visited 集合，库里已存在的脏环也不会让它死循环。
-- **`tag/add` 补校验。** 空白名、重名、不存在的 `icon_id` 一律拒绝（该域 Java 侧
-  不存在，此前三者都放行）。
-- **公告频道改为自由字符串。** Java 的 `channel` 是 `List<String>`；Rust 原先是
-  封闭枚举，未知频道回读被丢弃、写入被 400。现改为字符串新类型，未知值原样往返。
-- **登记而不改动：**
-  - **VO 键序。** 十个核心 VO 与 Java 字段完全一致，只是序列化顺序不同（Lombok
-    声明序 vs Rust 声明序）。JSON 对象无序，只影响字节级比对。
-  - **`marker.extra` 的 null 语义。** 缺省或显式 `null` 都会清空已存对象，与其
-    它字段「缺省保持原值」相反。这是 Java `JsonUtils.merge` 的等价行为（把入参
-    对象的每个字段都写回，含 null），属有意的不对称。
-  - **`item_type` 列表的自指根。** 根类型查询的过滤条件是
-    `parent_id IN (…) OR parent_id = id`，即把自指的顶层行也算进来。这是前端
-    树契约（`typeManager` 用 `[-1]` 取根）依赖的行为。
-
 ### 标签域（tag / tag_type）
 
 Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` 相同契约的变更。
@@ -1105,6 +1051,60 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 - 各测试目标的用途见 `tests/rust/Cargo.toml` 里每个 `[[test]]` 的注释；新增的
   `config_traps_test`、`icon_proxy_test`、`pagination_test` 不需要数据库，
   `login_policy_db` 是真库套件（`res_db` 因需要 MinIO 不进程 CI）。
+
+## 2026-12-11 第三波修复（按类别审计的发现）
+
+2026-12-08 报告的 45 条已经闭合，但换用「这一类缺陷还在哪儿」的视角重读代码后，
+又查出六处报告未覆盖的缺陷。本波逐条修复，并各配一条回归测试。
+
+- **`itemList` 批量调整** —— 前端提供「删除条目 / 保留条目」，Java 也注册了
+  `(itemList, removeItem)` / `(itemList, preserveItem)`，但 Rust 枚举没有这两个
+  变体，整个请求在反序列化阶段就被 400 拒绝、根本到不了处理函数。现已补齐两个
+  变体，并复用文本侧 `RemoveLeft` / `TrimLeft` 的同语义实现。
+- **`area` 写路径从不失效档案缓存** —— `item_doc` / `marker_doc` 按「地区覆盖后的
+  生效 flag」分组，而覆盖表正取自地区的 `is_final` / `hidden_flag`，但 `area.rs`
+  一次失效调用都没有。`do_add` / `do_update` / `do_delete` 现均在提交后失效，
+  与 item / icon / marker 一致。
+- **`delete_safety` / `restore_safety` 不刷新 `update_time`** —— 软删也是一次修改，
+  但此前只有显式 `update_safety` 会盖章，删除动作在按时间排序的审计里不可见。
+  两者现均盖章，与 `update_safety` 对齐。
+- **弱密码回真实 400** —— Java 根本没有强度策略，而 alova 在解析响应体之前就按
+  `statusText` 抛出，客户端只能看到 "Bad Request"、拿不到具体原因。策略保留
+  （属 Rust 加固），但改回业务信封。
+- **`icon_type` / `tag_type` 在 `commit` 之后重算父级 `is_final`** —— 一旦失败就会
+  永久留下「子级已删、父级仍非末端」且无从回滚。重算已移进事务，且不再吞错。
+- **`item_type` 删除的 BFS 快照在事务外读取** —— 读与删之间新建的子类型会成为
+  孤儿。快照现在直接在事务上加载。
+
+顺带查到、并有意保留的两处加固（现予登记，不再是静默偏离）：邀请码不可授予
+Admin（`invitation.rs`）、非管理员改自己资料时 `role_id` / `accessPolicy` 被忽略
+（`user.rs`）——Java 侧这两处都允许自提权。
+
+## 2026-12-14 第四波修复（剩余 P3 项）
+
+第三轮审计剩下的所有条目，本轮全部修掉或登记：
+
+- **关联表保留审计轨迹。** `icon_type_link` 的重写改为软删旧行（不再物理删除），
+  `tag/delete` 按 id 删除时也像按名删除那样先清 `tag_type_link`。两张关联表从此
+  与其它关联表口径一致，两个标签删除入口也留下同一种终态。
+- **`device/update` 改严格更新。** 行被并发软删时按乐观锁冲突报业务错误，不再
+  静默返回 `data:true`。
+- **父子环防护。** `area`、`icon_type/update`、`item_type/move` 均拒绝「把节点
+  移动到自己的后代下」。Java 只挡自指，A→B→A 照样能造出来；本实现的检查沿祖先
+  链上溯并带 visited 集合，库里已存在的脏环也不会让它死循环。
+- **`tag/add` 补校验。** 空白名、重名、不存在的 `icon_id` 一律拒绝（该域 Java 侧
+  不存在，此前三者都放行）。
+- **公告频道改为自由字符串。** Java 的 `channel` 是 `List<String>`；Rust 原先是
+  封闭枚举，未知频道回读被丢弃、写入被 400。现改为字符串新类型，未知值原样往返。
+- **登记而不改动：**
+  - **VO 键序。** 十个核心 VO 与 Java 字段完全一致，只是序列化顺序不同（Lombok
+    声明序 vs Rust 声明序）。JSON 对象无序，只影响字节级比对。
+  - **`marker.extra` 的 null 语义。** 缺省或显式 `null` 都会清空已存对象，与其
+    它字段「缺省保持原值」相反。这是 Java `JsonUtils.merge` 的等价行为（把入参
+    对象的每个字段都写回，含 null），属有意的不对称。
+  - **`item_type` 列表的自指根。** 根类型查询的过滤条件是
+    `parent_id IN (…) OR parent_id = id`，即把自指的顶层行也算进来。这是前端
+    树契约（`typeManager` 用 `[-1]` 取根）依赖的行为。
 
 ## 跟进事项
 

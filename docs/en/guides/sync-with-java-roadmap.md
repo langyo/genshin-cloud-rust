@@ -1015,77 +1015,6 @@ list rather than "fixed".
   use it as a bulk cleanup; soft-delete the rows instead (see
   `deploy/README.md` section 6).
 
-## 2026-12-11 third fix wave (by-category audit findings)
-
-The 2026-12-08 report's 45 items were closed, but re-opening the code under
-"where else does this defect class live?" found six defects that no item in
-that report covered. Each is fixed here and covered by a regression test.
-
-- **`itemList` tweaks** — the frontend offers 删除条目 / 保留条目 and Java
-  registers `(itemList, removeItem)` / `(itemList, preserveItem)`, but the Rust
-  enum had no such variants, so the whole request failed to deserialize (400)
-  before reaching the handler. Both variants now exist and route onto the same
-  code paths as the text-side `RemoveLeft` / `TrimLeft`.
-- **`area` writes never invalidated the binary-doc caches** — `item_doc` /
-  `marker_doc` group by the *area-overridden* flag, and the override maps come
-  from the area's `is_final` / `hidden_flag`, yet `area.rs` called no
-  invalidation. All three write paths (`do_add` / `do_update` / `do_delete`)
-  now invalidate after commit, matching item / icon / marker.
-- **`delete_safety` / `restore_safety` never refreshed `update_time`** — a soft
-  delete is a modification, but only the explicit `update_safety` stamped the
-  column, so deletions were invisible to time-ordered auditing. Both now stamp
-  it, like `update_safety`.
-- **Weak passwords answered a real 400** — Java has no strength policy at all,
-  and alova throws on `statusText` before parsing the body, so the client only
-  ever saw "Bad Request" instead of the reason. The policy stays (it is a Rust
-  hardening) but now answers the business envelope.
-- **`icon_type` / `tag_type` recomputed the parent's `is_final` after
-  `commit`** — a failure there left a permanent "children gone, parent still
-  non-terminal" row with nothing to roll back. The recompute moved inside the
-  transaction and no longer swallows its error.
-- **`item_type` delete read its BFS snapshot outside the transaction** — a
-  child created between the read and the delete survived as an orphan. The
-  snapshot now loads on the transaction itself.
-
-Hardening found along the way and deliberately kept (now registered, not
-silently divergent): invitations cannot grant the Admin role
-(`invitation.rs`), and a non-admin editing their own profile has `role_id` /
-`accessPolicy` ignored (`user.rs`) — Java lets both self-promote.
-
-## 2026-12-14 fourth fix wave (remaining P3 items)
-
-Everything left over from the third-round audit, fixed or registered:
-
-- **Relation tables keep their audit trail.** `icon_type_link` rewrites now
-  soft-delete the previous rows instead of hard-deleting them, and `tag/delete`
-  by id clears `tag_type_link` like the by-name path does. Both relation tables
-  now leave the same trail as every other link table, and the two tag delete
-  entry points end in the same state.
-- **`device/update` is strict.** A concurrent soft delete now surfaces as an
-  optimistic-lock conflict instead of a silent `data:true`.
-- **Parent/child cycle guards.** `area`, `icon_type/update` and
-  `item_type/move` reject moving a node under its own descendant. Java only
-  blocks self-parenting, which leaves A→B→A constructible; the guard walks the
-  ancestor chain with a visited set so a pre-existing dirty cycle cannot hang it.
-- **`tag/add` validates.** Blank and duplicate names, and a non-existent
-  `icon_id`, are rejected (the domain has no Java counterpart, and previously
-  accepted all three).
-- **Notice channels are free strings.** Java's `channel` is a `List<String>`;
-  Rust used a closed enum, so an unknown channel was dropped on read and
-  answered 400 on write. It is now a string newtype: unknown values round-trip.
-- **Registered, not changed:**
-  - **VO key order.** Ten core VOs match Java field-for-field; only the
-    serialization order differs (Lombok declaration order vs Rust's). JSON
-    objects are unordered, so this only matters for byte-level diffing.
-  - **`marker.extra` null semantics.** An absent or explicit `null` `extra` both
-    clear the stored object, unlike the other fields where absent keeps the
-    value. This mirrors Java's `JsonUtils.merge` (which writes every field of
-    the incoming object, including nulls), but is intentionally asymmetric.
-  - **`item_type` list self-reference.** For root-type queries the filter is
-    `parent_id IN (…) OR parent_id = id`, i.e. self-referencing top-level rows
-    are included. That is the tree contract the frontend relies on
-    (`typeManager` asks with `[-1]`).
-
 ### Tag domain (tag / tag_type)
 
 Java has neither domain; the following changes bring them onto the same
@@ -1440,6 +1369,77 @@ values written to them change.
   `tests/rust/Cargo.toml`; the new `config_traps_test`, `icon_proxy_test` and
   `pagination_test` need no database, and `login_policy_db` is a DB suite
   (the twelfth `--test` target is `res_db`, kept out of CI for MinIO).
+
+## 2026-12-11 third fix wave (by-category audit findings)
+
+The 2026-12-08 report's 45 items were closed, but re-opening the code under
+"where else does this defect class live?" found six defects that no item in
+that report covered. Each is fixed here and covered by a regression test.
+
+- **`itemList` tweaks** — the frontend offers 删除条目 / 保留条目 and Java
+  registers `(itemList, removeItem)` / `(itemList, preserveItem)`, but the Rust
+  enum had no such variants, so the whole request failed to deserialize (400)
+  before reaching the handler. Both variants now exist and route onto the same
+  code paths as the text-side `RemoveLeft` / `TrimLeft`.
+- **`area` writes never invalidated the binary-doc caches** — `item_doc` /
+  `marker_doc` group by the *area-overridden* flag, and the override maps come
+  from the area's `is_final` / `hidden_flag`, yet `area.rs` called no
+  invalidation. All three write paths (`do_add` / `do_update` / `do_delete`)
+  now invalidate after commit, matching item / icon / marker.
+- **`delete_safety` / `restore_safety` never refreshed `update_time`** — a soft
+  delete is a modification, but only the explicit `update_safety` stamped the
+  column, so deletions were invisible to time-ordered auditing. Both now stamp
+  it, like `update_safety`.
+- **Weak passwords answered a real 400** — Java has no strength policy at all,
+  and alova throws on `statusText` before parsing the body, so the client only
+  ever saw "Bad Request" instead of the reason. The policy stays (it is a Rust
+  hardening) but now answers the business envelope.
+- **`icon_type` / `tag_type` recomputed the parent's `is_final` after
+  `commit`** — a failure there left a permanent "children gone, parent still
+  non-terminal" row with nothing to roll back. The recompute moved inside the
+  transaction and no longer swallows its error.
+- **`item_type` delete read its BFS snapshot outside the transaction** — a
+  child created between the read and the delete survived as an orphan. The
+  snapshot now loads on the transaction itself.
+
+Hardening found along the way and deliberately kept (now registered, not
+silently divergent): invitations cannot grant the Admin role
+(`invitation.rs`), and a non-admin editing their own profile has `role_id` /
+`accessPolicy` ignored (`user.rs`) — Java lets both self-promote.
+
+## 2026-12-14 fourth fix wave (remaining P3 items)
+
+Everything left over from the third-round audit, fixed or registered:
+
+- **Relation tables keep their audit trail.** `icon_type_link` rewrites now
+  soft-delete the previous rows instead of hard-deleting them, and `tag/delete`
+  by id clears `tag_type_link` like the by-name path does. Both relation tables
+  now leave the same trail as every other link table, and the two tag delete
+  entry points end in the same state.
+- **`device/update` is strict.** A concurrent soft delete now surfaces as an
+  optimistic-lock conflict instead of a silent `data:true`.
+- **Parent/child cycle guards.** `area`, `icon_type/update` and
+  `item_type/move` reject moving a node under its own descendant. Java only
+  blocks self-parenting, which leaves A→B→A constructible; the guard walks the
+  ancestor chain with a visited set so a pre-existing dirty cycle cannot hang it.
+- **`tag/add` validates.** Blank and duplicate names, and a non-existent
+  `icon_id`, are rejected (the domain has no Java counterpart, and previously
+  accepted all three).
+- **Notice channels are free strings.** Java's `channel` is a `List<String>`;
+  Rust used a closed enum, so an unknown channel was dropped on read and
+  answered 400 on write. It is now a string newtype: unknown values round-trip.
+- **Registered, not changed:**
+  - **VO key order.** Ten core VOs match Java field-for-field; only the
+    serialization order differs (Lombok declaration order vs Rust's). JSON
+    objects are unordered, so this only matters for byte-level diffing.
+  - **`marker.extra` null semantics.** An absent or explicit `null` `extra` both
+    clear the stored object, unlike the other fields where absent keeps the
+    value. This mirrors Java's `JsonUtils.merge` (which writes every field of
+    the incoming object, including nulls), but is intentionally asymmetric.
+  - **`item_type` list self-reference.** For root-type queries the filter is
+    `parent_id IN (…) OR parent_id = id`, i.e. self-referencing top-level rows
+    are included. That is the tree contract the frontend relies on
+    (`typeManager` asks with `[-1]`).
 
 ## Follow-ups
 

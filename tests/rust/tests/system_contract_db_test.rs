@@ -29,7 +29,7 @@ use std::sync::Arc;
 use sea_orm::{
     ActiveValue::Set, ConnectionTrait, EntityTrait, Schema, sea_query::TableCreateStatement,
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 
 use _database::DatabaseConnectionMap;
 use _database::models::system::{sys_action_log, sys_user, sys_user_archive};
@@ -52,27 +52,23 @@ use _utils::{
     types::{AccessPolicyList, SystemUserRole},
 };
 
-/// 自持连接映射：本 binary 只构建一次，不写 `DB_CONN` 全局单例。
-static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
-
 /// The domain tests recreate their tables, so they must not interleave.
 static DB_LOCK: Mutex<()> = Mutex::const_new(());
 
-async fn map() -> Option<&'static DatabaseConnectionMap> {
+/// 每个测试自建一个连接池：连接池绑定在创建它的 tokio runtime 上，而
+/// `#[tokio::test]` 每个用例各起一个 runtime —— 共享静态池会在先结束的
+/// runtime 被拆除后报 `A Tokio 1.x context was found, but it is being
+/// shutdown`。改为每次调用新建（与 tag_domain / write_validation 同模式）。
+async fn map() -> Option<Arc<DatabaseConnectionMap>> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
         return None;
     }
-    let arc = MAP
-        .get_or_init(|| async {
-            Arc::new(
-                _database::connect_db_map()
-                    .await
-                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
-            )
-        })
-        .await;
-    Some(arc)
+    Some(Arc::new(
+        _database::connect_db_map()
+            .await
+            .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+    ))
 }
 
 /// JWT_SECRET is required by the workspace before any bcrypt/JWT touch; the
@@ -241,7 +237,7 @@ async fn action_log_lists_arbitrary_extra_data() {
     .expect("seed action log with null extra_data");
 
     let resp = action_log_fns::do_list(
-        map,
+        &map,
         auth(uid, SystemUserRole::Admin),
         None,
         None,
@@ -293,18 +289,18 @@ async fn user_info_enforces_java_authorization() {
 
     // 1. 非本人且角色低于 MAP_MANAGER → 业务错误「权限不足，无法查看其他用户信息」
     //（修复前：200 + 脱敏资料照常下发）
-    let err = user_fns::do_get_info(map, auth(plain, SystemUserRole::MapUser), manager)
+    let err = user_fns::do_get_info(&map, auth(plain, SystemUserRole::MapUser), manager)
         .await
         .expect_err("reading another user must be rejected below MAP_MANAGER");
     assert_eq!(err.to_string(), "权限不足，无法查看其他用户信息");
     // 打点员（角色 3）同样被拒
-    let err = user_fns::do_get_info(map, auth(punctuate, SystemUserRole::MapPunctuate), plain)
+    let err = user_fns::do_get_info(&map, auth(punctuate, SystemUserRole::MapPunctuate), plain)
         .await
         .expect_err("punctuate reading another user must be rejected");
     assert_eq!(err.to_string(), "权限不足，无法查看其他用户信息");
 
     // 2. 本人 → 完整 12 字段 VO（Java `SysUserVo` 字段集）
-    let own = user_fns::do_get_info(map, auth(plain, SystemUserRole::MapUser), plain)
+    let own = user_fns::do_get_info(&map, auth(plain, SystemUserRole::MapUser), plain)
         .await
         .expect("self read passes");
     let wire = serde_json::to_value(&own).expect("serialize");
@@ -339,14 +335,14 @@ async fn user_info_enforces_java_authorization() {
     );
 
     // 3. MAP_MANAGER 读他人 → 同样是完整 VO
-    let viewed = user_fns::do_get_info(map, auth(manager, SystemUserRole::MapManager), plain)
+    let viewed = user_fns::do_get_info(&map, auth(manager, SystemUserRole::MapManager), plain)
         .await
         .expect("manager reads another user");
     assert_eq!(viewed.user.id, plain);
     assert_eq!(viewed.user.username, "contract-mapuser");
 
     // 4. 用户不存在 → 「用户不存在」（Java SysUserDao.getUserNotNull 文案）
-    let err = user_fns::do_get_info(map, auth(manager, SystemUserRole::MapManager), 987654321)
+    let err = user_fns::do_get_info(&map, auth(manager, SystemUserRole::MapManager), 987654321)
         .await
         .expect_err("missing user must be reported");
     assert_eq!(err.to_string(), "用户不存在");
@@ -357,7 +353,7 @@ async fn user_info_enforces_java_authorization() {
     // 判定顺序与 Java 一致：控制器先判权限（SysUserController.java:82-83），
     // 服务层才 getUserNotNull——越权请求看不到「用户不存在」。
     let err = user_fns::do_update(
-        map,
+        &map,
         auth(manager, SystemUserRole::MapManager),
         missing,
         None,
@@ -372,7 +368,7 @@ async fn user_info_enforces_java_authorization() {
     .expect_err("a manager must not update another user");
     assert_eq!(err.to_string(), "权限不足，无法更新其他用户信息");
     let err = user_fns::do_update(
-        map,
+        &map,
         auth(1, SystemUserRole::Admin),
         missing,
         None,
@@ -387,7 +383,7 @@ async fn user_info_enforces_java_authorization() {
     .expect_err("updating a missing user must be reported");
     assert_eq!(err.to_string(), "用户不存在");
     let err = user_fns::do_update_password(
-        map,
+        &map,
         // 本人改密（越过权限判定）才会走到 getUserNotNull
         auth(missing, SystemUserRole::MapUser),
         missing,
@@ -398,7 +394,7 @@ async fn user_info_enforces_java_authorization() {
     .expect_err("changing the password of a missing user must be reported");
     assert_eq!(err.to_string(), "用户不存在");
     let err = user_fns::do_update_password_by_admin(
-        map,
+        &map,
         auth(manager, SystemUserRole::MapManager),
         Some("new_password_1".into()),
         missing,
@@ -411,7 +407,7 @@ async fn user_info_enforces_java_authorization() {
     //    updateUser（SysUserController.java:82-83）与 updateUserPassword
     //   （SysUserController.java:93-94，无 Admin 例外）。
     let err = user_fns::do_update(
-        map,
+        &map,
         auth(punctuate, SystemUserRole::MapPunctuate),
         manager,
         None,
@@ -426,7 +422,7 @@ async fn user_info_enforces_java_authorization() {
     .expect_err("punctuate must not update another user");
     assert_eq!(err.to_string(), "权限不足，无法更新其他用户信息");
     let err = user_fns::do_update_password(
-        map,
+        &map,
         auth(manager, SystemUserRole::MapManager),
         plain,
         Some("old_password_1".into()),
@@ -490,7 +486,7 @@ async fn user_list_supports_the_update_time_sort_key() {
             .0
             .expect("sort array");
     let resp = user_fns::do_list(
-        map,
+        &map,
         auth(older, SystemUserRole::Admin),
         Pagination {
             current: Some(1),
@@ -570,7 +566,7 @@ async fn history_list_time_filters_are_milliseconds() {
 
     // 修复前把毫秒当秒解析：同样区间 total=0；修复后命中全部 3 行
     let resp = history_fns::do_get_list(
-        map,
+        &map,
         auth(uid, SystemUserRole::MapUser),
         request(
             Some(HistoryTimestampMs(1_700_000_000_000)),
@@ -583,7 +579,7 @@ async fn history_list_time_filters_are_milliseconds() {
 
     // 半开区间：只命中 1700000000000 之后的 2 行（end 早于第 3 行）
     let resp = history_fns::do_get_list(
-        map,
+        &map,
         auth(uid, SystemUserRole::MapUser),
         request(
             Some(HistoryTimestampMs(1_700_000_000_000)),
@@ -597,7 +593,7 @@ async fn history_list_time_filters_are_milliseconds() {
     // 超出 chrono / Postgres 表示范围但在 int64 内的值：Java 侧是 SQL datetime
     // 溢出 → 500「请求失败」，Rust 同样以内部错误收敛（反序列化期不拦）
     let err = history_fns::do_get_list(
-        map,
+        &map,
         auth(uid, SystemUserRole::MapUser),
         request(Some(HistoryTimestampMs(i64::MAX)), None),
     )
@@ -699,7 +695,7 @@ async fn notice_contract_follows_java_service() {
             valid_time_end: None,
             valid_time_start: None,
         };
-        let err = notice_fns::do_add_notice(map, auth.clone(), payload)
+        let err = notice_fns::do_add_notice(&map, auth.clone(), payload)
             .await
             .expect_err("empty channel must be rejected on add");
         assert_eq!(err.to_string(), "公告频道不能为空");
@@ -714,7 +710,7 @@ async fn notice_contract_follows_java_service() {
         valid_time_end: Some(serde_json::json!(1_900_000_000_000i64)),
         valid_time_start: Some(serde_json::json!(1_700_000_000_000i64)),
     };
-    let id = notice_fns::do_add_notice(map, auth.clone(), payload)
+    let id = notice_fns::do_add_notice(&map, auth.clone(), payload)
         .await
         .expect("add notice")
         .data
@@ -732,7 +728,7 @@ async fn notice_contract_follows_java_service() {
         valid_time_start: None,
         version: None,
     };
-    notice_fns::do_update_notice(map, updater_auth.clone(), partial)
+    notice_fns::do_update_notice(&map, updater_auth.clone(), partial)
         .await
         .expect("partial update");
     let row = notice_model::Entity::find_safety_by_id(id)
@@ -778,7 +774,7 @@ async fn notice_contract_follows_java_service() {
         version,
     };
     let stale = notice_fns::do_update_notice(
-        map,
+        &map,
         updater_auth.clone(),
         with_version(Some(stored_version + 5)),
     )
@@ -797,7 +793,7 @@ async fn notice_contract_follows_java_service() {
     );
 
     let fresh = notice_fns::do_update_notice(
-        map,
+        &map,
         updater_auth.clone(),
         with_version(Some(stored_version)),
     )
@@ -815,7 +811,7 @@ async fn notice_contract_follows_java_service() {
     // 还原标题，后面的断言沿用「原标题」
     let mut restore = with_version(None);
     restore.title = Some("原标题".into());
-    let restored = notice_fns::do_update_notice(map, updater_auth.clone(), restore)
+    let restored = notice_fns::do_update_notice(&map, updater_auth.clone(), restore)
         .await
         .expect("update without a version");
     assert_eq!(restored.data, Some(true), "no version means no comparison");
@@ -832,7 +828,7 @@ async fn notice_contract_follows_java_service() {
             valid_time_start: None,
             version: None,
         };
-        let err = notice_fns::do_update_notice(map, auth.clone(), payload)
+        let err = notice_fns::do_update_notice(&map, auth.clone(), payload)
             .await
             .expect_err("empty channel must be rejected on update");
         assert_eq!(err.to_string(), "公告频道不能为空");
@@ -849,17 +845,17 @@ async fn notice_contract_follows_java_service() {
         valid_time_start: None,
         version: None,
     };
-    let deleted = notice_fns::do_update_notice(map, auth.clone(), payload)
+    let deleted = notice_fns::do_update_notice(&map, auth.clone(), payload)
         .await
         .expect("update of a missing notice returns false");
     assert_eq!(deleted.data, Some(false));
-    let deleted = notice_fns::do_delete_notice(map, auth.clone(), 987654)
+    let deleted = notice_fns::do_delete_notice(&map, auth.clone(), 987654)
         .await
         .expect("delete of a missing notice returns false");
     assert_eq!(deleted.data, Some(false));
 
     // 6. delete 存在的公告 → true
-    let deleted = notice_fns::do_delete_notice(map, auth.clone(), id)
+    let deleted = notice_fns::do_delete_notice(&map, auth.clone(), id)
         .await
         .expect("delete existing");
     assert_eq!(deleted.data, Some(true));
@@ -874,7 +870,7 @@ async fn notice_contract_follows_java_service() {
         valid_time_end: None,
         valid_time_start: None,
     };
-    notice_fns::do_add_notice(map, auth.clone(), add2)
+    notice_fns::do_add_notice(&map, auth.clone(), add2)
         .await
         .expect("add for list");
     for transformer in [None, Some("other".to_string()), Some("Unity".to_string())] {
@@ -889,7 +885,7 @@ async fn notice_contract_follows_java_service() {
                 size: Some(10),
             },
         };
-        let resp = notice_fns::do_get_notice_list(map, auth.clone(), request)
+        let resp = notice_fns::do_get_notice_list(&map, auth.clone(), request)
             .await
             .expect("list with any transformer value");
         let wire = serde_json::to_value(&resp).expect("serialize");
@@ -940,7 +936,7 @@ async fn item_add_accepts_null_fields_like_java() {
 
     // 1. 评测复现体：显式 null 的 defaultContent / defaultCount / typeIdList
     let new_id = item_fns::do_add(
-        map,
+        &map,
         auth.clone(),
         parse_add(serde_json::json!({
             "areaId": 1,
@@ -970,7 +966,7 @@ async fn item_add_accepts_null_fields_like_java() {
 
     // 2. 字段缺省与显式 null 等价（Jackson）；显式值照常落库
     let missing_id = item_fns::do_add(
-        map,
+        &map,
         auth.clone(),
         parse_add(serde_json::json!({"areaId": 2, "name": "mkadd_missing"})),
     )
@@ -987,7 +983,7 @@ async fn item_add_accepts_null_fields_like_java() {
     assert_eq!(row.default_count, 1);
 
     let explicit_id = item_fns::do_add(
-        map,
+        &map,
         auth.clone(),
         parse_add(serde_json::json!({
             "areaId": 2, "name": "mkadd_explicit",
@@ -1008,7 +1004,7 @@ async fn item_add_accepts_null_fields_like_java() {
 
     // 3. numeric-string 强转（Jackson）：defaultCount "3" → 3
     let coerced_id = item_fns::do_add(
-        map,
+        &map,
         auth.clone(),
         parse_add(serde_json::json!({
             "areaId": 2, "name": "mkadd_coerced", "defaultCount": "3",
@@ -1043,11 +1039,11 @@ async fn archive_slot_messages_match_java_service() {
 
     // 1. 空槽位 last/history → 「存档不存在」（修复前：last 成功 data:null，
     // history 报「槽位不存在」）
-    let err = archive_fns::do_get_last(map, auth.clone(), uid, 0)
+    let err = archive_fns::do_get_last(&map, auth.clone(), uid, 0)
         .await
         .expect_err("last of a missing slot must fail like Java getLastArchive");
     assert_eq!(err.to_string(), "存档不存在");
-    let err = archive_fns::do_get_history(map, auth.clone(), uid, 0)
+    let err = archive_fns::do_get_history(&map, auth.clone(), uid, 0)
         .await
         .expect_err("history of a missing slot must fail like Java getSlot");
     assert_eq!(err.to_string(), "存档不存在");
@@ -1055,7 +1051,7 @@ async fn archive_slot_messages_match_java_service() {
     // 2. PUT 建槽（带 name）→ 成功；再次 PUT 同槽 → 「槽位下标冲突，请重新选择下标」
     //（修复前静默追加历史）
     archive_fns::do_save(
-        map,
+        &map,
         auth.clone(),
         uid,
         0,
@@ -1065,7 +1061,7 @@ async fn archive_slot_messages_match_java_service() {
     .await
     .expect("first PUT creates the slot");
     let err = archive_fns::do_save(
-        map,
+        &map,
         auth.clone(),
         uid,
         0,
@@ -1078,7 +1074,7 @@ async fn archive_slot_messages_match_java_service() {
 
     // 3. POST save（不带 name）照旧追加：最新在前、重复返回 false
     let saved = archive_fns::do_save(
-        map,
+        &map,
         auth.clone(),
         uid,
         0,
@@ -1089,7 +1085,7 @@ async fn archive_slot_messages_match_java_service() {
     .expect("POST save appends");
     assert_eq!(saved.data, Some(serde_json::json!(true)));
     let dup = archive_fns::do_save(
-        map,
+        &map,
         auth.clone(),
         uid,
         0,
@@ -1099,7 +1095,7 @@ async fn archive_slot_messages_match_java_service() {
     .await
     .expect("duplicate POST save");
     assert_eq!(dup.data, Some(serde_json::json!(false)));
-    let last = archive_fns::do_get_last(map, auth.clone(), uid, 0)
+    let last = archive_fns::do_get_last(&map, auth.clone(), uid, 0)
         .await
         .expect("get last")
         .data
@@ -1110,11 +1106,11 @@ async fn archive_slot_messages_match_java_service() {
     );
 
     // 4. rename / delete 的缺失槽位文案（Java renameSlot / removeArchive 同文案）
-    let err = archive_fns::do_rename_by_slot(map, auth.clone(), uid, 4, "x".into())
+    let err = archive_fns::do_rename_by_slot(&map, auth.clone(), uid, 4, "x".into())
         .await
         .expect_err("rename of a missing slot");
     assert_eq!(err.to_string(), "槽位不存在");
-    let err = archive_fns::do_delete_slot(map, auth.clone(), uid, 4)
+    let err = archive_fns::do_delete_slot(&map, auth.clone(), uid, 4)
         .await
         .expect_err("delete of a missing slot");
     assert_eq!(err.to_string(), "槽位不存在");
