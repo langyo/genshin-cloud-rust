@@ -16,8 +16,9 @@
 //! panic（fail-closed）。临时 schema 形如 `migchain_<pid>_<nanos>`，测试结束
 //! `DROP SCHEMA ... CASCADE`——绝不触碰默认 schema。
 //!
-//! 注意：`check` 里的缺省值 / varchar 长度核对按 `default_schema()`（即
-//! `DB_SCHEMA`）定位 schema，因此第一步会把它指向临时 schema，结束时复原。
+//! 连接方式与其它隔离 schema 的测试相同（见 `api_db_test` 的专用 schema 用例）：
+//! 连接时 `ConnectOptions::set_schema_search_path(<临时 schema>)` 直接把
+//! `search_path` 绑到临时 schema，不靠进程级环境变量。
 
 use anyhow::{Context, Result, bail};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
@@ -25,7 +26,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use _migration::{Migrator, MigratorTrait};
 
 /// 未设置 `GCS_TEST_DB` 时返回 None（跳过）；设置后任何连接失败都是 panic。
-async fn maybe_connect() -> Option<DatabaseConnection> {
+async fn maybe_connect(schema: &str) -> Option<DatabaseConnection> {
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!(
             "skipped: set GCS_TEST_DB=1 with Postgres running \
@@ -33,11 +34,7 @@ async fn maybe_connect() -> Option<DatabaseConnection> {
         );
         return None;
     }
-    Some(
-        Database::connect(chain_url())
-            .await
-            .expect("GCS_TEST_DB is set, but connecting to Postgres failed"),
-    )
+    Some(connect_for(schema).await)
 }
 
 /// 与服务端同口径的 DSN（`DB_*` 环境变量，默认值见 `_database`）。
@@ -48,6 +45,17 @@ fn chain_url() -> String {
     let password = std::env::var("DB_PASSWORD").unwrap_or_default();
     let database = std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into());
     format!("postgres://{user}:{password}@{host}:{port}/{database}")
+}
+
+/// 连到 Postgres 并把连接的 `search_path` 绑到 `schema`：迁移里的未限定
+/// 表名（`CREATE TABLE IF NOT EXISTS`、`seaql_migrations`、未加 schema 前缀的
+/// `ALTER`）因此全部落在临时 schema 里，与真实的默认 schema 互不可见。
+async fn connect_for(schema: &str) -> DatabaseConnection {
+    let mut opt = sea_orm::ConnectOptions::new(chain_url());
+    opt.set_schema_search_path(schema);
+    Database::connect(opt)
+        .await
+        .expect("GCS_TEST_DB is set, but connecting to Postgres failed")
 }
 
 /// `DB_SCHEMA` 是进程级变量（迁移只从它读 schema）：整个测试独占一把锁，
@@ -107,10 +115,21 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
     if tables != 26 {
         bail!("after up: {tables} tables in {schema}, expected 26");
     }
-    if _router::bin_init_db::check(db, schema)
-        .await
-        .context("drift check on the freshly migrated schema")?
-    {
+    // `--check` 的清单核对（缺省值 / varchar 长度）用 `default_schema()` 定位
+    // schema——它是连接之外的唯一入口，这里只在调用的这一小段把 `DB_SCHEMA`
+    // 指到临时 schema，随后立刻复原（由 SCHEMA_LOCK 串行化）。
+    let previous = std::env::var("DB_SCHEMA").ok();
+    // SAFETY: 独占 SCHEMA_LOCK，且只在这一段读写该变量。
+    unsafe { std::env::set_var("DB_SCHEMA", schema) };
+    let checked = _router::bin_init_db::check(db, schema).await;
+    // SAFETY: 仍然独占 SCHEMA_LOCK。
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("DB_SCHEMA", value),
+            None => std::env::remove_var("DB_SCHEMA"),
+        }
+    }
+    if checked.context("drift check on the freshly migrated schema")? {
         bail!("the freshly migrated schema reports drift against the entity definitions");
     }
 
@@ -151,33 +170,23 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
 /// 整条迁移链：up 全量 → up 幂等 → down 全量，全程在独立临时 schema 内。
 #[tokio::test]
 async fn migration_chain_is_repeatable_and_reversible() {
-    let Some(db) = maybe_connect().await else {
+    let schema = temp_schema();
+    let _guard = SCHEMA_LOCK.lock().await;
+    let Some(admin) = maybe_connect(&schema).await else {
         return;
     };
-    let _guard = SCHEMA_LOCK.lock().await;
-    let previous_schema = std::env::var("DB_SCHEMA").ok();
-    let schema = temp_schema();
 
-    // SAFETY: 独占 SCHEMA_LOCK，本测试是唯一读写 DB_SCHEMA 的地方。
-    unsafe { std::env::set_var("DB_SCHEMA", &schema) };
     let create = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(&schema));
-    let prepared = db.execute_unprepared(&create).await.is_ok();
+    let prepared = admin.execute_unprepared(&create).await.is_ok();
     let outcome = if prepared {
-        run_chain(&db, &schema).await
+        run_chain(&admin, &schema).await
     } else {
         Err(anyhow::anyhow!("failed to create temp schema {schema}"))
     };
-    // 清理与复原在链之外执行：即便中途失败也要把库恢复原状。
+    // 清理在链之外执行：即便中途失败也要把库恢复原状。
     let drop_schema = format!("DROP SCHEMA IF EXISTS {} CASCADE", quote_ident(&schema));
-    if let Err(error) = db.execute_unprepared(&drop_schema).await {
+    if let Err(error) = admin.execute_unprepared(&drop_schema).await {
         eprintln!("warning: could not drop temp schema {schema}: {error}");
-    }
-    // SAFETY: 仍然独占 SCHEMA_LOCK。
-    unsafe {
-        match previous_schema {
-            Some(value) => std::env::set_var("DB_SCHEMA", value),
-            None => std::env::remove_var("DB_SCHEMA"),
-        }
     }
     if let Err(error) = outcome {
         panic!("migration chain failed: {error:#}");
