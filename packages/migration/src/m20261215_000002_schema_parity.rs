@@ -4,7 +4,7 @@
 //! baseline 由实体生成 DDL：全模型树只有 2 处 `default_value`，`#[sea_orm(indexed)]`
 //! 不产出任何索引，字符串列全部落成无界 `varchar`——全新 Rust 库与共享库（Java
 //! 建立，`oauth_client_details` 除外）在行为细节上分叉。本迁移把共享库上提取的
-//! 权威事实（144 条非序列列缺省值、33 条索引、48 条 varchar 长度）固化为幂等
+//! 权威事实（144 条非序列列缺省值、33 条索引、41 条 varchar 长度）固化为幂等
 //! 语句，并导出给 `init_db --check` 作为核对清单：
 //!
 //! 1. **列缺省值**（S-1）：对每条共享库事实执行 `SET DEFAULT`（`id` 的
@@ -296,6 +296,8 @@ pub const EXPECTED_SCHEMA_INDEXES: &[(&str, &str, &str)] = &[
     ("idx_username_table_sys_user", "sys_user", "username"),
 ];
 /// 共享库的全部 varchar 长度上限（`character_maximum_length`）。
+/// `oauth_client_details` 不在清单内：它由 m20261129 按 Java 源码逐字建为
+/// varchar(256)，与共享库现存列的 255 存在历史差异，以 Rust 既有 DDL 为准。
 pub const EXPECTED_VARCHAR_LENGTHS: &[(&str, &str, i32)] = &[
     ("area", "code", 255),
     ("area", "content", 255),
@@ -320,13 +322,6 @@ pub const EXPECTED_VARCHAR_LENGTHS: &[(&str, &str, i32)] = &[
     ("marker_punctuate", "position", 255),
     ("marker_punctuate", "video_path", 255),
     ("notice", "title", 255),
-    ("oauth_client_details", "authorities", 255),
-    ("oauth_client_details", "authorized_grant_types", 255),
-    ("oauth_client_details", "auto_approve", 255),
-    ("oauth_client_details", "client_id", 255),
-    ("oauth_client_details", "client_secret", 255),
-    ("oauth_client_details", "scope", 255),
-    ("oauth_client_details", "web_server_redirect_uri", 255),
     ("route", "content", 255),
     ("route", "creator_nickname", 255),
     ("route", "name", 255),
@@ -395,7 +390,7 @@ impl MigrationTrait for Migration {
 
         // S-3：varchar 长度——只在列仍是无界 varchar 时收口。用一段 DO 块
         // 在库内判断并 ALTER：共享库（长度齐全）整段 no-op 且不触发表重写，
-        // 全新库刚建表（空表）补齐，代价可忽略。每列一次往返，共 48 次，
+        // 全新库刚建表（空表）补齐，代价可忽略。每列一次往返，共 41 次，
         // 单次迁移可接受。
         for (table, column, len) in EXPECTED_VARCHAR_LENGTHS {
             conn.execute_unprepared(&format!(
@@ -443,7 +438,7 @@ mod tests {
     fn fact_counts_match_shared_schema() {
         assert_eq!(EXPECTED_COLUMN_DEFAULTS.len(), 144);
         assert_eq!(EXPECTED_SCHEMA_INDEXES.len(), 33);
-        assert_eq!(EXPECTED_VARCHAR_LENGTHS.len(), 48);
+        assert_eq!(EXPECTED_VARCHAR_LENGTHS.len(), 41);
     }
 
     #[test]
