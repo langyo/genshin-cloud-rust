@@ -242,9 +242,18 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
             // recycle every connection constantly under any load.
             .idle_timeout(Duration::from_secs(60))
             .max_lifetime(Duration::from_secs(30 * 60))
+            // SQL 日志（round-8 P2-04）：逐条语句日志默认关闭；显式开启
+            // （`SQLX_STATE_LOGGING=1`）时也只到 Debug——绝不回到 Info，语句
+            // 摘要连同绑定参数会把账号 / 存档等表的数据镜像进容器日志。慢语句
+            // （≥ 1s）固定在 Warn：这是生产唯一值得保留的 SQL 信号，且只在
+            // 真正慢时出现。
             .sqlx_logging(true)
-            // Info 而非 Trace：Trace 会把绑定参数值（可能含敏感数据）打进日志。
-            .sqlx_logging_level(log::LevelFilter::Info)
+            .sqlx_logging_level(if _utils::env_flags::env_flag("SQLX_STATE_LOGGING") {
+                log::LevelFilter::Debug
+            } else {
+                log::LevelFilter::Off
+            })
+            .sqlx_slow_statements_logging_settings(log::LevelFilter::Warn, Duration::from_secs(1))
             // Entities carry no schema qualifier; the schema is resolved at
             // runtime through the Postgres `search_path` (DB_SCHEMA env var,
             // default `genshin_map`), applied per pooled connection.

@@ -1848,15 +1848,70 @@ async fn assert_gateway_400(res: axum::response::Response, expected_path: &str) 
     assert_eq!(&req_id[8..9], "-");
 }
 
-/// 10. The `/ws` context forwards WebSocket upgrade requests to Socket.IO on
-/// Java's context path (101 with its headers intact — the upgrade response
-/// passes through the context layer untouched), including deeper paths
-/// carrying engine.io params (`/ws/<sid>/?...`).
+/// Assert that `res` is the context layer's bare rejection: the given status,
+/// an empty body, and — the whole point of the pre-upgrade gate — no
+/// `Sec-WebSocket-Accept` / `Upgrade` headers, i.e. the 101 never happened.
+async fn assert_bare_rejection(res: axum::response::Response, expected: StatusCode) {
+    assert_eq!(res.status(), expected);
+    assert_eq!(
+        res.headers().get(header::UPGRADE),
+        None,
+        "a rejected upgrade must not carry Upgrade"
+    );
+    assert_eq!(
+        res.headers().get(header::SEC_WEBSOCKET_ACCEPT),
+        None,
+        "a rejected upgrade must never compute Sec-WebSocket-Accept"
+    );
+    assert_eq!(body_string(res).await, "", "bare rejections have no body");
+}
+
+/// 10. The `/ws` context **gates WebSocket upgrades before Socket.IO sees
+/// them** (round-8 P1-01). With auth on (the default) an upgrade without a
+/// token — the shape that used to hold a file descriptor per connection —
+/// is refused with the bare endpoint's own rejection shape: a bare 401, no
+/// body, no 101. Deeper engine.io paths are gated identically.
 #[tokio::test]
-async fn socketio_context_serves_engine_io_handshakes_at_ws() {
+async fn socketio_context_rejects_unauthenticated_upgrades_before_101() {
     setup();
     let app = with_socketio(router().await);
 
+    let _serial = WS_AUTH_LOCK.lock().await;
+    // SAFETY: serialized by WS_AUTH_LOCK; the contract under test is the
+    // default (auth required), so an ambient escape hatch is removed.
+    unsafe { std::env::remove_var("WS_AUTH_REQUIRED") };
+
+    // No token at all (neither ?token= nor Authorization).
+    let res = app
+        .clone()
+        .oneshot(ws_upgrade("/ws/?EIO=4&transport=websocket&userId=42"))
+        .await
+        .expect("call router");
+    assert_bare_rejection(res, StatusCode::UNAUTHORIZED).await;
+
+    // Garbage token: refused the same way, still before the upgrade.
+    let res = app
+        .clone()
+        .oneshot(ws_upgrade(
+            "/ws/?EIO=4&transport=websocket&userId=42&token=garbage",
+        ))
+        .await
+        .expect("call router");
+    assert_bare_rejection(res, StatusCode::UNAUTHORIZED).await;
+
+    // Deeper path carrying engine.io params + upgrade headers is gated too.
+    let res = app
+        .clone()
+        .oneshot(ws_upgrade("/ws/some-sid/?EIO=4&transport=websocket"))
+        .await
+        .expect("call router");
+    assert_bare_rejection(res, StatusCode::UNAUTHORIZED).await;
+
+    // Escape hatch (`WS_AUTH_REQUIRED=false`, Java pass-filter semantics): the
+    // gate lets a well-formed userId through and Socket.IO upgrades with its
+    // headers intact (101 passes through the context layer untouched).
+    // SAFETY: still under WS_AUTH_LOCK.
+    unsafe { std::env::set_var("WS_AUTH_REQUIRED", "false") };
     let res = app
         .clone()
         .oneshot(ws_upgrade("/ws/?EIO=4&transport=websocket&userId=42"))
@@ -1876,20 +1931,30 @@ async fn socketio_context_serves_engine_io_handshakes_at_ws() {
         Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
     );
 
-    // Deeper path carrying engine.io params + WebSocket upgrade headers also
-    // reaches Socket.IO.
+    // The deeper `/ws/<sid>/` upgrade is served the same way.
     let res = app
-        .oneshot(ws_upgrade("/ws/some-sid/?EIO=4&transport=websocket"))
+        .clone()
+        .oneshot(ws_upgrade(
+            "/ws/some-sid/?EIO=4&transport=websocket&userId=42",
+        ))
         .await
         .expect("call router");
-    assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(
-        res.headers()
-            .get(header::SEC_WEBSOCKET_ACCEPT)
-            .and_then(|v| v.to_str().ok()),
-        Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        res.status(),
+        StatusCode::SWITCHING_PROTOCOLS,
         "the upgrade request on /ws/<sid>/ must reach Socket.IO"
     );
+
+    // Even with the hatch open the key shape is enforced: a malformed userId
+    // is a bare 400 (no upgrade), never a registered key.
+    let res = app
+        .clone()
+        .oneshot(ws_upgrade("/ws/?EIO=4&transport=websocket&userId=..%2Fetc"))
+        .await
+        .expect("call router");
+    assert_bare_rejection(res, StatusCode::BAD_REQUEST).await;
+    // SAFETY: still under WS_AUTH_LOCK; restore the default for later tests.
+    unsafe { std::env::remove_var("WS_AUTH_REQUIRED") };
 }
 
 /// 11. Any non-upgrade HTTP request on the `/ws` Socket.IO context — bare
@@ -2072,6 +2137,12 @@ async fn socketio_context_leaves_router_responses_untouched() {
 #[tokio::test]
 async fn socketio_context_path_override_moves_the_channel() {
     setup();
+    // The upgrade assertion below needs the gate to let the request through:
+    // the mock connection has no Redis, so a named-user token can never pass,
+    // and the escape hatch is the only way to reach the 101 here.
+    let _serial = WS_AUTH_LOCK.lock().await;
+    // SAFETY: under WS_AUTH_LOCK.
+    unsafe { std::env::set_var("WS_AUTH_REQUIRED", "false") };
     let base = router().await;
     let app = {
         // The variable is read once, while the layer is mounted: the lock is
@@ -2086,7 +2157,9 @@ async fn socketio_context_path_override_moves_the_channel() {
 
     let res = app
         .clone()
-        .oneshot(ws_upgrade("/socket.io/?EIO=4&transport=websocket"))
+        .oneshot(ws_upgrade(
+            "/socket.io/?EIO=4&transport=websocket&userId=42",
+        ))
         .await
         .expect("call router");
     assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
@@ -2124,4 +2197,6 @@ async fn socketio_context_path_override_moves_the_channel() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(status, baseline.0);
     assert_eq!(comparable(&body), comparable(&baseline.1));
+    // SAFETY: still under WS_AUTH_LOCK; restore the default.
+    unsafe { std::env::remove_var("WS_AUTH_REQUIRED") };
 }

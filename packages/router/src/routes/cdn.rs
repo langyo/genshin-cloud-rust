@@ -67,18 +67,23 @@ pub(super) fn cdn_proxy() -> axum::Router {
     // CDN_UPSTREAM 配置的 host）——否则白名单站的 30x 可能把代理带进内网
     // 地址（重定向型 SSRF）。
 
+    // 通用客户端（代理运维配置的 CDN_UPSTREAM，path 由调用方拼接）**不跟随
+    // 重定向**（round-8 P2-03）：上游的 30x 原样透传给调用方（状态 + Location
+    // 头，浏览器自行决定是否跟随），服务端绝不替调用方去访问 Location 指向的
+    // 地址——否则上游一旦被劫持或存在开放重定向，代理就成了打内网的跳板。
     // 上游挂起时不能无限等待：连接 5s、整体 15s 超时。
     let client = std::sync::Arc::new(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build cdn client"),
     );
     // Strict client for the user-influenced img-proxy only: every redirect
-    // hop is re-validated against the whitelist. The generic CDN client above
-    // keeps default redirect handling for its operator-configured upstream,
-    // which may legitimately bounce across domains.
+    // hop is re-validated against the whitelist (a whitelisted site's 30x must
+    // not lead the proxy into an internal address); the generic CDN client
+    // above follows no redirect at all.
     let img_client = {
         let allowed: std::sync::Arc<[String]> =
             std::sync::Arc::new(IMG_PROXY_ALLOWED_HOSTS.map(String::from));

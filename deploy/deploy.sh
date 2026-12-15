@@ -30,6 +30,22 @@ if [[ ! -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
+# 把本次部署的 tag 写回 .env 的 IMAGE_TAG（round-8 P3-09）：compose 的
+# `${IMAGE_TAG:-latest}` 只在 .env 有值时才固定；否则任何后续的
+# `docker compose up -d`（或容器被重建）都会静默回退到 :latest。只在服务
+# 健康后调用——失败的那次部署不应把坏 tag 钉进配置。写回失败不中断部署。
+persist_image_tag() {
+  local tag="$1" safe
+  safe="${tag//&/\\&}"; safe="${safe//|/\\|}"
+  if grep -qE '^IMAGE_TAG=' "$ENV_FILE"; then
+    sed -i -E "s|^IMAGE_TAG=.*|IMAGE_TAG=${safe}|" "$ENV_FILE" \
+      || echo "[WARN] 写回 IMAGE_TAG 失败，请手动检查 ${ENV_FILE}" >&2
+  else
+    printf '\n# 由 deploy.sh 自动维护：当前运行的镜像 tag（手动 up 时据此固定版本）\nIMAGE_TAG=%s\n' "$tag" >> "$ENV_FILE" \
+      || echo "[WARN] 写回 IMAGE_TAG 失败，请手动检查 ${ENV_FILE}" >&2
+  fi
+}
+
 if [[ -n "${GHCR_TOKEN:-}" ]]; then
   echo "[INFO] 登录 GHCR ..."
   echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_USER:?GHCR_USER 未设置}" --password-stdin
@@ -45,6 +61,7 @@ if [[ "$FORCE" != "1" ]] && docker compose ps -q gcs-backend >/dev/null 2>&1; th
   # early-exiting grep could otherwise fail the pipeline with SIGPIPE.
   if [[ -n "$CUR_IMG_ID" && "$CUR_IMG_ID" == "$NEW_IMG_ID" ]] && grep -q healthy < <(docker compose ps gcs-backend); then
     echo "[INFO] 镜像 digest 未变化且服务健康，跳过重建。"
+    persist_image_tag "$TAG"
     exit 0
   fi
 fi
@@ -75,6 +92,7 @@ for _ in $(seq 1 30); do
     echo "     日志：docker compose logs -f gcs-backend"
     mkdir -p "$(dirname "$LAST_GOOD_FILE")"
     echo "$TAG" > "$LAST_GOOD_FILE"
+    persist_image_tag "$TAG"
     ok=1
     break
   fi
@@ -91,6 +109,7 @@ if [[ "$ok" != "1" ]]; then
     echo "[INFO] 回滚到上次可用版本 ${LAST_GOOD} ..." >&2
     docker pull "ghcr.io/kongying-tavern/genshin-cloud-rust:${LAST_GOOD}" >/dev/null 2>&1 || true
     IMAGE_TAG="$LAST_GOOD" docker compose up -d --no-deps gcs-backend >&2 || true
+    persist_image_tag "$LAST_GOOD"
     echo "[WARN] 已尝试回滚，请人工确认。" >&2
   else
     echo "[WARN] 无可用回滚版本（首次部署或 latest 本身失败）。" >&2

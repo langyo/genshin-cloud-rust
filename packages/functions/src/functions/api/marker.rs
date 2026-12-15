@@ -1128,7 +1128,9 @@ pub async fn do_get_id(
 ) -> Result<CommonResponse<Vec<i64>>> {
     let db = &db.pg_conn;
     // Java searchMarkerId：条件互斥 + 物品侧可见性过滤 + 空条件返回空列表。
-    // 此处不过滤点位可见性（与 Java 一致）；list_byinfo 载入阶段会再过滤。
+    // 点位侧同样按角色可见性收窄——`search_marker_ids` 末段对 marker.hidden_flag
+    // 做了对称过滤（Java 只滤 item.hidden_flag；本仓库的有意偏离，防止隐藏 /
+    // 测试服点位 ID 经本接口暴露给低权限角色；round-8 P3-04 更正注释）。
     let ids = search_marker_ids(db, &auth, &payload).await?;
     Ok(CommonResponse::new(Ok(ids)))
 }

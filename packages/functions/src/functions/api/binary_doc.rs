@@ -288,17 +288,47 @@ static RESULT_CACHE: Lazy<moka::future::Cache<String, Vec<ResultEntry>>> = Lazy:
         .build()
 });
 
+/// Per-key compute locks (single-flight, round-8 P2-05). Without them, N
+/// concurrent cold misses on the same key each ran the full scan + serialize
+/// pass, so a cheap burst of low-privilege reads on a cold or freshly
+/// invalidated key was amplified N×. Key cardinality is bounded (role
+/// flag-set × domain), so the map stays small; entries are never removed — an
+/// idle entry costs one uncontended async acquire.
+static COMPUTE_LOCKS: Lazy<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 取（或建）`key` 的计算锁。外层 map 只在同步段内短暂加锁，不跨 await。
+fn compute_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    std::sync::Arc::clone(
+        COMPUTE_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_owned())
+            .or_default(),
+    )
+}
+
 /// Fetch the full page set for a domain from the cache, or compute it via
 /// `compute` and store it.
 ///
 /// Lookup order: in-process moka → Redis (shared across replicas) → compute.
 /// A Redis hit also warms the in-process cache, so subsequent requests are
-/// zero-DB and zero-Redis.
+/// zero-DB and zero-Redis. Concurrent misses on one key are coalesced into a
+/// single compute (single-flight): waiters re-check both cache levels after
+/// the winner finishes and never poll their own `compute`.
 pub async fn get_result_cached(
     db: &DatabaseConnectionMap,
     key: String,
     compute: impl std::future::Future<Output = anyhow::Result<Vec<ResultEntry>>>,
 ) -> anyhow::Result<Vec<ResultEntry>> {
+    if let Some(cached) = RESULT_CACHE.get(&key).await {
+        return Ok(cached);
+    }
+    // 同一 key 的并发冷未命中在此串行化；拿到锁后胜者可能已经回填了
+    // moka / Redis，所以先复查两级缓存再决定是否真的计算。
+    let lock = compute_lock(&key);
+    let _guard = lock.lock().await;
     if let Some(cached) = RESULT_CACHE.get(&key).await {
         return Ok(cached);
     }
