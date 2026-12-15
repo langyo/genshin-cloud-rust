@@ -129,6 +129,7 @@ pub struct MarkerLinkVO {
     /// 更新人
     pub updater_id: Option<i64>,
     /// 更新时间（毫秒时间戳）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 组 ID
     pub group_id: Option<String>,

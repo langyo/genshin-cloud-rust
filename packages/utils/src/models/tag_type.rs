@@ -79,7 +79,9 @@ pub struct TagTypeVO {
     /// 乐观锁版本号（前端编辑时随行提交，用于乐观锁校验）
     pub version: i64,
     pub id: i64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,

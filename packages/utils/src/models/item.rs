@@ -219,7 +219,9 @@ pub struct ItemListRequest {
 pub struct ItemVO {
     pub version: i64,
     pub id: i64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
@@ -273,10 +275,12 @@ pub struct ItemAreaPublicVo {
     /// 关联行 ID（`item_area_public.id`；物品 ID 见 `itemId`）
     pub id: i64,
     pub creator_id: Option<i64>,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     /// 更新人（关联行）
     pub updater_id: Option<i64>,
     /// 更新时间（关联行）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 物品 ID
     pub item_id: i64,

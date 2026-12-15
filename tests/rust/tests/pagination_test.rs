@@ -595,9 +595,128 @@ async fn history_list_negative_size_fetches_everything_capped() {
     assert!(sql[1].contains("LIMIT 10000 OFFSET 0"), "{}", sql[1]);
 }
 
-/// 辅助函数的夹紧矩阵（正数上限内 / 超上限 / 负数 / 零 / 巨大 current）在
-/// wrapper 单测已覆盖，这里锁 wire 层组合：`current` 巨大值不 panic、偏移
-/// 按 bigint 夹紧。
+// 辅助函数的夹紧矩阵（正数上限内 / 超上限 / 负数 / 零 / 巨大 current）在
+// wrapper 单测已覆盖，这里锁 wire 层组合：`current` 巨大值不 panic、偏移
+// 按 bigint 夹紧。
+
+// `history` 行夹具：`hiddenFlag` 给定时写进 content（点位 / 物品快照形态），
+// `None` 表示内容不带可见性标记（旧数据 / 其它域）。
+fn history_row(id: i64, hidden_flag: Option<i64>) -> history_model::Model {
+    history_model::Model {
+        version: 1,
+        id,
+        create_time: ts(1),
+        update_time: None,
+        creator_id: Some(7),
+        updater_id: None,
+        del_flag: false,
+        content: match hidden_flag {
+            Some(flag) => json!({"id": id, "hiddenFlag": flag, "title": "regress"}).to_string(),
+            None => json!({"id": id, "title": "regress"}).to_string(),
+        },
+        md5: None,
+        t_id: id,
+        history_type: None,
+        ipv4: None,
+        edit_type: Default::default(),
+    }
+}
+
+/// history 的小结果集（round-8 P3-03）：匹配行不超过 500 时把候选全部取出、
+/// 按可见性过滤后再对可见序列分页——`total` 是**可见**行数（修复前是过滤前的
+/// 匹配数，低权角色看到 total=8 / rows=2），且不发 LIMIT/OFFSET（一次取全）。
+#[tokio::test]
+async fn history_list_small_result_set_reports_the_visible_total() {
+    let payload: HistoryListRequest =
+        serde_json::from_value(json!({"creatorId": 7})).expect("history list request");
+    // 8 行匹配：6 行 hiddenFlag=1（MAP_USER 不可见）、2 行可见、0 行无标记。
+    let rows: Vec<history_model::Model> = (1..=8)
+        .map(|id| {
+            let flag = match id {
+                3 | 6 => None,
+                _ => Some(1),
+            };
+            history_row(id, flag)
+        })
+        .collect();
+    let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+        .append_query_results([[count_row(8)]])
+        .append_query_results([rows])
+        .append_query_results([Vec::<sys_user::Model>::new()]);
+    let db = db_map(mock);
+    let resp = history::do_get_list(&db, auth(7, SystemUserRole::MapUser), payload)
+        .await
+        .expect("history list");
+    let w = serde_json::to_value(&resp).expect("serialize envelope");
+    assert_eq!(w["data"]["total"], 2, "total counts visible rows only");
+    assert_eq!(
+        w["data"]["record"].as_array().map(|r| r.len()),
+        Some(2),
+        "the page carries the visible rows"
+    );
+    let sql = sql_log(db);
+    assert!(
+        !sql[1].contains("LIMIT") && !sql[1].contains("OFFSET"),
+        "small result sets are fetched whole: {}",
+        sql[1]
+    );
+}
+
+/// 小结果集的分页落在**可见序列**上：第 2 页（size=2）取到可见行 3、4，不与
+/// 第 1 页重复、不漏行；`current` 超出可见页数时是空页但 total 仍是可见数。
+#[tokio::test]
+async fn history_list_small_result_set_pages_the_visible_sequence() {
+    // 9 行匹配，奇数 id 可见（hiddenFlag=0）、偶数 id 隐藏（hiddenFlag=1）。
+    let rows: Vec<history_model::Model> = (1..=9)
+        .map(|id| history_row(id, Some((id + 1) % 2)))
+        .collect();
+    let run = |current: i64| {
+        let rows = rows.clone();
+        let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
+            .append_query_results([[count_row(9)]])
+            .append_query_results([rows])
+            .append_query_results([Vec::<sys_user::Model>::new()]);
+        let payload: HistoryListRequest =
+            serde_json::from_value(json!({"current": current, "size": 2})).expect("request");
+        async move {
+            let resp =
+                history::do_get_list(&db_map(mock), auth(7, SystemUserRole::MapUser), payload)
+                    .await
+                    .expect("history list");
+            serde_json::to_value(&resp).expect("serialize envelope")
+        }
+    };
+    let ids = |w: &serde_json::Value| -> Vec<i64> {
+        w["data"]["record"]
+            .as_array()
+            .map(|r| {
+                r.iter()
+                    .map(|it| it["id"].as_i64().expect("row id"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let page1 = run(1).await;
+    assert_eq!(page1["data"]["total"], 5);
+    assert_eq!(ids(&page1), vec![1, 3], "page 1 = visible rows 1..=2");
+    let page2 = run(2).await;
+    assert_eq!(page2["data"]["total"], 5);
+    assert_eq!(
+        ids(&page2),
+        vec![5, 7],
+        "page 2 = visible rows 3..=4, no overlap"
+    );
+    let page3 = run(3).await;
+    assert_eq!(ids(&page3), vec![9]);
+    let page4 = run(4).await;
+    assert_eq!(
+        ids(&page4),
+        Vec::<i64>::new(),
+        "past the end is an empty page"
+    );
+    assert_eq!(page4["data"]["total"], 5);
+}
+
 #[test]
 fn resolve_matrix_covers_the_guard_rules() {
     let cases = [

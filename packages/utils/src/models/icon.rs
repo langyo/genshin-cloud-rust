@@ -71,8 +71,10 @@ pub struct IconVO {
     /// 乐观锁版本号（前端编辑时随行提交，用于乐观锁校验）
     pub version: i64,
     pub creator_id: Option<i64>,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     pub updater_id: Option<i64>,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 图标标签（Java `IconVo.tag`；旧 Rust 实现误用 `name`，最新前端
     /// 与 Java 均为 `tag`）

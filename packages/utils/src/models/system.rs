@@ -55,6 +55,7 @@ pub struct SysUserListVo {
     /// 更新人
     pub updater_id: Option<i64>,
     /// 更新时间（毫秒时间戳，Java `Timestamp` 的 `NUMBER_INT` 形态）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
 }
 
@@ -123,6 +124,7 @@ pub struct SysUserVO {
 #[serde(rename_all = "camelCase")]
 pub struct SysArchiveVo {
     /// 存档时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub time: f64,
     /// 存档（存档 JSON 文本）
     pub archive: String,
@@ -143,8 +145,10 @@ pub struct SysArchiveSlotVo {
     /// 槽位顺序
     pub slot_index: i32,
     /// 创建时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     /// 更新时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 存档列表
     pub archive: Vec<SysArchiveVo>,
@@ -157,6 +161,7 @@ pub struct ArchiveSlotVo {
     /// 槽位顺序
     pub slot_index: i32,
     /// 存档时间（毫秒时间戳）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub time: f64,
     /// 存档（存档 JSON 文本）
     pub archive: String,
@@ -228,10 +233,12 @@ pub struct SysUserDeviceVo {
     /// 创建人
     pub creator_id: Option<i64>,
     /// 创建时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     /// 更新人
     pub updater_id: Option<i64>,
     /// 更新时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 用户 ID
     pub user_id: Option<i64>,
@@ -244,6 +251,7 @@ pub struct SysUserDeviceVo {
     /// 设备状态
     pub status: i32,
     /// 上次登录时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub last_login_time: Option<f64>,
 }
 
@@ -271,10 +279,12 @@ pub struct SysActionLogVo {
     /// 创建人
     pub creator_id: Option<i64>,
     /// 创建时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     /// 更新人
     pub updater_id: Option<i64>,
     /// 更新时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 用户 ID
     pub user_id: Option<i64>,
@@ -299,10 +309,12 @@ pub struct SysUserInvitationVo {
     /// ID
     pub id: i64,
     /// 创建时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
     /// 更新人 ID
     pub updater_id: Option<i64>,
     /// 更新时间
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 创建人 ID
     pub creator_id: Option<i64>,

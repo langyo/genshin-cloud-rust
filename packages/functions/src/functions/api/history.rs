@@ -82,6 +82,12 @@ fn history_content_visible(content: &str, allowed: &[i32]) -> bool {
     }
 }
 
+/// 可见性过滤在内存里做时「整集取出再分页」的行数上限（round-8 P3-03）。
+/// 结果集不超过它时 `total` 与页内容完全一致；超过则退回按未过滤偏移取页、
+/// `total` 保持 Java 口径。500 行 × content 均值 0.4KB（极值 10KB）约 0.2～5MB，
+/// 是每次请求可接受的一次性开销。
+const HISTORY_SMALL_RESULT_CAP: u64 = 500;
+
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -140,22 +146,49 @@ pub async fn do_get_list(
         }
     }
 
-    // 统计总数
-    let total = query.clone().count(&db.pg_conn).await?;
+    // 统计匹配行数（Java 口径：可见性过滤之前）
+    let matched = query.clone().count(&db.pg_conn).await?;
+
+    // 可见性：历史快照按内容里的 hiddenFlag 过滤，禁止隐藏/测试服点位/物品的
+    // 历史快照通过 history 端点泄漏给低权限角色（Java 无此过滤，Rust 加固）。
+    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
 
     // 分页（Java HistorySearchDto 继承 PageSearchDto：current=0、size=10）：
     // 未传分页参数即取第 1 页 10 条 —— 同时避免无参请求把 40 万行以上的
     // history 表整表读出。MyBatis-Plus 对 `size<0` 不拼 LIMIT（全量且跳过
     // count），Rust 用 MAX_PAGE_SIZE 防护上限封顶（登记偏离）。
-    let mut select = query;
+    //
+    // `total` 与页内容的一致性（round-8 P3-03）：过滤只能在内存里做——SQL 侧对
+    // content 逐行解析 JSON 再计数的实测代价是普通 count 的 80 倍（46 万行：
+    // 18ms → 1.6s），不能进 count。结果集不超过 [`HISTORY_SMALL_RESULT_CAP`] 时
+    // 把候选全部取出、过滤后对**可见序列**分页：total 精确、页满、跨页不重不漏；
+    // 更大的结果集退回「按未过滤偏移取一页、页内过滤」，total 保持 Java 口径
+    //（含被滤除行，页可能短于 size、末页可能为空）——登记偏离。
     let win = payload.page.resolve();
-    select = select.limit(win.limit).offset(win.offset);
-
-    let mut items = select.all(&db.pg_conn).await?;
-    // 可见性：当前页再按内容里的 hiddenFlag 过滤一次，禁止隐藏/测试服点位/物品
-    // 的历史快照通过 history 端点泄漏给低权限角色。
-    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
-    items.retain(|it| history_content_visible(&it.content, &allowed));
+    let (items, total): (Vec<history_model::Model>, u64) = if matched <= HISTORY_SMALL_RESULT_CAP {
+        let rows = query.clone().all(&db.pg_conn).await?;
+        let mut visible: Vec<history_model::Model> = rows
+            .into_iter()
+            .filter(|it| history_content_visible(&it.content, &allowed))
+            .collect();
+        let total = visible.len() as u64;
+        let start = usize::try_from(win.offset).unwrap_or(usize::MAX);
+        if start < visible.len() {
+            visible.drain(..start);
+        } else {
+            visible.clear();
+        }
+        visible.truncate(usize::try_from(win.limit).unwrap_or(usize::MAX));
+        (visible, total)
+    } else {
+        let mut items = query
+            .limit(win.limit)
+            .offset(win.offset)
+            .all(&db.pg_conn)
+            .await?;
+        items.retain(|it| history_content_visible(&it.content, &allowed));
+        (items, matched)
+    };
     // Java HistoryController：对当前页记录各调一次 appendUser（creatorId、
     // updaterId）—— users 同时覆盖创建者与最后编辑者。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);

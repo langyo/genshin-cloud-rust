@@ -39,6 +39,11 @@
 //! `scripts/init_db.py` wraps this for the e2e/dev workflow (透传本 bin 的
 //! 全部参数，含 `--check`).
 
+// 本文件同时被 `lib.rs` 以 `bin_init_db` 模块引入（迁移链测试与 `--check`
+// 共用同一份漂移比对）。经库路径编译时 `main` / 播种入口没有调用方，因此
+// 对它们单独放行 `dead_code`，而不是把 CLI 逻辑拆成两个文件。
+#![allow(dead_code)]
+
 use anyhow::{Context, Result, bail};
 
 use sea_orm::{
@@ -76,6 +81,26 @@ macro_rules! check_drift {
     }};
 }
 
+/// `--check` 的逐表比对：由 [`check_drift`] 展开，包一层供 [`check`] 调用
+///（本文件同时是 `_router` 的 `bin_init_db` 库模块，见 `lib.rs`）。
+pub async fn drift_report(
+    db: &sea_orm::DatabaseConnection,
+    schema: &str,
+) -> Result<Vec<TableDrift>> {
+    Ok(_migration::for_each_entity!(check_drift, db, schema))
+}
+
+/// `--check` 的完整判定：逐表列集合比对 + 约束 / 唯一索引 / 缺省值 / schema
+/// 索引 / varchar 长度。返回 `true` 表示存在漂移（调用方以退出码 1 阻断）。
+/// 迁移链测试复用同一实现（round-8 P3-10）：**链跑出来的 schema 必须通过
+/// 生产漂移检测**，而不是只通过一份测试自带的宽松断言。
+pub async fn check(db: &sea_orm::DatabaseConnection, schema: &str) -> Result<bool> {
+    let report = drift_report(db, schema).await?;
+    let has_missing = print_drift_report(&report);
+    let has_constraint_drift = check_schema_constraints(db, schema).await?;
+    Ok(has_missing || has_constraint_drift)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // CLI：无参数 = 现有行为（迁移 + 播种 dev admin）；--check = 漂移检测
@@ -103,10 +128,8 @@ async fn main() -> Result<()> {
     if check_mode {
         // 检测模式不播种 dev admin：检测是对目标库结构的只读判定，不应写
         // 业务数据；播种只在普通模式分支执行。
-        let report = _migration::for_each_entity!(check_drift, &db, schema.as_str());
-        let has_missing = print_drift_report(&report);
-        let has_constraint_drift = check_schema_constraints(&db, &schema).await?;
-        if has_missing || has_constraint_drift {
+        let has_drift = check(&db, &schema).await?;
+        if has_drift {
             // 漂移是「检测结果」而非异常链：完整报告已打印到 stdout，再走
             // anyhow 只会把摘要重复打印一遍——直接以退出码表达部署阻断。
             std::process::exit(1);
@@ -337,25 +360,18 @@ async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str
 
 /// 单表的漂移比对结果。missing/extra 由两侧 BTreeSet 差集算出，天然有序：
 /// 同样的漂移两次运行输出完全一致，便于 CI 日志对比与回归追踪。
-struct TableDrift {
-    /// 实体路径文本（诊断定位用，如 `_database::models::marker::marker::Entity`）
-    entity: String,
-    /// 表名（与实体 `table_name` 同源）
-    table: String,
-    /// 实体声明、库中缺失 —— 硬失败面：sea-orm 的 SELECT 用实体列清单生成，
-    /// 缺列直接 SQL 报错，正是运行期 500 的来源
-    missing: Vec<String>,
-    /// 库中存在、实体未声明 —— 仅警告：SELECT 列清单来自实体，多余库列
-    /// 不破坏读取，只提示历史上发生过实体瘦身/手工改库
-    extra: Vec<String>,
-}
+///
+/// 供迁移链测试（`tests/rust/tests/migration_chain_test.rs`）复用：它对
+/// 临时 schema 跑完整条迁移链后，用同一套比对断言「链的结果与实体定义一致」
+///（round-8 P3-10）。
+use _utils::db_operations::TableDrift;
 
 /// 实体侧「表名 + 声明的全部列名」。列名取 sea-orm 为 `Column` 枚举生成的
 /// `IdenStatic::as_str`（变体名 → snake_case 的真实 DB 列名，支持
 /// `column_name` 属性覆盖）——与 `create_table_from_entity` 生成 DDL 用的是
 /// 同一个标识符来源，实体侧不可能出现「DDL 里没有的列」，比对基准因此与
-/// 建表路径严格同源。
-fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
+/// 建表路径严格同源。迁移链测试与 `--check` 共用这一份实现（round-8 P3-10）。
+pub fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
     (
         entity.table_name().to_owned(),
         E::Column::iter().map(|c| c.as_str().to_owned()).collect(),
@@ -366,7 +382,7 @@ fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
 /// 参数，杜绝任何 SQL 拼接面。schema 名来自 `default_schema()`（已有 bare
 /// identifier 校验回退），表名即 `entity_columns` 的返回值——两侧比对的是
 /// 同一张表的同一套命名，不存在「实体叫 A、库里查 B」的错位。
-async fn db_columns(
+pub async fn db_columns(
     db: &sea_orm::DatabaseConnection,
     schema: &str,
     table: &str,
@@ -389,7 +405,7 @@ async fn db_columns(
 }
 
 /// 比对单个实体与库结构，产出该表的漂移结果。
-async fn check_entity_drift<E: EntityTrait>(
+pub async fn check_entity_drift<E: EntityTrait>(
     db: &sea_orm::DatabaseConnection,
     schema: &str,
     entity_label: String,

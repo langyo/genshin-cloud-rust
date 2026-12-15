@@ -281,9 +281,20 @@ pub struct ResultEntry {
 /// full `find_safety().all()` scan (100k+ markers) before the per-page cache
 /// could be consulted. With it, a warm hit performs **zero** database
 /// queries.
+///
+/// Capacity is sized to the real key inventory (round-8 P2-05): 4 fixed keys
+/// (`icon:result`, `item:result`, `tag:result`, `marker:result`) plus, per
+/// visibility flag set (3 sets: admin/beta, manager/punctuate, user/visitor), one
+/// key each for `marker:diff_snapshot:{flags}` and `marker:list_markers:{flags}`
+/// and two linkage views — 16 keys in all. The capacity is derived from that
+/// inventory (4× headroom), so it can never thrash; [`RESULT_KEY_INVENTORY`]
+/// locks the count in a test.
+const RESULT_KEY_INVENTORY: u64 = 4 + 3 * (2 + 2);
+const RESULT_CACHE_CAPACITY: u64 = RESULT_KEY_INVENTORY * 4;
+
 static RESULT_CACHE: Lazy<moka::future::Cache<String, Vec<ResultEntry>>> = Lazy::new(|| {
     moka::future::Cache::builder()
-        .max_capacity(64)
+        .max_capacity(RESULT_CACHE_CAPACITY)
         .time_to_live(Duration::from_secs(3600))
         .build()
 });
@@ -351,6 +362,18 @@ pub async fn get_result_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cache must hold every real key at once (round-8 P2-05): a capacity below
+    /// the inventory would evict live entries on every miss and recompute the full
+    /// page sets. Bump the inventory constant when a key family is added.
+    #[test]
+    fn result_cache_capacity_covers_the_key_inventory() {
+        assert_eq!(RESULT_KEY_INVENTORY, 16);
+        // 常量关系在编译期成立即通过（clippy 要求常量断言写成 const 块）。
+        const {
+            assert!(RESULT_KEY_INVENTORY * 2 <= RESULT_CACHE_CAPACITY);
+        }
+    }
 
     fn sample_entry() -> ResultEntry {
         ResultEntry {

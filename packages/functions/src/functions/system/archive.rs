@@ -27,6 +27,22 @@ use _utils::{
 /// 每槽位历史条数上限（Java `saveArchive`：槽位已满时挤掉最旧一次备份）
 const MAX_HISTORY_PER_SLOT: usize = 5;
 
+/// 单条存档的体积上限（字节，round-8 P3-08）。此前只受全局 16 MiB 请求体限制：
+/// 5 槽 × 5 条历史 × 16 MiB ≈ 400 MiB/用户，且每次保存都整列读写。1 MiB 是
+/// 线上最大单条存档（约 3 KB）的三百余倍，正常存档远不会碰到；超过按业务
+/// 错误拒绝（Java 无此上限——登记偏离）。
+pub const MAX_ARCHIVE_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// 校验单条存档体积（纯函数便于单测）。
+fn check_archive_size(archive: &str) -> Result<()> {
+    if archive.len() > MAX_ARCHIVE_ENTRY_BYTES {
+        return Err(
+            DomainError::Business("存档内容超过大小上限（1 MiB），请精简后再试".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// 存档历史条目（`data` 数组元素），最新在前。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArchiveEntry {
@@ -237,6 +253,7 @@ pub async fn do_save(
         i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let db = &db.pg_conn;
     let archive = extract_archive(&body);
+    check_archive_size(&archive)?;
     let now = Utc::now().naive_utc();
     // time 字段使用毫秒级数字时间戳（服务端时间，不信任客户端传入）
     let entry = ArchiveEntry {
@@ -378,4 +395,24 @@ pub async fn do_delete_slot(
         .exec(db)
         .await?;
     Ok(CommonResponse::new(Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 单条存档体积上限（round-8 P3-08）：恰好等于上限通过，超出 1 字节即业务错误。
+    #[test]
+    fn archive_entry_size_cap_accepts_the_boundary_and_rejects_one_byte_more() {
+        let at_cap = "x".repeat(MAX_ARCHIVE_ENTRY_BYTES);
+        assert!(check_archive_size(&at_cap).is_ok());
+        let over = "x".repeat(MAX_ARCHIVE_ENTRY_BYTES + 1);
+        let err = check_archive_size(&over).expect_err("one byte over the cap is rejected");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<DomainError>().is_some()),
+            "the rejection is a domain (business) error: {err:#}"
+        );
+        assert!(check_archive_size("").is_ok());
+    }
 }

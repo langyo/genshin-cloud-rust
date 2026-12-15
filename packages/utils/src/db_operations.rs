@@ -1,3 +1,20 @@
+/// 单表的漂移比对结果（round-8 P3-10）。missing/extra 由两侧列名集合差集算出，
+/// 天然有序：同样的漂移两次运行输出完全一致，便于 CI 日志对比与回归追踪。
+///
+/// 定义放在这里而不是 `init_db`：迁移链测试（`tests/rust/tests/
+/// migration_chain_test.rs`）与 `init_db --check` 必须用**同一套**比对，否则
+/// 「链的结果」与「漂移检测的判定」会各说各话。
+pub struct TableDrift {
+    /// 实体路径文本（诊断定位用，如 `_database::models::marker::marker::Entity`）
+    pub entity: String,
+    /// 表名（与实体 `table_name` 同源）
+    pub table: String,
+    /// 实体声明、库中缺失（硬失败面：SELECT 列清单缺列 → 运行期 500）
+    pub missing: Vec<String>,
+    /// 库中存在、实体未声明（仅警告：SELECT 用实体列清单，多余库列不影响读取）
+    pub extra: Vec<String>,
+}
+
 pub trait SafeEntityTrait: ::sea_orm::EntityTrait {
     type ActiveModel: ::sea_orm::ActiveModelTrait + Send + Sync;
 

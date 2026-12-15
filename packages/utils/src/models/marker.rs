@@ -115,6 +115,36 @@ pub mod jackson {
         parsed.map_err(serde::de::Error::custom)
     }
 
+    /// 毫秒时间戳以**整数**出线（round-8 P3-02）。Java 侧 `createTime` 等是
+    /// `Timestamp`，经 fastjson2 写成毫秒 `Long`：`1686500671185`；同一数值在
+    /// 这里是 `f64`，serde_json 默认写成 `1686500671185.0`。整数值（且在 i64
+    /// 范围内）按 i64 序列化；带小数、非有限或越界的值保持浮点形态。
+    pub fn serialize_ms<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if value.is_finite()
+            && value.fract() == 0.0
+            && *value >= i64::MIN as f64
+            && *value < i64::MAX as f64
+        {
+            serializer.serialize_i64(*value as i64)
+        } else {
+            serializer.serialize_f64(*value)
+        }
+    }
+
+    /// [`serialize_ms`] 的 `Option<f64>` 形态：`None` → `null`。
+    pub fn serialize_optional_ms<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match value {
+            Some(ms) => serialize_ms(ms, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
     /// 显式 `null` 等价于字段缺省：`T` 取 `Default`（需搭配
     /// `#[serde(default)]`，使缺省走同一条默认值路径）。
     ///
@@ -271,7 +301,9 @@ pub struct MarkerItemLinkVo {
 pub struct MarkerVO {
     pub version: i64,
     pub id: i64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
@@ -966,5 +998,53 @@ mod tests {
             req.tweaks[0].marker_tweak_config_type,
             MarkerTweakConfigTypeEnum::RemoveItem
         );
+    }
+
+    /// 整数毫秒以整数出线（Java `Timestamp` → 毫秒 `Long`），非时间的 f64
+    /// 保持 serde_json 默认的浮点写法；`None` → `null`（round-8 P3-02）。
+    #[derive(Serialize, PartialEq, Debug)]
+    #[serde(rename_all = "camelCase")]
+    struct MsProbe {
+        #[serde(serialize_with = "jackson::serialize_ms")]
+        create_time: f64,
+        #[serde(serialize_with = "jackson::serialize_optional_ms")]
+        update_time: Option<f64>,
+        score: f64,
+    }
+
+    #[test]
+    fn integral_milliseconds_serialize_as_integers() {
+        let probe = MsProbe {
+            create_time: 1_686_500_671_185.0,
+            update_time: Some(1_686_500_671_186.0),
+            score: 97.5,
+        };
+        assert_eq!(
+            serde_json::to_string(&probe).expect("serialize"),
+            "{\"createTime\":1686500671185,\"updateTime\":1686500671186,\"score\":97.5}"
+        );
+        let probe = MsProbe {
+            create_time: 0.0,
+            update_time: None,
+            score: 2.0,
+        };
+        assert_eq!(
+            serde_json::to_string(&probe).expect("serialize"),
+            "{\"createTime\":0,\"updateTime\":null,\"score\":2.0}"
+        );
+    }
+
+    /// 带小数 / 越界的值不伪装成整数：与 serde_json 对 `f64` 的默认写法逐字相同。
+    #[test]
+    fn non_integral_or_out_of_range_values_keep_the_float_shape() {
+        #[derive(Serialize)]
+        struct Serialized(#[serde(serialize_with = "jackson::serialize_ms")] f64);
+        for value in [1.5, -0.25, 9.3e18] {
+            assert_eq!(
+                serde_json::to_string(&Serialized(value)).expect("serialize"),
+                serde_json::to_string(&value).expect("serialize"),
+                "value {value} must keep serde_json's float shape"
+            );
+        }
     }
 }

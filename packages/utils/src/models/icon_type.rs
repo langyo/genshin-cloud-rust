@@ -42,7 +42,9 @@ pub struct IconTypeUpdateRequest {
 pub struct IconTypeVO {
     pub version: i64,
     pub id: i64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub create_time: f64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
