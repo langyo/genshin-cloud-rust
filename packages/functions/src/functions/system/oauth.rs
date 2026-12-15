@@ -733,7 +733,14 @@ fn reserve_counter_local(key: &str, window_secs: u64) -> u32 {
     let now = chrono::Utc::now().timestamp();
     let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     sweep_stale_login_failures(&mut map, now);
-    let entry = map.entry(key.to_string()).or_insert((0, now));
+    // 条目数到顶时淘汰窗口起点最早的条目（round-8 P3-05，理由见
+    // `rate_limit::bounded_entry`）。
+    let entry = super::rate_limit::bounded_entry(
+        &mut map,
+        key,
+        super::rate_limit::LOCAL_BUCKETS_CAP,
+        (0, now),
+    );
     if now.saturating_sub(entry.1) >= window_secs as i64 {
         *entry = (0, now);
     }

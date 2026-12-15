@@ -78,8 +78,10 @@ pub struct TagVO {
     /// 标签 ID
     pub id: i64,
     /// 创建时间（毫秒时间戳）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub create_time: Option<f64>,
     /// 更新时间（毫秒时间戳）
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     /// 创建人
     pub creator_id: Option<i64>,

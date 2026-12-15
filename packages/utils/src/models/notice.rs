@@ -125,7 +125,9 @@ pub struct NoticeVO {
     pub id: i64,
     /// Java `NoticeSearchDto → NoticeVo` 经 `NoticeDto` 拷贝，而 DTO 没有
     /// createTime 字段，列表里该字段恒为 null（键存在，值 null）。
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub create_time: Option<f64>,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub update_time: Option<f64>,
     pub creator_id: Option<i64>,
     pub updater_id: Option<i64>,
@@ -134,7 +136,9 @@ pub struct NoticeVO {
     #[serde(rename = "channel")]
     pub channels: Vec<NoticeChannel>,
     pub sort_index: i64,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub valid_time_start: Option<f64>,
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_optional_ms")]
     pub valid_time_end: Option<f64>,
 }
 

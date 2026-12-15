@@ -89,6 +89,10 @@ server {
 ## 四、健康检查
 
 - 容器 healthcheck：`GET /.well-known/jwks.json` 返回 200 即健康
+- `GET /metrics`（Prometheus 文本）只接受**部署网络来源**：回环、RFC 1918 私网、
+  `100.64/10` 与链路本地。公网请求得到裸 404（与 nginx 拦截同形）；开了
+  `TRUST_PROXY_HEADERS=true` 时以代理头里的真实客户端地址判定，因此公网抓取需要
+  在反代里放行内网爬虫或直接在内网抓。
 - 手动验证：
 
   ```bash

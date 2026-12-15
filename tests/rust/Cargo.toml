@@ -9,6 +9,9 @@ rust-version.workspace = true
 
 _database = { path = "../../packages/database" }
 _functions = { path = "../../packages/functions" }
+# Migration chain test (round-8 P3-10) drives the real `Migrator`; the router
+# binary depends on it through the same path.
+_migration = { path = "../../packages/migration" }
 _router = { path = "../../packages/router" }
 # Workspace crates under test
 _utils = { path = "../../packages/utils" }

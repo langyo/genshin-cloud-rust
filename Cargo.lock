@@ -2108,6 +2108,7 @@ version = "0.6.6"
 dependencies = [
  "_database",
  "_functions",
+ "_migration",
  "_router",
  "_utils",
  "anyhow",
