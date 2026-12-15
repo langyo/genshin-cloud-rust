@@ -627,6 +627,25 @@ const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 static LOGIN_FAILURES: Lazy<std::sync::Mutex<std::collections::HashMap<String, (u32, i64)>>> =
     Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// 未知用户名的时序填充哈希（round-8 P3-06）：与真实用户同一 cost（12），
+/// 首次使用时在 blocking pool 生成一次后复用。明文是固定占位串，不对应
+/// 任何账号，也不进任何存储。
+static DUMMY_PASSWORD_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+/// 取时序填充哈希（见 [`DUMMY_PASSWORD_HASH`]）。
+async fn dummy_password_hash() -> String {
+    DUMMY_PASSWORD_HASH
+        .get_or_init(|| async {
+            _utils::bcrypt::generate_storage_password_async(
+                "genshin-cloud-unknown-user-timing".into(),
+            )
+            .await
+            .expect("hash the timing filler")
+        })
+        .await
+        .clone()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CounterSource {
     Redis,
@@ -913,6 +932,11 @@ pub async fn oauth_password_login(
         .await
         .map_err(internal_error)?;
     let Some(item) = item else {
+        // 时序对齐（round-8 P3-06）：真实用户在下方要跑一次 bcrypt-12（约
+        // 250ms CPU），未知用户若直接返回，「用户不存在」与「密码错误」在响应
+        // 时间上可区分，用户名可被枚举。这里对一个固定的哑哈希做一次等价
+        // 验证抹平差异；哈希首次使用时生成一次（同 cost），之后复用。
+        let _ = verify_password_async(password_raw, dummy_password_hash().await).await;
         // 与“密码错误”返回同一文案；额度已占用，不退还。
         // 用户不存在同样写失败审计日志（user_id 未知，记 None）
         let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
@@ -927,7 +951,9 @@ pub async fn oauth_password_login(
             refund_login_attempt(db, ip, counter_source).await;
             // 登录成功：is_error = !isDeviceAccessible（Java
             // AuthorizationServerConfiguration.java:84），accessPaths 填逐策略结果。
-            record_login_log(
+            // 审计落库失败不得让已签发令牌的登录翻成 500（round-8 P3-07）：
+            // 令牌已发放、登录已经成功，这里只记错误日志。
+            if let Err(error) = record_login_log(
                 db,
                 Some(user_id),
                 ip,
@@ -935,12 +961,22 @@ pub async fn oauth_password_login(
                 !outcome.device_accessible,
                 &outcome.access_paths,
             )
-            .await?;
+            .await
+            {
+                tracing::error!(
+                    "login audit log failed (token already issued, login kept): {error:#}"
+                );
+            }
         },
         Err(_) => {
             // 密码错误 / 内部故障：额度已占用；Rust 审计加固（Java 不落日志），
-            // 恒 is_error = true、accessPaths = []。
-            record_login_log(db, Some(user_id), ip, &user_agent, true, &[]).await?;
+            // 恒 is_error = true、accessPaths = []。审计故障同样不传播：登录
+            // 失败的响应形态（业务错误）优先于审计故障（round-8 P3-07）。
+            if let Err(error) =
+                record_login_log(db, Some(user_id), ip, &user_agent, true, &[]).await
+            {
+                tracing::error!("login audit log failed (login refused): {error:#}");
+            }
         },
     }
 

@@ -2,8 +2,11 @@
 # 的默认值；socketioxide）：上下文端点探测（非升级请求与轮询握手均返回 Java
 # 网关 400）、与裸 WS 端点的共存、握手鉴权矩阵、`message` 事件信封
 # （MarkerAdded / MarkerBinaryPurged）、`rttcheck` 回环。
-# 依赖 `python-socketio` + `aiohttp`（AsyncClient 的 websocket 传输走 aiohttp）；
-# 未安装时自跳过。
+# 握手鉴权矩阵按 round-8 P1-01 的新契约断言：未认证的 engine.io 升级在 `/ws`
+# 上下文层就被拒绝（无 token → 401、userId 冒用 → 403），**不产生 101**——旧形态
+# 是先升级再由命名空间回调断开，每个未认证连接都占一个文件描述符。
+# 依赖 `python-socketio` + `aiohttp`（AsyncClient 的 websocket 传输走 aiohttp）与
+# `websockets`（裸握手负向探测）；未安装时自跳过。
 """Socket.IO compatibility regression (context endpoint, handshake auth, message envelope, rttcheck)."""
 import pathlib
 import sys
@@ -21,11 +24,11 @@ if not auth_ready():
 try:
     import socketio  # noqa: F401
     import aiohttp  # noqa: F401
+    import websockets  # noqa: F401
 except ImportError as e:
-    print(f"skipped: python 包 {e.name} 未安装（pip install \"python-socketio>=5\" aiohttp）")
+    print(f"skipped: python 包 {e.name} 未安装（pip install \"python-socketio>=5\" aiohttp \"websockets>=14\"）")
     sys.exit(0)
 
-import engineio
 from common import BASE, UA, login, call, check, open_local, section, summary
 
 admin, resp_admin = login("regress_admin")
@@ -38,11 +41,14 @@ import socketio as _sio
 # Java 的 Socket.IO 上下文路径（`socketio.context: /ws`），也是 Rust 侧
 # `WS_SOCKETIO_PATH` 的默认值；管理端 `VITE_WS_BASE` 以 `/ws` 结尾。
 SOCKETIO_PATH = "/ws"
+WS = BASE.replace("http", "ws")
 
-# python-engineio >= 4.7 把断开原因作为最后一个参数传给 disconnect 处理器；
-# 更旧的版本不传，此时退回「已到达 + 收到 disconnect + 不再 connected」。
-SERVER_DISCONNECT = getattr(getattr(getattr(engineio, "Client", None), "reason", None),
-                            "SERVER_DISCONNECT", None)
+
+def _handshake_status(e):
+    """从 websockets 的握手失败异常里取 HTTP 状态码（v14+ 为
+    InvalidStatus.response.status_code，旧版为 InvalidStatus.status_code）。"""
+    r = getattr(e, "response", None)
+    return getattr(r, "status_code", None) or getattr(e, "status_code", None)
 
 
 async def ws_connect(token, uid, transports=("websocket",)):
@@ -81,66 +87,40 @@ async def rttcheck_roundtrip(sio):
     return got
 
 
-async def ws_reject_case(url):
-    """返回 (rejected, detail)：只认「服务端接受握手后主动断开」这一种拒绝形态。"""
-    sio = _sio.AsyncClient(ssl_verify=False)
-    seen = {"sid": None, "reason": None, "error": None}
-
-    def note_transport():
-        # engine.io 握手完成才有 sid；断开后客户端会把它清掉，所以趁握手完成时记下。
-        eio = getattr(sio, "eio", None)
-        sid = getattr(eio, "sid", None)
-        if sid:
-            seen["sid"] = sid
-
-    @sio.on("disconnect")
-    async def on_disconnect(*args):
-        note_transport()
-        # 只记第一个原因：正常流程下客户端只触发一次，若其后连接又被撕断，
-        # 后到的传输层原因不该覆盖服务端那次断开。
-        if seen["reason"] is None:
-            seen["reason"] = args[-1] if args else None
-
+async def ws_reject_case(query):
+    """返回 (status, upgraded, detail)：对 engine.io 升级 URL 发起真实 WebSocket
+    握手，记录服务端以哪个 HTTP 状态码拒绝、升级是否已经发生。"""
+    uri = f"{WS}{SOCKETIO_PATH}/?EIO=4&transport=websocket&{query}"
     try:
-        await sio.connect(url, socketio_path=SOCKETIO_PATH, transports=["websocket"],
-                          headers={"User-Agent": UA})
-        note_transport()
-        await asyncio.sleep(1.0)
+        async with websockets.connect(uri, open_timeout=10,
+                                      additional_headers={"User-Agent": UA}) as ws:
+            # 升级成功 = 升级门没拦住（旧形态：先 101，再由命名空间回调断开）。
+            try:
+                await asyncio.wait_for(ws.recv(), timeout=1.0)
+            except Exception:
+                pass
+            return None, True, "transport upgraded (101)"
     except Exception as e:
-        # connect() 抛错不等于被拒（服务不可达、传输错误、依赖缺失都会走到这里）。
-        seen["error"] = repr(e)[:160]
-    finally:
-        try:
-            await sio.disconnect()
-        except Exception:
-            pass
-
-    reached = seen["sid"] is not None
-    if SERVER_DISCONNECT:
-        server_disconnect = seen["reason"] == SERVER_DISCONNECT
-    else:
-        server_disconnect = seen["reason"] is not None
-    rejected = reached and server_disconnect and not sio.connected
-    detail = (f"transport_reached={reached} disconnect_reason={seen['reason']!r} "
-              f"connected={sio.connected} error={seen['error']}")
-    return rejected, detail
+        status = _handshake_status(e)
+        return status, False, f"err={e!r}"[:160]
 
 
 async def ws_reject_cases():
-    """无 token → 服务端断开；userId 冒用 → 服务端断开。
+    """无 token → 401；userId 冒用 → 403；两者都**不产生 101**。
 
-    服务端先完成 engine.io 握手并确认 socket.io CONNECT，随后在应用层鉴权处
-    断开（与 Java 的 connect listener 事后断开同理）。两项信号缺一不可：到达了
-    传输层（拿到 engine.io sid）且断开由服务端发起（reason = server disconnect）。
-    任何「连不上」都不算拒绝——否则服务根本没起来时这两项也会通过。
+    round-8 P1-01 起鉴权在升级之前执行：未认证的 engine.io 升级请求由 `/ws`
+    上下文层以裸状态码拒绝、从不升级。拒绝信号因此是「服务端以 401 / 403 应答
+    WebSocket 握手」——与裸 WS 端点（test_ws_res.py）同一判据；服务没起来时
+    握手拿不到 HTTP 状态码，同样不算通过。
     """
     results = []
-    for label, url in [
-        ("no token", f"{BASE}?userId={ADMIN_ID}"),
-        ("mismatched subject", f"{BASE}?userId=999999&token={punctuate}"),
+    for label, query, expected in [
+        ("no token", f"userId={ADMIN_ID}", 401),
+        ("mismatched subject", f"userId=999999&token={punctuate}", 403),
     ]:
-        rejected, detail = await ws_reject_case(url)
-        results.append((label, rejected, detail))
+        status, upgraded, detail = await ws_reject_case(query)
+        rejected = status == expected and not upgraded
+        results.append((label, rejected, f"status={status} expected={expected} upgraded={upgraded} {detail}"))
     return results
 
 

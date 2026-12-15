@@ -33,21 +33,36 @@
 //!   `WS_AUTH_REQUIRED` 逃生阀 / 主体一致性 / userId 形态校验，规则相同）。
 //!   路径对齐不放宽鉴权：Java 网关匿名可连是有意偏离，这里默认要求
 //!   token，失败一律断开；
+//! - **升级前鉴权**（round-8 P1-01）：两个通道的差别只在鉴权发生的时机——
+//!   裸端点在 axum handler 里先跑 `ws_handshake_key` 再 `on_upgrade`，
+//!   失败返回裸状态码、从不升级；本通道若把鉴权留在命名空间回调里
+//!   （`handle_connect`），升级（101）在鉴权之前就已发生，未认证连接会
+//!   真实占住一个文件描述符——容器默认 soft limit 1024，约 1400 个这样的
+//!   连接就能让进程无法 accept 任何新连接（实测 /health 连续 10s 无响应）。
+//!   因此由本层在分流到 socketioxide **之前**执行 [`gate_upgrade`]：
+//!   先按 IP 限升级速率（[`upgrade_rate_limit`]，默认 120 次/分钟，复用
+//!   `enforce_ip_rate_limit` 的 Redis 计数 + 进程内兜底），再跑同一份
+//!   `ws_handshake_key`；失败返回与裸端点相同的裸状态码（401/403/429），
+//!   不升级、不占 fd。命名空间回调里的鉴权保留作纵深防御（`handle_connect`
+//!   的入参是同一请求，结果必然一致）；
 //! - 事件投递复用 `functions::ws::ws_register` 注册表——广播、定向、上限
 //!   与背压对两种通道**同一份实现**（单用户 8 连接 / 全局 2048 / 128 容量）；
 //! - 心跳：socket.io 协议自带 engine.io 心跳（socketioxide 处理），应用层
-//!   另实现 Java 的 `rttcheck` 回环（带时间戳回显）；
+//!   另实现 Java 的 `rttcheck` 回环（带时间戳回显），**在鉴权通过后才注册**
+//!   （round-8 P2-02）；
 //! - 优雅停机：复用 `functions::ws::shutdown_subscribe`，收到停机即断开。
 //!
 //! 分层位置：本层由组合根（main）包在 `router()` 外侧，engine.io 101 升级应答
-//! 不经过路由内的超时 / CORS / 安全头 / 访问日志层；本层拦截的非升级 400 应答
-//! 显式携带 Spring Security 安全头与禁缓存三件套（由
-//! `crate::framework::gateway_error_response` 构造）。
+//! 不经过路由内的超时 / CORS / 安全头 / 访问日志层；本层拦截的非升级 400 与
+//! 未通过升级门的裸状态码应答，前者显式携带 Spring Security 安全头与禁缓存
+//! 三件套（由 `crate::framework::gateway_error_response` 构造），后者与裸端点
+//! 的鉴权拒绝同形（仅状态行、无 body）。
 
 use std::{
     collections::HashMap,
     convert::Infallible,
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -56,19 +71,46 @@ use std::{
 use anyhow::Result;
 use axum::{
     body::Body,
-    extract::Request,
+    extract::{ConnectInfo, FromRequestParts, Request},
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use socketioxide::{SocketIo, layer::SocketIoLayer, service::SocketIoService};
 use tower::{Layer, Service};
 
+use crate::middlewares::ExtractIP;
 use crate::routes::{SharedDb, ws::ws_handshake_key};
-use _functions::functions::ws;
+use _database::DatabaseConnectionMap;
+use _functions::functions::{system::rate_limit::enforce_ip_rate_limit, ws};
 
 /// 默认上下文路径 = Java 的 `socketio.context`，也是管理端 `VITE_WS_BASE`
 /// 的结尾段。
 const DEFAULT_PATH: &str = "/ws";
+
+/// 升级请求的默认每 IP 速率上限（次/分钟）。engine.io 升级在服务端是一条
+/// 常驻连接 + 一个文件描述符，必须像其它公开端点一样限速；默认值远高于
+/// 正常客户端的重连频率（页面刷新 / 网络抖动），又足以把滥用速率压到
+/// 无法积累出资源耗尽。
+const DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE: u32 = 120;
+
+/// 读取 `WS_UPGRADE_RATE_LIMIT_PER_MINUTE`（非法值回退默认并告警）。
+/// 独立成纯函数便于单测。
+fn upgrade_rate_limit(raw: Option<&str>) -> u32 {
+    const FALLBACK: u32 = DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE;
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return FALLBACK;
+    };
+    match raw.parse::<u32>() {
+        Ok(0) | Err(_) => {
+            log::warn!(
+                "WS_UPGRADE_RATE_LIMIT_PER_MINUTE={raw:?} is not a positive integer, \
+                 falling back to {FALLBACK}"
+            );
+            FALLBACK
+        },
+        Ok(limit) => limit,
+    }
+}
 
 /// 把 `/ws` 上下文层包在 `router` 外侧（Socket.IO 通道 + 与裸端点的分流）。
 ///
@@ -80,10 +122,11 @@ pub(crate) fn mount(router: axum::Router, db: SharedDb) -> Result<axum::Router> 
     // 实际挂在哪。
     log::info!("Socket.IO context path: {path}");
     let (layer, io) = SocketIo::builder().req_path(path.clone()).build_layer();
-    register_namespace(io, db);
+    register_namespace(io, db.clone());
     Ok(router.layer(SocketIoContextLayer {
         socketio: layer,
         path: Arc::from(path),
+        db,
     }))
 }
 
@@ -180,12 +223,15 @@ pub(crate) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 /// `/ws` 上下文仲裁层：包在 [`SocketIoLayer`] 外侧，按 [`target`] 把
-/// engine.io 请求交给 Socket.IO，其余请求交给路由。
+/// engine.io 请求交给 Socket.IO，其余请求交给路由；升级请求先过
+/// [`gate_upgrade`]（round-8 P1-01，理由见模块文档）。
 #[derive(Clone)]
 struct SocketIoContextLayer {
     socketio: SocketIoLayer,
     /// 已解析的上下文路径（与 socketioxide 的 `req_path` 同值）。
     path: Arc<str>,
+    /// 升级门需要的连接句柄（鉴权 + 限流都查 Redis）。
+    db: SharedDb,
 }
 
 impl<S> Layer<S> for SocketIoContextLayer
@@ -198,6 +244,7 @@ where
     fn layer(&self, inner: S) -> Self::Service {
         SocketIoContextService {
             path: self.path.clone(),
+            db: self.db.clone(),
             router: inner.clone(),
             // socketioxide 要求一个内层服务，但分流只把上下文之下的请求交给
             // 它（自身前缀判定恒成立），这个内层永远不会被调用。
@@ -211,6 +258,7 @@ where
 #[derive(Clone)]
 struct SocketIoContextService<S: Clone> {
     path: Arc<str>,
+    db: SharedDb,
     router: S,
     socketio: SocketIoService<S>,
 }
@@ -245,14 +293,74 @@ where
                     ))
                 });
             }
-            // 状态、头与 extensions 原样透传：101 升级响应只需 body 归一为
-            // axum 的 Body（升级由 hyper 依据 101 + Upgrade 头完成）。
-            let fut = self.socketio.call(req);
-            Box::pin(async move { fut.await.map(|res| res.map(Body::new)) })
-        } else {
-            Box::pin(self.router.call(req))
+            // 升级门先于 socketioxide：鉴权与限流任何一项失败都不产生 101，
+            // 请求以裸状态码结束（round-8 P1-01，理由见模块文档）。
+            let db = self.db.clone();
+            let mut socketio = self.socketio.clone();
+            return Box::pin(async move {
+                let req = match gate_upgrade(db.as_ref(), req).await {
+                    Ok(req) => req,
+                    Err(status) => return Ok(bare_status(status)),
+                };
+                // 状态、头与 extensions 原样透传：101 升级响应只需 body 归一为
+                // axum 的 Body（升级由 hyper 依据 101 + Upgrade 头完成）。
+                let fut = socketio.call(req);
+                Ok(fut.await?.map(Body::new))
+            });
         }
+        Box::pin(self.router.call(req))
     }
+}
+
+/// 与裸端点相同的拒绝形态：仅状态行、无 body（裸 WS 的
+/// `Result<Response, StatusCode>` 由 axum 渲染成同样的应答）。
+fn bare_status(status: StatusCode) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    response
+}
+
+/// 升级前置门：先按 IP 限升级速率，再跑与裸端点 / 命名空间回调同一份
+/// `ws_handshake_key` 鉴权。任何一项失败都返回拒绝状态码（调用方以裸状态
+/// 码应答，不升级）；通过则把请求原样交还（提取器只读，parts 装回后与进入
+/// 时等价）。
+async fn gate_upgrade(
+    db: &DatabaseConnectionMap,
+    req: Request<Body>,
+) -> Result<Request<Body>, StatusCode> {
+    // 速率上限读环境变量（默认 120 次/分钟/IP）；限流器自带 Redis 计数与
+    // 进程内兜底，Redis 抖动不会让全站 WS 拒绝服务。
+    let limit = upgrade_rate_limit(
+        std::env::var("WS_UPGRADE_RATE_LIMIT_PER_MINUTE")
+            .ok()
+            .as_deref(),
+    );
+    let (mut parts, body) = req.into_parts();
+    // 客户端地址与路由侧同口径：代理头受 `TRUST_PROXY_HEADERS` 管控（复用
+    // `ExtractIP`，它只读 headers、不看 state），无代理头时回退 socket 对端。
+    let native_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0);
+    let ExtractIP(proxy_ip) = ExtractIP::from_request_parts(&mut parts, &())
+        .await
+        .unwrap_or(ExtractIP(None));
+    if let Some(ip) = proxy_ip.or(native_ip)
+        && enforce_ip_rate_limit(db, "ws_upgrade", ip, limit, 60)
+            .await
+            .is_err()
+    {
+        tracing::warn!("socket.io upgrade rate-limited (ip={})", ip.ip());
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (user_id, token) = handshake_query(&parts.uri);
+    if let Err(status) = ws_handshake_key(db, &parts.headers, token, &user_id).await {
+        tracing::warn!(
+            "socket.io upgrade rejected pre-handshake (user_id={user_id:?}, status={status})"
+        );
+        return Err(status);
+    }
+    Ok(Request::from_parts(parts, body))
 }
 
 /// 在 `SocketIo` 实例上注册 `/` 命名空间的连接处理器。
@@ -266,8 +374,24 @@ fn register_namespace(io: SocketIo, db: SharedDb) {
 /// 连接握手：鉴权（复用裸 WS 的 `ws_handshake_key`，规则完全一致）→
 /// 注册表注册 → 事件转发任务 + `rttcheck` 回环。失败一律断开。
 async fn handle_connect(s: socketioxide::extract::SocketRef, db: SharedDb) {
+    let (user_id, token, headers) = {
+        let parts = s.req_parts();
+        let (user_id, token) = handshake_query(&parts.uri);
+        (user_id, token, parts.headers.clone())
+    };
+
+    // 鉴权规则与裸 WS 完全一致：成功得注册键（= 认证主体），失败即断开。
+    // 升级门（`gate_upgrade`）已在 101 之前用同一入参鉴过一次；这里是纵深
+    // 防御，同时也保证 `rttcheck` 只在鉴权通过后才可调用（round-8 P2-02）。
+    if let Err(status) = ws_handshake_key(db.as_ref(), &headers, token, &user_id).await {
+        tracing::warn!("socket.io handshake rejected (user_id={user_id:?}, status={status})");
+        let _ = s.disconnect();
+        return;
+    }
+
     // rttcheck 回环（Java SocketIOConfiguration 同名事件）：立即回显时间戳，
     // 前端据此计算 RTT。Java 侧带 debounce；回显本身开销极小，这里直接回。
+    // 注册放在鉴权之后：未认证连接在断开前不得消耗任何事件处理。
     s.on(
         "rttcheck",
         |s: socketioxide::extract::SocketRef,
@@ -284,18 +408,6 @@ async fn handle_connect(s: socketioxide::extract::SocketRef, db: SharedDb) {
             );
         },
     );
-    let (user_id, token, headers) = {
-        let parts = s.req_parts();
-        let (user_id, token) = handshake_query(&parts.uri);
-        (user_id, token, parts.headers.clone())
-    };
-
-    // 鉴权规则与裸 WS 完全一致：成功得注册键（= 认证主体），失败即断开。
-    if let Err(status) = ws_handshake_key(db.as_ref(), &headers, token, &user_id).await {
-        tracing::warn!("socket.io handshake rejected (user_id={user_id:?}, status={status})");
-        let _ = s.disconnect();
-        return;
-    }
 
     // 注册进共享注册表：广播 / 定向 / 上限 / 背压与裸 WS 同一份实现。
     let Ok((mut rx, guard)) = ws::ws_register(user_id) else {
@@ -542,5 +654,46 @@ mod tests {
         headers.insert(header::CONNECTION, "upgrade".parse().unwrap());
         headers.insert(header::UPGRADE, "h2c".parse().unwrap());
         assert!(!is_websocket_upgrade(&headers));
+    }
+
+    /// 升级限速读取 `WS_UPGRADE_RATE_LIMIT_PER_MINUTE`：未设置 / 空白 → 默认
+    /// 120；合法正整数原样生效；`0`、负数、非数字回退默认（`0` 等于全面禁用
+    /// 升级，不能被当作合法上限）。
+    #[test]
+    fn upgrade_rate_limit_parses_env_with_safe_fallback() {
+        assert_eq!(
+            upgrade_rate_limit(None),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+        assert_eq!(
+            upgrade_rate_limit(Some("")),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+        assert_eq!(
+            upgrade_rate_limit(Some("  ")),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+        assert_eq!(upgrade_rate_limit(Some("30")), 30);
+        assert_eq!(upgrade_rate_limit(Some(" 600 ")), 600);
+        assert_eq!(
+            upgrade_rate_limit(Some("0")),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+        assert_eq!(
+            upgrade_rate_limit(Some("-1")),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+        assert_eq!(
+            upgrade_rate_limit(Some("abc")),
+            DEFAULT_UPGRADE_RATE_LIMIT_PER_MINUTE
+        );
+    }
+
+    /// 升级门的拒绝形态与裸端点一致：仅状态行、空 body。
+    #[test]
+    fn bare_status_has_empty_body() {
+        let response = bare_status(StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH), None);
     }
 }
