@@ -525,6 +525,34 @@ async fn token_endpoint(
     }
     let param = |name: &str| params.get(name);
 
+    // ②′ 客户端鉴权失败限流（round-7 A-2）：客户端鉴权（尤其对已知
+    // client_id 的 bcrypt 校验）是重 CPU 操作且凭据公开，先原子占位。超限
+    // 按各通道原本的失败形态响应——Basic 通道 302 /login、参数通道 401——
+    // 与坏凭据不可区分，攻击者拿不到限流存在的信号。鉴权成功后全额退还
+    // （仅失败消耗配额）。
+    //
+    // 只有**真正尝试鉴权**的请求计数：不带凭据的请求（无 Authorization、
+    // 或只有 Bearer）在 ③/④ 直接 401、根本不碰 bcrypt，让它们占配额等于
+    // 给攻击者一条零成本打满他人额度的路径（廉价自伤）。
+    let attempts_client_auth =
+        param("client_id").is_some() || matches!(credentials, Credentials::Basic(_));
+    let (_, client_auth_source) = if attempts_client_auth {
+        let (attempts, source) =
+            _functions::functions::system::oauth::reserve_client_auth_attempt(db, ip).await;
+        if attempts > _functions::functions::system::oauth::CLIENT_AUTH_FAIL_LIMIT_PER_MINUTE {
+            if param("client_id").is_some() {
+                return Err(param_channel_rejected(
+                    OauthClientAuthError::InvalidCredentials,
+                    &path,
+                ));
+            }
+            return Ok(login_redirect(host.as_ref()));
+        }
+        (Some(attempts), Some(source))
+    } else {
+        (None, None)
+    };
+
     // ③ 客户端鉴权。请求参数带 `client_id` → 参数通道（优先于 Basic 头，Java 先跑
     // `ClientCredentialsTokenEndpointFilter`；参数鉴权一旦失败即 401，不会回退到
     // Basic）。
@@ -551,6 +579,11 @@ async fn token_endpoint(
             Credentials::Bearer | Credentials::None => return Err(client_auth_required(&path)),
         }
     };
+
+    // 客户端鉴权成功：退还 ②′ 的占位（仅失败消耗配额）。
+    if let Some(source) = client_auth_source {
+        _functions::functions::system::oauth::refund_client_auth_attempt(db, ip, source).await;
+    }
 
     // ④ 方法校验：Java 先在过滤器层完成客户端鉴权，再在 `TokenEndpoint` 拒绝
     // 非允许方法——无凭据的 `DELETE /oauth/token` 因此返回 401 而非 405。

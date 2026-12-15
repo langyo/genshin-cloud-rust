@@ -56,7 +56,7 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
 /// server behind it.
 async fn redis() -> Option<(
     &'static DatabaseConnectionMap,
-    redis::aio::MultiplexedConnection,
+    redis::aio::ConnectionManager,
 )> {
     let map = map().await?;
     let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
@@ -72,15 +72,13 @@ async fn redis() -> Option<(
             return None;
         },
     };
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(c) => c,
-        Err(e) if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+    let mut conn = match client.connection().await {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed")
         },
-        Err(e) => {
-            eprintln!(
-                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
-            );
+        None => {
+            eprintln!("skipped: Redis connection failed; set GCS_TEST_REDIS=1 to require Redis");
             return None;
         },
     };

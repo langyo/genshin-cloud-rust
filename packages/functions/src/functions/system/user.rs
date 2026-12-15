@@ -634,11 +634,11 @@ pub async fn do_list(
 /// Redis 主线程（大 key 空间下长时间阻塞），SCAN 按游标分批遍历，收集后一次
 /// pipeline 删除。Redis 不可用时退化为无操作（与 oauth 的降级策略一致）。
 pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i64) -> Result<()> {
-    let Some(redis_client) = &db.redis_conn else {
+    let Some(pool) = &db.redis_conn else {
         // Redis 不可用时退化为无操作（与 oauth 的降级策略一致）
         return Ok(());
     };
-    let Ok(mut redis_conn) = redis_client.get_multiplexed_async_connection().await else {
+    let Some(mut redis_conn) = pool.connection().await else {
         // Redis 连接失败同样降级（与 oauth 的降级策略一致）
         return Ok(());
     };
@@ -677,7 +677,7 @@ pub async fn do_kick_out(
 
 /// 用 SCAN 游标分批收集匹配 pattern 的 key（不阻塞 Redis 主线程）。
 async fn scan_keys(
-    redis_conn: &mut redis::aio::MultiplexedConnection,
+    redis_conn: &mut redis::aio::ConnectionManager,
     pattern: &str,
 ) -> Result<Vec<String>> {
     let mut keys = Vec::new();

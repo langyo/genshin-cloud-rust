@@ -229,6 +229,107 @@ async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str
             println!("      - {name}");
         }
     }
+
+    // round-7 S-1/S-2/S-3：列缺省值 / schema 索引 / varchar 长度三项核对
+    //（清单来自 m20261215_000002_schema_parity，即共享 Java 库的权威形态）。
+    // 缺省值与长度是库「行为语义」的一部分：全新库缺了它们会与共享库在
+    // 同一批写入上走出不同结果（前者正是 S-1 的教训）。
+    let mut default_missing: Vec<String> = Vec::new();
+    let mut default_mismatch: Vec<String> = Vec::new();
+    for (table, column, expr) in _migration::EXPECTED_COLUMN_DEFAULTS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT column_default FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let current = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<String>>("", "column_default").ok())
+            .flatten();
+        match current {
+            Some(actual) if actual.trim() == *expr => {},
+            Some(actual) => default_mismatch.push(format!(
+                "{table}.{column}: expected `{expr}`, got `{}`",
+                actual.trim()
+            )),
+            None => default_missing.push(format!("{table}.{column}")),
+        }
+    }
+    if default_missing.is_empty() && default_mismatch.is_empty() {
+        println!(
+            "  ok       列缺省值：{} 条全部在位",
+            _migration::EXPECTED_COLUMN_DEFAULTS.len()
+        );
+    } else {
+        drift = true;
+        if !default_missing.is_empty() {
+            println!("  missing  缺少 {} 条列缺省值：", default_missing.len());
+            for entry in &default_missing {
+                println!("      - {entry}");
+            }
+        }
+        for entry in &default_mismatch {
+            println!("  drift    列缺省值不符：{entry}");
+        }
+    }
+
+    let schema_indexes: Vec<&str> = _migration::EXPECTED_SCHEMA_INDEXES
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| !existing_indexes.contains(*name))
+        .collect();
+    if schema_indexes.is_empty() {
+        println!(
+            "  ok       schema 索引：{} 条全部存在",
+            _migration::EXPECTED_SCHEMA_INDEXES.len()
+        );
+    } else {
+        drift = true;
+        println!("  missing  缺少 {} 个 schema 索引：", schema_indexes.len());
+        for name in &schema_indexes {
+            println!("      - {name}");
+        }
+    }
+
+    let mut length_missing: Vec<String> = Vec::new();
+    let mut length_mismatch: Vec<String> = Vec::new();
+    for (table, column, len) in _migration::EXPECTED_VARCHAR_LENGTHS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT character_maximum_length AS len FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3                AND data_type = 'character varying'",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let current = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<i32>>("", "len").ok())
+            .flatten();
+        match current {
+            Some(actual) if actual == *len => {},
+            Some(actual) => length_mismatch.push(format!(
+                "{table}.{column}: expected varchar({len}), got varchar({actual})"
+            )),
+            None => length_missing.push(format!("{table}.{column}")),
+        }
+    }
+    if length_missing.is_empty() && length_mismatch.is_empty() {
+        println!(
+            "  ok       varchar 长度：{} 列全部在位",
+            _migration::EXPECTED_VARCHAR_LENGTHS.len()
+        );
+    } else {
+        drift = true;
+        if !length_missing.is_empty() {
+            println!("  missing  {} 列仍无长度上限：", length_missing.len());
+            for entry in &length_missing {
+                println!("      - {entry}");
+            }
+        }
+        for entry in &length_mismatch {
+            println!("  drift    varchar 长度不符：{entry}");
+        }
+    }
     Ok(drift)
 }
 

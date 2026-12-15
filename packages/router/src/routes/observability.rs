@@ -131,7 +131,7 @@ pub async fn health(State(db): State<SharedDb>) -> Response {
     let db_probe = async { probe_db(&db.pg_conn).await };
     let redis_probe = async {
         match db.redis_conn.as_ref() {
-            Some(client) => Some(probe_redis(client).await),
+            Some(pool) => Some(probe_redis(pool).await),
             None => None,
         }
     };
@@ -174,14 +174,14 @@ async fn probe_db(pg: &sea_orm::DatabaseConnection) -> bool {
 
 /// `PING` inside the probe deadline; any connection/command error is
 /// reported as `false`.
-async fn probe_redis(client: &redis::Client) -> bool {
+async fn probe_redis(pool: &_database::RedisPool) -> bool {
     let probe = async {
-        match client.get_multiplexed_async_connection().await {
-            Ok(mut conn) => redis::cmd("PING")
+        match pool.connection().await {
+            Some(mut conn) => redis::cmd("PING")
                 .query_async::<String>(&mut conn)
                 .await
                 .is_ok(),
-            Err(_) => false,
+            None => false,
         }
     };
     matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(true))

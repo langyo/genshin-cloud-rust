@@ -16,6 +16,13 @@ ignore = [
     # of sea-orm / sea-query / sqlx / minio, so it cannot be replaced here
     # before those crates move. Re-evaluate when they do.
     "RUSTSEC-2026-0543",
+    # ecdsa 0.17.0 (via jsonwebtoken -> p256) converts a prehash to a scalar
+    # with the wrong bit window. The bug only manifests on curves whose order
+    # is not a whole number of bytes — in practice NIST P-521. This workspace
+    # signs RS256 and HS256 only and never enables ES256/P-521, so the
+    # affected code path is unreachable. Re-evaluate when jsonwebtoken bumps
+    # its p256/ecdsa line.
+    "RUSTSEC-2026-0675",
 ]
 
 [licenses]

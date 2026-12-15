@@ -35,8 +35,12 @@ mod m20261023_000001_drop_parent_fk;
 mod m20261129_000001_oauth_client_details;
 mod m20261214_000001_history_and_action_log_index;
 mod m20261215_000001_align_constraints;
+mod m20261215_000002_schema_parity;
 
 pub use m20261215_000001_align_constraints::EXPECTED_UNIQUE_INDEXES;
+pub use m20261215_000002_schema_parity::{
+    EXPECTED_COLUMN_DEFAULTS, EXPECTED_SCHEMA_INDEXES, EXPECTED_VARCHAR_LENGTHS,
+};
 
 /// 全部 24 个实体的唯一清单，顺序即外键依赖顺序（被引用表在前：sys_user
 /// → 独立主表 → 链接表 → 系统辅助表），与建表的 FOREIGN KEY 约束要求一致。
@@ -106,6 +110,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000001_oauth_client_details::Migration),
             Box::new(m20261214_000001_history_and_action_log_index::Migration),
             Box::new(m20261215_000001_align_constraints::Migration),
+            Box::new(m20261215_000002_schema_parity::Migration),
         ]
     }
 }

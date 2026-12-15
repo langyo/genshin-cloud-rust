@@ -561,25 +561,25 @@ pub async fn oauth_parse_token(
     // oauth_refresh_token 保持一致。
     let redis_required = env_flag("REDIS_REQUIRED");
     match &db.redis_conn {
-        Some(redis_client) => {
+        Some(pool) => {
             let key = format!("jwt:access:{}:{}", claims.sub, claims.jti);
-            match redis_client.get_multiplexed_async_connection().await {
-                Ok(mut redis_conn) => match redis_conn.get::<String>(key).await {
+            match pool.connection().await {
+                Some(mut redis_conn) => match redis_conn.get::<String>(key).await {
                     // 会话命中：以 Redis 中缓存的 VO 为准
                     Ok(Some(item)) => return parse_cached_payload(&item, &claims),
                     // 键明确不存在 = 吊销已生效（登出/踢出/改密/刷新轮换）
                     Ok(None) => return Err(DomainError::Business("Token revoked".into()).into()),
-                    // Redis 命令失败（连接中断等）→ 无法判定存在性
+                    // Redis 命令失败/响应超时（连接中断等）→ 无法判定存在性
                     Err(_) if redis_required => {
                         return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
                     },
                     Err(_) => {},
                 },
                 // Redis 连接失败 → 无法判定存在性
-                Err(_) if redis_required => {
+                None if redis_required => {
                     return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
                 },
-                Err(_) => {},
+                None => {},
             }
         },
         None if redis_required => {
@@ -628,7 +628,7 @@ static LOGIN_FAILURES: Lazy<std::sync::Mutex<std::collections::HashMap<String, (
     Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginCounterSource {
+pub enum CounterSource {
     Redis,
     Local,
 }
@@ -640,19 +640,30 @@ fn sweep_stale_login_failures(map: &mut std::collections::HashMap<String, (u32, 
     });
 }
 
-/// Redis 原子占位：`SET key 1 NX EX 60` 建立固定窗口，已有键只 `INCR` 不
-/// 续期（锚定首次尝试）；仅当 INCR 返回 1（键在 SET 与 INCR 之间过期被重建）
-/// 时补一次 EXPIRE。返回 None 表示 Redis 不可用/命令失败，由调用方降级。
-async fn reserve_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr) -> Option<u32> {
-    let client = db.redis_conn.as_ref()?;
-    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-    let key = format!("login_fail:{}", ip.ip());
+fn login_fail_key(ip: SocketAddr) -> String {
+    format!("login_fail:{}", ip.ip())
+}
+
+fn client_auth_fail_key(ip: SocketAddr) -> String {
+    format!("oauth_client_auth_fail:{}", ip.ip())
+}
+
+/// Redis 原子占位：`SET key 1 NX EX <window>` 建立固定窗口，已有键只 `INCR`
+/// 不续期（锚定首次尝试）；仅当 INCR 返回 1（键在 SET 与 INCR 之间过期被
+/// 重建）时补一次 EXPIRE。返回 None 表示 Redis 不可用/命令失败，由调用方
+/// 降级。
+async fn reserve_counter_redis(
+    db: &DatabaseConnectionMap,
+    key: String,
+    window_secs: u64,
+) -> Option<u32> {
+    let mut conn = db.redis_conn.as_ref()?.connection().await?;
     let created: bool = redis::cmd("SET")
         .arg(&key)
         .arg(1)
         .arg("NX")
         .arg("EX")
-        .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
+        .arg(window_secs)
         .query_async(&mut conn)
         .await
         .ok()?;
@@ -667,7 +678,7 @@ async fn reserve_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr)
         if n == 1 {
             let _: i64 = redis::cmd("EXPIRE")
                 .arg(&key)
-                .arg(LOGIN_RATE_LIMIT_WINDOW_SECS)
+                .arg(window_secs)
                 .query_async(&mut conn)
                 .await
                 .ok()?;
@@ -677,13 +688,13 @@ async fn reserve_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr)
     Some(count)
 }
 
-/// 退还一次占位（成功登录不消耗配额）。Lua 保证键已过期时不会 DECR 出一个
+/// 退还一次占位（成功不消耗配额）。Lua 保证键已过期时不会 DECR 出一个
 /// 无 TTL 的负计数键。
-async fn refund_login_attempt_redis(db: &DatabaseConnectionMap, ip: SocketAddr) {
-    let Some(client) = db.redis_conn.as_ref() else {
+async fn refund_counter_redis(db: &DatabaseConnectionMap, key: String) {
+    let Some(pool) = db.redis_conn.as_ref() else {
         return;
     };
-    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+    let Some(mut conn) = pool.connection().await else {
         return;
     };
     const REFUND_SCRIPT: &str = r#"local v = redis.call('GET', KEYS[1])
@@ -694,50 +705,83 @@ return 0"#;
     let _: Result<i64, redis::RedisError> = redis::cmd("EVAL")
         .arg(REFUND_SCRIPT)
         .arg(1)
-        .arg(format!("login_fail:{}", ip.ip()))
+        .arg(key)
         .query_async(&mut conn)
         .await;
 }
 
-fn reserve_login_attempt_local(ip: SocketAddr) -> u32 {
+fn reserve_counter_local(key: &str, window_secs: u64) -> u32 {
     let now = chrono::Utc::now().timestamp();
     let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     sweep_stale_login_failures(&mut map, now);
-    let entry = map.entry(ip.ip().to_string()).or_insert((0, now));
-    if now.saturating_sub(entry.1) >= LOGIN_RATE_LIMIT_WINDOW_SECS as i64 {
+    let entry = map.entry(key.to_string()).or_insert((0, now));
+    if now.saturating_sub(entry.1) >= window_secs as i64 {
         *entry = (0, now);
     }
     entry.0 = entry.0.saturating_add(1);
     entry.0
 }
 
-fn refund_login_attempt_local(ip: SocketAddr) {
+fn refund_counter_local(key: &str) {
     let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = map.get_mut(&ip.ip().to_string()) {
+    if let Some(entry) = map.get_mut(key) {
         entry.0 = entry.0.saturating_sub(1);
     }
 }
 
 /// 在口令校验前原子占用一次尝试额度；返回 (当前计数, 计数来源)。
-async fn reserve_login_attempt(
-    db: &DatabaseConnectionMap,
-    ip: SocketAddr,
-) -> (u32, LoginCounterSource) {
-    match reserve_login_attempt_redis(db, ip).await {
-        Some(count) => (count, LoginCounterSource::Redis),
-        None => (reserve_login_attempt_local(ip), LoginCounterSource::Local),
+async fn reserve_login_attempt(db: &DatabaseConnectionMap, ip: SocketAddr) -> (u32, CounterSource) {
+    match reserve_counter_redis(db, login_fail_key(ip), LOGIN_RATE_LIMIT_WINDOW_SECS).await {
+        Some(count) => (count, CounterSource::Redis),
+        None => (
+            reserve_counter_local(&login_fail_key(ip), LOGIN_RATE_LIMIT_WINDOW_SECS),
+            CounterSource::Local,
+        ),
     }
 }
 
 /// 成功登录后归还占位（不消耗本窗口额度）。
-async fn refund_login_attempt(
+async fn refund_login_attempt(db: &DatabaseConnectionMap, ip: SocketAddr, source: CounterSource) {
+    match source {
+        CounterSource::Redis => refund_counter_redis(db, login_fail_key(ip)).await,
+        CounterSource::Local => refund_counter_local(&login_fail_key(ip)),
+    }
+}
+
+/// `/oauth/token` 客户端鉴权的失败限流（round-7 A-2）：客户端凭据随前端
+/// 构建产物分发（事实公开），对已知 `client_id` 的每次鉴权都是一次查库 +
+/// 一次 spawn_blocking 里的 bcrypt-12；该阶段原本完全不限流，匿名爆破可以
+/// 按网络速率打满阻塞池并拖垮全部端点。占位-退还语义与登录限流一致：
+/// **仅失败消耗配额**（鉴权成功全额退还），超限请求按该通道原本的失败形态
+/// 响应（Basic → 302 /login；参数 → 401），攻击者无法区分限流与坏凭据。
+pub const CLIENT_AUTH_FAIL_LIMIT_PER_MINUTE: u32 = 60;
+const CLIENT_AUTH_FAIL_WINDOW_SECS: u64 = 60;
+
+/// 在客户端鉴权前原子占用一次额度；返回 (当前计数, 计数来源)。
+pub async fn reserve_client_auth_attempt(
     db: &DatabaseConnectionMap,
     ip: SocketAddr,
-    source: LoginCounterSource,
+) -> (u32, CounterSource) {
+    let key = client_auth_fail_key(ip);
+    match reserve_counter_redis(db, key.clone(), CLIENT_AUTH_FAIL_WINDOW_SECS).await {
+        Some(count) => (count, CounterSource::Redis),
+        None => (
+            reserve_counter_local(&key, CLIENT_AUTH_FAIL_WINDOW_SECS),
+            CounterSource::Local,
+        ),
+    }
+}
+
+/// 客户端鉴权成功后归还占位（不消耗本窗口额度）。
+pub async fn refund_client_auth_attempt(
+    db: &DatabaseConnectionMap,
+    ip: SocketAddr,
+    source: CounterSource,
 ) {
+    let key = client_auth_fail_key(ip);
     match source {
-        LoginCounterSource::Redis => refund_login_attempt_redis(db, ip).await,
-        LoginCounterSource::Local => refund_login_attempt_local(ip),
+        CounterSource::Redis => refund_counter_redis(db, key).await,
+        CounterSource::Local => refund_counter_local(&key),
     }
 }
 
@@ -752,13 +796,13 @@ async fn store_session_pair(
     refresh_value: String,
 ) -> Result<()> {
     let required = env_flag("REDIS_REQUIRED");
-    let Some(redis_client) = db.redis_conn.as_ref() else {
+    let Some(pool) = db.redis_conn.as_ref() else {
         if required {
             return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
         }
         return Ok(());
     };
-    let Ok(mut redis_conn) = redis_client.get_multiplexed_async_connection().await else {
+    let Some(mut redis_conn) = pool.connection().await else {
         if required {
             return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
         }
@@ -849,8 +893,13 @@ pub async fn oauth_password_login(
     // 通过「失败计数尚未落账」的窗口；成功登录随后退还占位。
     let (attempts, counter_source) = reserve_login_attempt(db, ip).await;
     if attempts > LOGIN_RATE_LIMIT_PER_MINUTE {
-        // 限流命中同样写失败审计日志（user_id 未知，记 None）
-        let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
+        // 限流命中同样记失败审计（user_id 未知，记 None），但仅在本窗口
+        // **首次超额**时落一条（round-7 A-1：被拒请求逐条 INSERT 会让
+        // sys_action_log 随请求速率无限膨胀）。INCR 的原子性保证恰好一个
+        // 请求看到 limit+1；Java 对被拒尝试不落日志，此处保留单条审计信号。
+        if attempts == LOGIN_RATE_LIMIT_PER_MINUTE + 1 {
+            let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
+        }
         return Err(DomainError::Business(
             "Too many failed login attempts; try again in a minute".into(),
         )
@@ -1234,12 +1283,12 @@ pub async fn oauth_refresh(
     //   直接签发新 token 对（issue_token 内部同样静默跳过 Redis 存储）。
     let redis_required = env_flag("REDIS_REQUIRED");
     let redis_conn = match &db.redis_conn {
-        Some(client) => match client.get_multiplexed_async_connection().await {
-            Ok(conn) => Some(conn),
-            Err(_) if redis_required => {
+        Some(pool) => match pool.connection().await {
+            Some(conn) => Some(conn),
+            None if redis_required => {
                 return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
             },
-            Err(_) => None,
+            None => None,
         },
         None if redis_required => {
             return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
