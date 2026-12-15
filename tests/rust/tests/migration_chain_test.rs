@@ -134,6 +134,9 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
     }
 
     // ③ 全量 down：每条迁移都必须可撤销，逆序删表不得撞上外键。
+    //    `oauth_client_details` 由 Java 建出、行是运维写入的客户端凭据，
+    //    `m20261129` 的 down 有意不删它（在共享库上删表会丢掉两边的登录凭据）——
+    //    所以 down 之后它留空表是预期，不是残留。
     Migrator::down(db, None).await.context("down all")?;
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
@@ -150,6 +153,7 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
             left.push(name);
         }
     }
+    left.retain(|table| table != "oauth_client_details");
     if !left.is_empty() {
         bail!("down left tables behind: {left:?}");
     }
