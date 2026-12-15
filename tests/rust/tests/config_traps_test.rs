@@ -409,7 +409,7 @@ async fn oauth_parse_token_live_redis_required_db() {
         .as_ref()
         .expect("GCS_TEST_DB=1: redis_conn must be present");
     let mut redis_conn = redis_client
-        .get_multiplexed_async_connection()
+        .connection()
         .await
         .expect("connect to live Redis");
     let pong: String = redis::cmd("PING")

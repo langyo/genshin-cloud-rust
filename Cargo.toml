@@ -14,7 +14,7 @@ panic = "abort"
 authors = ["langyo <langyo.china@gmail.com>"]
 publish = false
 
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 # Declared MSRV — verified by the "MSRV check" job in rust.yml. Bump only
 # with an explicit reason (dependency floor raised), never opportunistically.
@@ -78,6 +78,7 @@ redis = { version = "^1", features = [
   "uuid",
   "json",
   "aio",
+  "connection-manager",
 ] }
 reqwest = { version = "^0.13", default-features = false, features = [
   "charset",
@@ -89,7 +90,10 @@ reqwest = { version = "^0.13", default-features = false, features = [
   "brotli",
   "json",
   "multipart",
+  "stream",
 ] }
+# futures-util: /cdn 代理的流式透传（首块嗅探 + 剩余流拼接）。
+futures-util = { version = "^0.3", default-features = false, features = ["std"] }
 # rustls: pinned ring-only. default-features = false drops aws-lc-rs from the
 # default feature set; we re-enable only what we need (std, tls12, logging).
 # This is the single source of truth for the rustls crypto provider across

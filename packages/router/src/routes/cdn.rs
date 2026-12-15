@@ -60,6 +60,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
     use axum::extract::State;
     use axum::http::Request;
     use axum::response::{IntoResponse, Response};
+    use futures_util::StreamExt;
     use std::time::Duration;
 
     // 白名单：初始 URL 与每一跳重定向的 host 都必须留在名单内（或是
@@ -170,13 +171,15 @@ pub(super) fn cdn_proxy() -> axum::Router {
                         }
                         match img_client.get(&decoded).send().await {
                             Ok(resp) => {
-                                let body = resp.bytes().await.unwrap_or_default();
+                                // 流式透传（round-7 R-3）：不再把整包读进内存，
+                                // 由 body stream 的 TCP 反压限制占用；15s 整体
+                                // 超时仍由 img_client 施加。
                                 return Response::builder()
                                     .status(200)
                                     .header("Content-Type", "image/png")
                                     .header("Access-Control-Allow-Origin", "*")
                                     .header("Cache-Control", "no-store")
-                                    .body(axum::body::Body::from(body))
+                                    .body(axum::body::Body::from_stream(resp.bytes_stream()))
                                     .unwrap()
                                     .into_response();
                             },
@@ -194,15 +197,18 @@ pub(super) fn cdn_proxy() -> axum::Router {
                     let url = format!("{upstream}{path}");
 
                     match client.get(&url).send().await {
-                        Ok(resp) => {
+                        Ok(mut resp) => {
                             let status = resp.status();
                             let headers = resp.headers().clone();
-                            let body = resp.bytes().await.unwrap_or_default();
 
-                            // Check if CDN returned HTML (SPA fallback) instead of real content
-                            let is_html =
-                                body.starts_with(b"<!DOCTYPE") || body.starts_with(b"<html");
-                            if is_html {
+                            // SPA 兜底嗅探只看首个数据块（round-7 R-3：整包
+                            // 缓冲会让内存随上游对象体积无界增长；流式透传下
+                            // 由 TCP 反压限流，嗅探语义不变）。
+                            let first = match resp.chunk().await {
+                                Ok(Some(chunk)) => chunk,
+                                Ok(None) | Err(_) => bytes::Bytes::new(),
+                            };
+                            if first.starts_with(b"<!DOCTYPE") || first.starts_with(b"<html") {
                                 return Response::builder()
                                     .status(404)
                                     .header("Access-Control-Allow-Origin", "*")
@@ -221,8 +227,14 @@ pub(super) fn cdn_proxy() -> axum::Router {
                             // 上游响应无缓存头：浏览器可能启发式缓存到之前
                             // 网络抖动期的坏响应（502/空 body），禁止缓存。
                             builder = builder.header("Cache-Control", "no-store");
+                            let body = axum::body::Body::from_stream(
+                                futures_util::stream::once(async move {
+                                    Ok::<bytes::Bytes, reqwest::Error>(first)
+                                })
+                                .chain(resp.bytes_stream()),
+                            );
                             builder
-                                .body(axum::body::Body::from(body))
+                                .body(body)
                                 .unwrap_or_else(|_| {
                                     Response::builder()
                                         .status(500)
@@ -231,11 +243,13 @@ pub(super) fn cdn_proxy() -> axum::Router {
                                 })
                                 .into_response()
                         },
-                        Err(e) => Response::builder()
+                        // 错误体不回显 {e}：reqwest 的 Display 会带出内部上游
+                        // URL（round-7 R-04），对未认证调用方只给固定文案。
+                        Err(_) => Response::builder()
                             .status(502)
                             .header("Access-Control-Allow-Origin", "*")
                             .header("Cache-Control", "no-store")
-                            .body(axum::body::Body::from(format!("CDN proxy error: {e}")))
+                            .body(axum::body::Body::from("CDN proxy error"))
                             .unwrap()
                             .into_response(),
                     }

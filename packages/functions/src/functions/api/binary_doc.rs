@@ -158,8 +158,7 @@ impl From<RedisResultEntry> for ResultEntry {
 
 /// Current Redis epoch (1 when unset). `None` when Redis is unavailable.
 async fn redis_epoch(db: &DatabaseConnectionMap) -> Option<i64> {
-    let conn = db.redis_conn.as_ref()?;
-    let mut c = conn.get_multiplexed_async_connection().await.ok()?;
+    let mut c = db.redis_conn.as_ref()?.connection().await?;
     let epoch: Option<i64> = c.get(REDIS_EPOCH_KEY).await.ok().flatten();
     match epoch {
         Some(e) => Some(e),
@@ -180,8 +179,7 @@ async fn redis_epoch(db: &DatabaseConnectionMap) -> Option<i64> {
 /// Try to load the result set for `key` from Redis.
 async fn redis_load(db: &DatabaseConnectionMap, key: &str) -> Option<Vec<ResultEntry>> {
     let epoch = redis_epoch(db).await?;
-    let conn = db.redis_conn.as_ref()?;
-    let mut c = conn.get_multiplexed_async_connection().await.ok()?;
+    let mut c = db.redis_conn.as_ref()?.connection().await?;
     let raw: Option<String> = c
         .get(format!("{REDIS_RESULT_PREFIX}{epoch}:{key}"))
         .await
@@ -196,10 +194,10 @@ async fn redis_store(db: &DatabaseConnectionMap, key: &str, entries: &[ResultEnt
     let Some(epoch) = redis_epoch(db).await else {
         return;
     };
-    let Some(conn) = db.redis_conn.as_ref().cloned() else {
+    let Some(pool) = db.redis_conn.as_ref() else {
         return;
     };
-    let Ok(mut c) = conn.get_multiplexed_async_connection().await else {
+    let Some(mut c) = pool.connection().await else {
         return;
     };
     let raw = match serde_json::to_string(
@@ -236,10 +234,10 @@ pub async fn invalidate_all(db: &DatabaseConnectionMap) {
     // Bump the Redis epoch: replicas' copies are keyed by the old epoch and
     // expire on their own; the next request computes + stores under the new
     // one. Best-effort — with Redis down this is a no-op.
-    let Some(conn) = db.redis_conn.as_ref() else {
+    let Some(pool) = db.redis_conn.as_ref() else {
         return;
     };
-    let Ok(mut c) = conn.get_multiplexed_async_connection().await else {
+    let Some(mut c) = pool.connection().await else {
         return;
     };
     let _: Result<i64, redis::RedisError> = c.incr(REDIS_EPOCH_KEY, 1).await;

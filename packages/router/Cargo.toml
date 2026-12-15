@@ -66,6 +66,8 @@ once_cell = { workspace = true }
 # 与 sea-orm（DbErr）、reqwest（Error）同一清单。
 redis = { workspace = true }
 reqwest = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
 rustls = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }

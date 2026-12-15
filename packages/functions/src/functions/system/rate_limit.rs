@@ -27,8 +27,7 @@ fn sweep_stale_entries(map: &mut std::collections::HashMap<String, (u32, i64)>, 
 /// 已有键 INCR 累加。返回 `None` 表示 Redis 不可用/命令失败，由调用方
 /// 降级到进程内兜底。
 async fn count_redis(db: &DatabaseConnectionMap, key: &str, window_secs: u64) -> Option<u32> {
-    let client = db.redis_conn.as_ref()?;
-    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
+    let mut conn = db.redis_conn.as_ref()?.connection().await?;
     let created: bool = redis::cmd("SET")
         .arg(key)
         .arg(1)

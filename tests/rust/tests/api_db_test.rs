@@ -287,10 +287,10 @@ fn stub_anonymous_auth() -> AuthInfo {
 /// (fail-closed) so Redis-semantic assertions cannot silently degrade. When
 /// `GCS_TEST_REDIS` is unset, logs a notice and returns `None` so local runs
 /// without Redis can still exercise the degraded branches. A PING probe is
-/// needed because `get_multiplexed_async_connection` hands back a
-/// lazily-connected multiplexer: `redis_conn` is `Some` as long as the URL
+/// needed because the degraded `RedisPool::Client` variant hands back a
+/// lazily-established manager: `redis_conn` is `Some` as long as the URL
 /// parses, even with no server behind it.
-async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
+async fn oauth_redis_conn() -> Option<redis::aio::ConnectionManager> {
     let map = map().await?;
     let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
     let client = match map.redis_conn.as_ref() {
@@ -305,15 +305,13 @@ async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
             return None;
         },
     };
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(c) => c,
-        Err(e) if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+    let mut conn = match client.connection().await {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed")
         },
-        Err(e) => {
-            eprintln!(
-                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
-            );
+        None => {
+            eprintln!("skipped: Redis connection failed; set GCS_TEST_REDIS=1 to require Redis");
             return None;
         },
     };
@@ -2943,7 +2941,7 @@ async fn area_writes_invalidate_binary_doc_cache() {
         // 但用本测试自己的 client —— 不借用共享 MAP 里绑在别的 runtime 上的池。
         _database::DatabaseConnectionMap {
             pg_conn: db,
-            redis_conn: Some(redis_client.clone()),
+            redis_conn: Some(_database::RedisPool::Client(redis_client.clone())),
             minio_conn: None,
         }
     };
