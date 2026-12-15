@@ -16,9 +16,10 @@
 //! panic（fail-closed）。临时 schema 形如 `migchain_<pid>_<nanos>`，测试结束
 //! `DROP SCHEMA ... CASCADE`——绝不触碰默认 schema。
 //!
-//! 连接方式与其它隔离 schema 的测试相同（见 `api_db_test` 的专用 schema 用例）：
-//! 连接时 `ConnectOptions::set_schema_search_path(<临时 schema>)` 直接把
-//! `search_path` 绑到临时 schema，不靠进程级环境变量。
+//! 迁移文件里的 schema 名来自 `_database::default_schema()`（即进程级环境变量
+//! `DB_SCHEMA`），不是连接级 `search_path`，所以整条链必须跑在
+//! `DB_SCHEMA=<临时 schema>` 之下：`SCHEMA_LOCK` 串行化这一设置，结束时复原；
+//! 连接本身同时用 `set_schema_search_path` 把 `search_path` 绑到临时 schema。
 
 use anyhow::{Context, Result, bail};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
@@ -115,20 +116,8 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
     if tables != 26 {
         bail!("after up: {tables} tables in {schema}, expected 26");
     }
-    // `--check` 的清单核对（缺省值 / varchar 长度）用 `default_schema()` 定位
-    // schema——它是连接之外的唯一入口，这里只在调用的这一小段把 `DB_SCHEMA`
-    // 指到临时 schema，随后立刻复原（由 SCHEMA_LOCK 串行化）。
-    let previous = std::env::var("DB_SCHEMA").ok();
-    // SAFETY: 独占 SCHEMA_LOCK，且只在这一段读写该变量。
-    unsafe { std::env::set_var("DB_SCHEMA", schema) };
+    // 与 `init_db --check` 同口径的漂移判定（`DB_SCHEMA` 已由外层指向临时 schema）。
     let checked = _router::bin_init_db::check(db, schema).await;
-    // SAFETY: 仍然独占 SCHEMA_LOCK。
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var("DB_SCHEMA", value),
-            None => std::env::remove_var("DB_SCHEMA"),
-        }
-    }
     if checked.context("drift check on the freshly migrated schema")? {
         bail!("the freshly migrated schema reports drift against the entity definitions");
     }
@@ -176,6 +165,13 @@ async fn migration_chain_is_repeatable_and_reversible() {
         return;
     };
 
+    // 迁移文件里的 `default_schema()` 读的是环境变量（不是连接级 search_path），
+    // 所以整条链必须在 `DB_SCHEMA=<临时 schema>` 下跑；进程级变量由 SCHEMA_LOCK
+    // 串行化，测试结束前复原。
+    let previous_schema = std::env::var("DB_SCHEMA").ok();
+    // SAFETY: 独占 SCHEMA_LOCK，本测试是唯一读写 DB_SCHEMA 的地方。
+    unsafe { std::env::set_var("DB_SCHEMA", &schema) };
+
     let create = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(&schema));
     let prepared = admin.execute_unprepared(&create).await.is_ok();
     let outcome = if prepared {
@@ -187,6 +183,13 @@ async fn migration_chain_is_repeatable_and_reversible() {
     let drop_schema = format!("DROP SCHEMA IF EXISTS {} CASCADE", quote_ident(&schema));
     if let Err(error) = admin.execute_unprepared(&drop_schema).await {
         eprintln!("warning: could not drop temp schema {schema}: {error}");
+    }
+    // SAFETY: 仍然独占 SCHEMA_LOCK。
+    unsafe {
+        match previous_schema {
+            Some(value) => std::env::set_var("DB_SCHEMA", value),
+            None => std::env::remove_var("DB_SCHEMA"),
+        }
     }
     if let Err(error) = outcome {
         panic!("migration chain failed: {error:#}");
