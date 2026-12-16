@@ -153,24 +153,63 @@ async fn cache_clear_limit_layer(
     ip_rate_limit_layer("cache_clear", cache_clear_rate_limit(), proxy_ip, req, next).await
 }
 
+/// 写域（内容编辑）的默认每 IP 上限（次/分钟）。
+///
+/// round-9 P2（C1-P2-02 的速率半）：这些端点的每次成功写都会把整份快照写进
+/// `history` 并失效档案缓存，而请求体上限是 16 MiB——一个已登录的打点员
+/// 用紧循环即可把 history 表撑到数十 GB。600 次/分钟远高于人工编辑节奏
+///（实测高峰约每分钟数十次），只截得住脚本化循环。
+const DEFAULT_WRITE_RATE_LIMIT_PER_MINUTE: u32 = 600;
+
+/// 读取 `WRITE_RATE_LIMIT_PER_MINUTE`（`0` / 非法值回退默认并告警）。
+fn write_rate_limit() -> u32 {
+    let raw = std::env::var("WRITE_RATE_LIMIT_PER_MINUTE").ok();
+    match raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => DEFAULT_WRITE_RATE_LIMIT_PER_MINUTE,
+        Some(text) => match text.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                log::warn!(
+                    "WRITE_RATE_LIMIT_PER_MINUTE={text:?} is not a positive integer, falling back to {DEFAULT_WRITE_RATE_LIMIT_PER_MINUTE}"
+                );
+                DEFAULT_WRITE_RATE_LIMIT_PER_MINUTE
+            },
+            Ok(limit) => limit,
+        },
+    }
+}
+
+/// 写域限流层。
+async fn write_limit_layer(ExtractIP(proxy_ip): ExtractIP, req: Request, next: Next) -> Response {
+    ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await
+}
+
+/// 把一个写域子路由包上写限流层（`route_layer` 只作用于已匹配的路由）。
+fn write_limited(router: Router<crate::routes::SharedDb>) -> Router<crate::routes::SharedDb> {
+    router.route_layer(from_fn(write_limit_layer))
+}
+
 /// 以 `Router<SharedDb>` 返回（泛型贯穿说明见 [`crate::routes::router`]）：
 /// 本层与各域子路由均不做 `with_state`，连接值由组合根统一注入。
 pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
     let ret = Router::new()
         .nest("/app", cache_clear_limited(app::router().await?))
-        .nest("/area", area::router().await?)
+        .nest("/area", write_limited(area::router().await?))
         .nest("/cache", cache_clear_limited(cache::router().await?))
         .nest("/history", history::router().await?)
-        .nest("/icon", icon::router().await?)
+        .nest("/icon", write_limited(icon::router().await?))
         .nest("/icon_doc", doc_read_limited(icon_doc::router().await?))
-        .nest("/icon_type", icon_type::router().await?)
-        .nest("/item", item::router().await?)
+        .nest("/icon_type", write_limited(icon_type::router().await?))
+        .nest("/item", write_limited(item::router().await?))
         .nest("/item_common", item_common::router().await?)
         .nest("/item_doc", doc_read_limited(item_doc::router().await?))
-        .nest("/item_type", item_type::router().await?)
-        .nest("/marker", marker::router().await?)
+        .nest("/item_type", write_limited(item_type::router().await?))
+        .nest("/marker", write_limited(marker::router().await?))
         .nest("/marker_doc", doc_read_limited(marker_doc::router().await?))
-        .nest("/marker_link", marker_link::router().await?)
+        .nest("/marker_link", write_limited(marker_link::router().await?))
         .nest(
             "/marker_link_doc",
             doc_read_limited(marker_link_doc::router().await?),
@@ -179,9 +218,9 @@ pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
         .nest("/res", res::router().await?)
         // .nest("/route", route::router().await?)
         .nest("/score", score::router().await?)
-        .nest("/tag", tag::router().await?)
+        .nest("/tag", write_limited(tag::router().await?))
         .nest("/tag_doc", doc_read_limited(tag_doc::router().await?))
-        .nest("/tag_type", tag_type::router().await?)
+        .nest("/tag_type", write_limited(tag_type::router().await?))
         .layer(from_extractor::<crate::middlewares::ExtractAuthInfo>());
 
     Ok(ret)
