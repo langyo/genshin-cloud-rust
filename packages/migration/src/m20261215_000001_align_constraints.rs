@@ -111,6 +111,28 @@ pub const EXPECTED_UNIQUE_INDEXES: &[(&str, &str, &str)] = &[
         "sys_user_archive",
         r#"("user_id", "slot_index") WHERE "del_flag" = false"#,
     ),
+    // 业务键唯一索引由 m20261216_000002 创建，列在这里让 `init_db --check`
+    // 也把它们当作期望状态校验（round-9 P2）。
+    (
+        "uq_tag_tag_live",
+        "tag",
+        r#"("tag") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_item_type_link_live",
+        "item_type_link",
+        r#"("item_id", "type_id") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_item_area_public_live",
+        "item_area_public",
+        r#"("item_id", "area_id") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_tag_type_link_live",
+        "tag_type_link",
+        r#"("tag_name", "type_id") WHERE "del_flag" = false"#,
+    ),
 ];
 
 fn create_unique_index_sql(schema: &str, name: &str, table: &str, definition: &str) -> String {
@@ -165,7 +187,8 @@ mod tests {
             // Parenthesized column list must close before WHERE.
             assert!(sql.contains(") WHERE "), "bad predicate placement: {sql}");
         }
-        assert_eq!(EXPECTED_UNIQUE_INDEXES.len(), 6);
+        // 6 条来自 m20261215_000001，4 条业务键来自 m20261216_000002。
+        assert_eq!(EXPECTED_UNIQUE_INDEXES.len(), 10);
         assert_eq!(INFERRED_FOREIGN_KEYS.len(), 62);
     }
 }

@@ -37,6 +37,7 @@ mod m20261214_000001_history_and_action_log_index;
 mod m20261215_000001_align_constraints;
 mod m20261215_000002_schema_parity;
 mod m20261216_000001_widen_audit_ip;
+mod m20261216_000002_business_key_uniques;
 
 pub use m20261215_000001_align_constraints::EXPECTED_UNIQUE_INDEXES;
 pub use m20261215_000002_schema_parity::{
@@ -113,6 +114,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000001_align_constraints::Migration),
             Box::new(m20261215_000002_schema_parity::Migration),
             Box::new(m20261216_000001_widen_audit_ip::Migration),
+            Box::new(m20261216_000002_business_key_uniques::Migration),
         ]
     }
 }
