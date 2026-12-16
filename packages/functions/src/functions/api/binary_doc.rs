@@ -114,11 +114,6 @@ pub async fn get_or_compute(
     Ok(page)
 }
 
-/// Drop a cache key (used by the cache-refresh endpoints once wired).
-pub async fn invalidate(key: &str) {
-    BIN_CACHE.invalidate(key).await;
-}
-
 /// Redis namespace for the result-level cache.
 const REDIS_RESULT_PREFIX: &str = "binmd5:result:";
 /// Redis epoch key: bumping it (INCR) invalidates every replica's copy of the
@@ -395,9 +390,16 @@ pub async fn get_result_cached(
         return Ok(cached);
     }
     if let Some(entries) = redis_load(db, &key, epoch).await {
-        RESULT_CACHE
-            .insert(cache_key.clone(), entries.clone())
-            .await;
+        // 回填前复检 epoch（round-9 P2 / D1-P2-02）：从「读到 Redis 条目」到
+        // 「写进进程内」之间若有写操作 bump 了 epoch，这份条目已陈旧；它虽然
+        // 落在旧 epoch 的 key 下不会被新请求命中，但仍会占住缓存并可能在
+        // epoch 回滚（Redis 抖动后的 INCR 丢失）时被再次读到。复检后只在
+        // epoch 未变时回填，本次调用照常返回给调用方。
+        if redis_epoch(db).await == epoch {
+            RESULT_CACHE
+                .insert(cache_key.clone(), entries.clone())
+                .await;
+        }
         return Ok(entries);
     }
     let result = compute.await?;
