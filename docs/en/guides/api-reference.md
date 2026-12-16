@@ -70,7 +70,7 @@ flushes every BinaryMD5 cache in one shot.
 
 | Domain | Prefix | Purpose |
 | --- | --- | --- |
-| Cache | `/api/cache/{area,common_item,icon_tag,item,marker,marker_link,notice}` | Admin cache-refresh (DELETE) endpoints per content type. |
+| Cache | `/api/cache/{area,common_item,icon_tag,item,marker,marker_link,notice}` | Admin cache-refresh (DELETE) endpoints per content type. Every call cold-flushes all archive result keys and forces a full recompute, so the whole group (plus `/api/app/trigger/update`) is rate-limited per IP (default 30 requests/minute, `CACHE_CLEAR_RATE_LIMIT_PER_MINUTE`). |
 
 ## Community workflow — scoring
 

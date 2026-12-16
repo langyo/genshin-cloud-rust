@@ -70,6 +70,17 @@ server {
     server_name map.example.com;
     # ... ssl 配置 ...
 
+    # /metrics 在应用侧已只放行部署网络来源（公网得到裸 404），这里再加一道
+    # 反代层 deny，避免公网请求进入应用（round-9 P3 纵深防御）。
+    location = /metrics {
+        allow 127.0.0.1;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 192.168.0.0/16;
+        deny all;
+        proxy_pass http://127.0.0.1:8101;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8101;
         proxy_http_version 1.1;

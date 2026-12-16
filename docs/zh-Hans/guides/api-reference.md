@@ -23,7 +23,7 @@ Java 侧控制器的 Rust 移植：路径、请求/响应结构与 Java 参考�
 | marker_link | `/marker_link` | 打点之间的关联关系 |
 | notice | `/notice` | 公告管理 |
 | history | `/history` | 历史版本列表 |
-| cache | `/cache` | 按域的缓存刷新（area/item/marker/icon_tag/notice 等） |
+| cache | `/cache` | 按域的缓存刷新（area/item/marker/icon_tag/notice 等）。每次调用会让**全部**档案结果键打冷并触发全表重算，因此整组（含 `/api/app/trigger/update`）按 IP 限流，默认 30 次/分钟（`CACHE_CLEAR_RATE_LIMIT_PER_MINUTE`）。 |
 | app | `/app` | 触发应用更新（清空 BinaryMD5 缓存，客户端下次轮询重新拉取） |
 
 ## 归档与文档导出
