@@ -425,6 +425,8 @@ pub async fn do_consume(
     // 与注册 / 改密共用同一强度策略；哈希（CPU 密集）放在事务开启之前，
     // 避免在异步 worker 上阻塞并缩短行锁持有时间。
     super::user::ensure_password_policy(&password)?;
+    // bcrypt 只编码前 72 字节：超长口令按业务错误拒绝（round-9 P3）。
+    super::user::ensure_password_length_public(&password)?;
     let password_hash = bcrypt::generate_storage_password_async(password).await?;
 
     // 事务内完成「查邀请 → 抢占消费 → 建用户」，防并发重复消费

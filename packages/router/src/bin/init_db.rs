@@ -187,8 +187,11 @@ async fn ensure_admin_account(db: &sea_orm::DatabaseConnection) -> Result<()> {
     .exec(db)
     .await?;
 
+    // 不回显口令（round-9 P3）：init_db 的输出会进 CI 日志、部署脚本日志与
+    // 运维复制粘贴的记录里，明文口令一旦落在这些地方就等同于泄漏。口令来自
+    // 调用者自己的环境变量，需要时它自己知道。
     println!(
-        "Seeded dev admin account: username={username} password={password} \
+        "Seeded dev admin account: username={username} password=<set from INIT_ADMIN_PASSWORD> \
          (dev only — override via INIT_ADMIN_USERNAME / INIT_ADMIN_PASSWORD)"
     );
     Ok(())

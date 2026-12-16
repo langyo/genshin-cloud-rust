@@ -155,6 +155,24 @@ pub async fn verify_qq_portrait(fetcher: &dyn QqPortraitFetcher, qq: &str) -> Re
 /// `remark` 落 NULL（Java 插入时该列没有值）。`roleId` 同样忽略、恒 MAP_USER。
 /// `creatorId` / `updaterId` 记调用者（Java `MybatisPlusMetaObjectHandler`
 /// insertFill 把 header `userId` 填入，MybatisPlusMetaObjectHandler.java:30-38）。
+/// 口令长度校验（round-9 P3）：bcrypt 只编码前 72 字节，超出部分被静默丢弃，
+/// 于是「A」与「A+任意后缀」会被判为同一个口令。这里在哈希前按业务错误拒绝，
+/// 给用户可读文案而不是底层的 bcrypt 报错。
+pub(super) fn ensure_password_length(password: &str) -> Result<(), DomainError> {
+    if _utils::bcrypt::exceeds_bcrypt_limit(password) {
+        return Err(DomainError::Business(format!(
+            "密码过长（上限 {} 字节），请缩短后再试",
+            _utils::bcrypt::BCRYPT_MAX_PASSWORD_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// [`ensure_password_length`] 的跨模块入口（邀请码注册在 `invitation` 域）。
+pub(super) fn ensure_password_length_public(password: &str) -> Result<(), DomainError> {
+    ensure_password_length(password)
+}
+
 pub async fn do_register(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -184,6 +202,7 @@ pub async fn do_register(
         return Err(DomainError::Business("用户已存在，请检查是否输入正确".into()).into());
     }
 
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
@@ -285,6 +304,7 @@ pub async fn do_register_qq_with_fetcher(
 
     // (5) 落库：username = qq，nickname = qqName，logo = q1.qlogo.cn，
     // role = MAP_USER；请求中的 logo / remark / accessPolicy 在此接口中忽略。
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
@@ -479,6 +499,7 @@ pub async fn do_update_password(
         return Err(DomainError::Business("密码错误".into()).into());
     }
 
+    ensure_password_length(&new_password)?;
     let new_password_hash = _utils::bcrypt::generate_storage_password_async(new_password)
         .await
         .map_err(|_| anyhow!("Internal server error"))?;
@@ -514,6 +535,7 @@ pub async fn do_update_password_by_admin(
         .await?;
     // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
     let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
