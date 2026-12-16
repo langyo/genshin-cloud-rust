@@ -1115,7 +1115,9 @@ async fn icon_tag_cache_purge_invalidates_tag_doc_blob() {
     ensure_tables(db).await.expect("ensure tables");
     cleanup(db).await.expect("cleanup");
 
-    let auth = auth(7, SystemUserRole::MapManager);
+    // 缓存清除端点是 Admin-only（路由层 `ExtractAdmin` + 函数层断言）：这里用
+    // Admin 身份调用，与线上契约一致（round-9 P2 起函数层也会拒绝非管理员）。
+    let auth = auth(7, SystemUserRole::Admin);
 
     // 预热：blob 计算并写入进程内 moka（+ Redis 结果缓存）
     let first = tag_doc::do_all_bin_md5(&map, auth.clone(), serde_json::Value::Null)

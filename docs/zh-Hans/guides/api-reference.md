@@ -73,7 +73,7 @@ Java 侧控制器的 Rust 移植：路径、请求/响应结构与 Java 参考�
 | 端点 | 说明 |
 | --- | --- |
 | `GET /health` | 存活/就绪探测：以 `SELECT 1` 探测 Postgres，配置 Redis 时以 `PING` 探测。DB 不可达 → 503 `{"status":"unavailable","db":false,...}`；Redis 不可达 → 200 `{"status":"degraded",...}`（`REDIS_REQUIRED=true` 时改为 503 `{"status":"unavailable",...}`）；未配置 Redis 视为不参与（`"redis":null`）。 |
-| `GET /metrics` | Prometheus 文本（`text/plain; version=0.0.4`）：HTTP 请求计数 `http_requests_total{method,status}` 与延迟直方图 `http_request_duration_seconds{method}`。 |
+| `GET /metrics` | Prometheus 文本（`text/plain; version=0.0.4`）：HTTP 请求计数 `http_requests_total{method,status}` 与延迟直方图 `http_request_duration_seconds{method}`。**仅接受部署网络来源**（回环 / RFC 1918 私网 / 100.64/10 / 链路本地，以及 IPv6 的回环 / fc00::/7 / fe80::/10）；公网来源一律裸 404，与 nginx 拦掉该路径不可区分。 |
 
 HTTP 访问日志在 info 级输出 method、path、status 与耗时（target `genshin_cloud::access`）。
 
@@ -227,7 +227,9 @@ Java 的业务校验在业务函数层执行，以 HTTP 200 +
   `槽位下标冲突，请重新选择下标`（`createSlotAndSaveArchive`，不再覆盖）；
   `rename` / `delete` 保持 `槽位不存在`；`POST /system/archive/save/{slot}`
   对不存在槽位会创建（Java NPE）；`restore` 对缺失槽位报
-  `存档为空，无历史存档`（Java NPE）。
+  `存档为空，无历史存档`（Java NPE）。单条存档上限 **1 MiB**（解码后的存档
+  字节数），超限返回业务错误「存档内容超过大小上限（1 MiB），请精简后再试」；
+  `GET /system/archive/all_history` 一次返回该用户全部槽位的版本历史。
 - `POST /system/action_log/list`：`extraData` 按任意 JSON 对象原样回显
   （Java `SysActionLog.extraData` 为 `Map<String, Object>`），共享库中 Java
   网关写入的 `DSP_ISSUE` 行（`{"sign","exp","traceTag"}`）不再导致整页报错。

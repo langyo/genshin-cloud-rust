@@ -207,7 +207,7 @@ Root-mounted, unauthenticated endpoints for probes and Prometheus scrapers:
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Liveness/readiness probe: `SELECT 1` against Postgres and `PING` against Redis when configured. Unreachable DB → 503 `{"status":"unavailable","db":false,...}`; unreachable Redis → 200 `{"status":"degraded",...}` (503 `{"status":"unavailable",...}` when `REDIS_REQUIRED=true`); unconfigured Redis is reported as `"redis":null` (not participating). |
-| `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): request counter `http_requests_total{method,status}` and latency histogram `http_request_duration_seconds{method}`. |
+| `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): request counter `http_requests_total{method,status}` and latency histogram `http_request_duration_seconds{method}`. **Deployment-network sources only** (loopback / RFC 1918 / 100.64/10 / link-local, plus IPv6 loopback / fc00::/7 / fe80::/10); public sources get a bare 404, indistinguishable from nginx blocking the path. |
 
 HTTP access logs are emitted at info level with method, path, status and duration (target `genshin_cloud::access`).
 
@@ -547,7 +547,10 @@ Behaviour notes per endpoint:
   (`createSlotAndSaveArchive` — no overwrite); `rename` / `delete` keep
   `槽位不存在`; `POST /system/archive/save/{slot}` creates a missing slot
   (Java NPEs) and `restore` on a missing slot answers
-  `存档为空，无历史存档` (Java NPEs).
+  `存档为空，无历史存档` (Java NPEs). A single archive entry is capped at
+  **1 MiB** (decoded bytes); larger payloads get the business error
+  `存档内容超过大小上限（1 MiB），请精简后再试`. `GET /system/archive/all_history`
+  returns the version history of every slot the caller owns.
 - `POST /system/action_log/list` echoes `extraData` as an arbitrary JSON
   object (Java `SysActionLog.extraData` is a `Map<String, Object>`), so
   gateway-written `DSP_ISSUE` rows (`{"sign","exp","traceTag"}`) in a shared

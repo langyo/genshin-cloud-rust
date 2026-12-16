@@ -134,7 +134,7 @@ schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結
 
 ## CI（GitHub Actions）
 
-`.github/workflows/` 下共有 11 個工作流：
+`.github/workflows/` 下共有 12 個工作流：
 
 - **`rust.yml`**：`Build & Check`（`cargo fmt --check` / `check` /
   `clippy --workspace --all-targets -- -D warnings` / `build --release`），

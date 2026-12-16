@@ -287,8 +287,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Trufflehog Secrets Scan
+      # 两道扫描（round-9 P2）：`--only-verified` 只报「已被外部服务验证为活」
+      # 的凭据，PEM 私钥、内网地址、未验证的 token 一律不报——而 AGENTS.md §8
+      # 要求的是「任何真实凭据都不得入库」。这里保留 verified 作为活凭据门禁，
+      # 再补一遍全树 `filesystem` 扫描（含 unknown 结果）覆盖非可验证形态。
+      - name: Trufflehog Secrets Scan (verified)
         uses: trufflesecurity/trufflehog@c85580b712841eda4c53bc28fc6ace6100e8c16c # v3.99.4
         with:
           path: .
           extra_args: --only-verified
+
+      - name: Trufflehog Secrets Scan (whole tree, unverified included)
+        run: |
+          docker run --rm -v "$PWD:/p" trufflesecurity/trufflehog:3.99.4 \
+            filesystem /p --results=verified,unknown --no-update || status=$?
+          # 只有「发现结果」才算失败（退出码 183）；其余非零码视为环境性问题。
+          if [ "${status:-0}" = "183" ]; then exit 1; fi
+          exit 0

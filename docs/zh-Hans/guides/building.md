@@ -122,7 +122,7 @@ schema 里的表）**和独占的 Redis 实例**（BinaryMD5 结果缓存在硬�
 1 号库，见 `packages/database/src/lib.rs`，键形如 `binmd5:result:{epoch}:…`）。
 Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`。
 
-CI 的 `DB integration` job 在同一个库里按字母序一次调用运行十一个真库二进制
+CI 的 `DB integration` job 在同一个库里按字母序一次调用运行十二个真库二进制
 （`api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
 `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
 `user_db`、`write_integrity_db`、`write_validation`）。在这个顺序下要守住两条规则：用自增
@@ -134,7 +134,7 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
 
 ## CI（GitHub Actions）
 
-`.github/workflows/` 下共有 11 个工作流：
+`.github/workflows/` 下共有 12 个工作流：
 
 - **`rust.yml`**：`Build & Check`（`cargo fmt --check` / `check` /
   `clippy --workspace --all-targets -- -D warnings` / `build --release`），
@@ -145,7 +145,7 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、显式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   运行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
   `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
-  `score_parity_test`、`marker_create_validation`、`login_policy_db` 十一个二进制，不含
+  `score_parity_test`、`marker_create_validation`、`login_policy_db` 十二个二进制，不含
   `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 触发策略起仅手动
   `workflow_dispatch` 运行，按 PR 号以 `celestia-devtools` 校验提交主题。
