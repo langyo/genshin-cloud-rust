@@ -924,7 +924,9 @@ async fn item_add_accepts_null_fields_like_java() {
     setup_env();
     let db = &map.pg_conn;
     recreate_table(db, sys_user::Entity, "sys_user").await;
-    recreate_table(db, area_model::Entity, "area").await;
+    // area.parent_id 是自引用 FK，根分类用 -1 哨兵（生产 schema 不声明该约束），
+    // 因此同样走无外键变体，否则插入根地区会被 FK 拒绝。
+    recreate_table_without_fks(db, area_model::Entity, "area").await;
     // item 的 sea-orm DDL 带 creator/updater/area 三个 FK（生产 schema 并不声明
     // 这些约束，且 area.parent_id 自引用无法直接建表）——走无外键变体。
     recreate_table_without_fks(db, item_model::Entity, "item").await;

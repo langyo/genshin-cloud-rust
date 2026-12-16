@@ -69,19 +69,26 @@ fn doc_read_rate_limit() -> u32 {
     }
 }
 
+/// 把一个子路由包上缓存清除限流层（`route_layer` 只作用于已匹配的路由）。
+fn cache_clear_limited(router: Router<crate::routes::SharedDb>) -> Router<crate::routes::SharedDb> {
+    router.route_layer(from_fn(cache_clear_limit_layer))
+}
+
 /// 把一个 `*_doc` 子路由包上读限流层（`route_layer` 只作用于已匹配的路由）。
 fn doc_read_limited(router: Router<crate::routes::SharedDb>) -> Router<crate::routes::SharedDb> {
     router.route_layer(from_fn(doc_read_limit_layer))
 }
 
-/// 读限流层：按客户端 IP 计进程内固定窗口（不走 Redis，理由见
+/// 按客户端 IP 的进程内固定窗口限流（不走 Redis，理由见
 /// `enforce_local_ip_rate_limit`），超限按业务错误的 R 包装应答（HTTP 200 +
 /// `errorStatus 500`，与函数层限流器同一形态）。oneshot 等没有 `ConnectInfo`
 /// 的调用方不计数（请求 extensions 里没有就跳过）；代理头受
 /// `TRUST_PROXY_HEADERS` 管控。`ConnectInfo` 不实现 Optional 提取器，故直接读
 /// extensions。
-async fn doc_read_limit_layer(
-    ExtractIP(proxy_ip): ExtractIP,
+async fn ip_rate_limit_layer(
+    bucket: &'static str,
+    limit: u32,
+    proxy_ip: Option<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -91,9 +98,9 @@ async fn doc_read_limit_layer(
         .map(|connect_info| connect_info.0);
     let client = proxy_ip.or(native_ip);
     if let Some(ip) = client
-        && enforce_local_ip_rate_limit("doc_read", ip.ip(), doc_read_rate_limit(), 60).is_err()
+        && enforce_local_ip_rate_limit(bucket, ip.ip(), limit, 60).is_err()
     {
-        tracing::warn!("archive doc read rate-limited (ip={})", ip.ip());
+        tracing::warn!("{bucket} rate-limited (ip={})", ip.ip());
         return crate::routes::internal_error(DomainError::Business(
             "Too many requests; please try again later".into(),
         ))
@@ -102,13 +109,57 @@ async fn doc_read_limit_layer(
     next.run(req).await
 }
 
+/// `*_doc` 读路径的限流层。
+async fn doc_read_limit_layer(
+    ExtractIP(proxy_ip): ExtractIP,
+    req: Request,
+    next: Next,
+) -> Response {
+    ip_rate_limit_layer("doc_read", doc_read_rate_limit(), proxy_ip, req, next).await
+}
+
+/// `/api/cache/*` 的默认每 IP 上限（次/分钟）。缓存清除会让 16 个结果键全部
+/// 打冷并触发全表重算，是「单点凭据失效放大成整库扫描」的杠杆；正常运维节奏
+/// 是「发版后点一下」，30 次/分钟足够，脚本化紧循环会被截住。
+const DEFAULT_CACHE_CLEAR_RATE_LIMIT_PER_MINUTE: u32 = 30;
+
+/// 读取 `CACHE_CLEAR_RATE_LIMIT_PER_MINUTE`（`0` / 非法值回退默认并告警）。
+fn cache_clear_rate_limit() -> u32 {
+    let raw = std::env::var("CACHE_CLEAR_RATE_LIMIT_PER_MINUTE").ok();
+    match raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => DEFAULT_CACHE_CLEAR_RATE_LIMIT_PER_MINUTE,
+        Some(text) => match text.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                log::warn!(
+                    "CACHE_CLEAR_RATE_LIMIT_PER_MINUTE={text:?} is not a positive integer, falling back to {DEFAULT_CACHE_CLEAR_RATE_LIMIT_PER_MINUTE}"
+                );
+                DEFAULT_CACHE_CLEAR_RATE_LIMIT_PER_MINUTE
+            },
+            Ok(limit) => limit,
+        },
+    }
+}
+
+/// `/api/cache/*`（以及 `/api/app/trigger/update`）的限流层。
+async fn cache_clear_limit_layer(
+    ExtractIP(proxy_ip): ExtractIP,
+    req: Request,
+    next: Next,
+) -> Response {
+    ip_rate_limit_layer("cache_clear", cache_clear_rate_limit(), proxy_ip, req, next).await
+}
+
 /// 以 `Router<SharedDb>` 返回（泛型贯穿说明见 [`crate::routes::router`]）：
 /// 本层与各域子路由均不做 `with_state`，连接值由组合根统一注入。
 pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
     let ret = Router::new()
-        .nest("/app", app::router().await?)
+        .nest("/app", cache_clear_limited(app::router().await?))
         .nest("/area", area::router().await?)
-        .nest("/cache", cache::router().await?)
+        .nest("/cache", cache_clear_limited(cache::router().await?))
         .nest("/history", history::router().await?)
         .nest("/icon", icon::router().await?)
         .nest("/icon_doc", doc_read_limited(icon_doc::router().await?))
