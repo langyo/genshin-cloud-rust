@@ -154,7 +154,7 @@ pub async fn do_update(
     am.is_final = Set(children == 0);
     icon_type_model::Entity::update_safety_strict(am, &txn).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -302,7 +302,7 @@ pub async fn do_delete(
     // commit 之后用自动提交连接重算，属于事务边界画错。
     recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -342,6 +342,6 @@ pub async fn do_add(
     // 父级不再是末端
     set_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(res.id)
 }

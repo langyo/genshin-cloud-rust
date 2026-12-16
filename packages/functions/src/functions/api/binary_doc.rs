@@ -263,47 +263,6 @@ async fn redis_store(
         .await;
 }
 
-/// 失效请求的尾沿去抖窗口（round-9 P2）。
-///
-/// 旧实现是「每次写立即 `invalidate_all`」：16 个结果键全部打冷，而同一写
-/// 路径的 WS 广播却是 30s 尾沿去抖。批量编辑时每次写都让任何一次重算作废，
-/// 缓存永远热不起来，所有读者（含访客）都在等全表扫描。这里对齐广播的窗口：
-/// 写操作只「标记脏」，窗口内最后一次写静默满窗口后才真正失效一次。
-///
-/// 语义取舍：窗口内读者可能拿到最多 `window` 的旧数据——与写路径已有的
-/// Kafka/WS 去抖一致，且远小于原来的 3600s TTL。
-const INVALIDATE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(30);
-
-/// 挂起的失效任务（已去抖）：存在即表示窗口内已经排了一次全局失效。
-static PENDING_INVALIDATE: Lazy<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
-    Lazy::new(|| std::sync::Mutex::new(None));
-
-/// 写路径调用：把「全局失效」延后到 `INVALIDATE_DEBOUNCE_WINDOW` 之后的尾沿。
-///
-/// 没有 Tokio 运行时（纯同步单测）时立即失效，语义不丢。
-pub fn invalidate_all_debounced(db: &DatabaseConnectionMap) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        // 同步上下文无法 spawn：退化成「标记脏 + 清本进程」，下一次请求重算。
-        BIN_CACHE.invalidate_all();
-        RESULT_CACHE.invalidate_all();
-        return;
-    };
-    let db = db.clone();
-    let mut pending = PENDING_INVALIDATE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some(previous) = pending.replace(handle.spawn(async move {
-        tokio::time::sleep(INVALIDATE_DEBOUNCE_WINDOW).await;
-        invalidate_all(&db).await;
-        *PENDING_INVALIDATE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-    })) {
-        // 尾沿：取消上一次待发任务，重新计时（与 ws_broadcast_debounced 同规则）。
-        previous.abort();
-    }
-}
-
 /// Drop every cached page (in-process + Redis across replicas).
 pub async fn invalidate_all(db: &DatabaseConnectionMap) {
     BIN_CACHE.invalidate_all();
@@ -338,20 +297,6 @@ pub async fn invalidate_item_doc_cache(db: &DatabaseConnectionMap) {
 /// clients keep seeing stale pages until the TTL expires.
 pub async fn invalidate_doc_cache(db: &DatabaseConnectionMap) {
     invalidate_all(db).await;
-}
-
-/// 写路径用的去抖版：把「全局失效」延后到窗口之后的尾沿（round-9 P2）。
-///
-/// 写路径原先每次写都立即 `invalidate_all`（16 个结果键全部打冷），而同一
-/// 写路径的 WS 广播却是 30s 尾沿去抖——批量编辑时每次写都让任何重算作废，
-/// 缓存永远热不起来，所有读者都在等全表扫描。这里对齐广播的窗口语义：
-/// 写只排队，窗口内最后一次写满 30s 后失效一次。窗口内读者最多拿到 30s
-/// 的旧档案（原 TTL 3600s，且写路径本就有 30s 去抖的缓存清理广播）。
-///
-/// `/api/cache/*` 与 `/api/app/trigger/update` 这类「管理员显式要求立即清」
-/// 的入口继续用 `invalidate_all`。
-pub async fn invalidate_doc_cache_debounced(db: &DatabaseConnectionMap) {
-    invalidate_all_debounced(db);
 }
 
 /// Result-level cache entry: one page's md5 metadata plus its compressed

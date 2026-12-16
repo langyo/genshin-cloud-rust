@@ -245,6 +245,10 @@ jobs:
         run: python scripts/seed_oauth_client.py
 
       - name: Seed demo data
+        # 非交互环境跳过「清库确认」：CI 的库是一次性容器，DB_HOST 是回环地址，
+        # 脚本的 loopback 守卫已经保证了它不会指向外部库。
+        env:
+          SEED_DEMO_YES: "true"
         run: python scripts/seed_demo.py
 
       - name: Start server

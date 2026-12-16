@@ -82,7 +82,7 @@ pub async fn do_add(
         write_icon_type_links(&txn, auth.info.id, res.id, &type_ids).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
@@ -341,7 +341,7 @@ pub async fn do_delete(
         .exec(&txn)
         .await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -429,7 +429,7 @@ pub async fn do_update(
         write_icon_type_links(&txn, auth.info.id, id, &type_ids).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 

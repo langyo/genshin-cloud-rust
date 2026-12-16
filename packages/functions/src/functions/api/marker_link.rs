@@ -513,7 +513,7 @@ pub async fn do_link(
     }
     let mut markers: Vec<i64> = affected_markers.into_iter().collect();
     markers.sort_unstable();
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast(
         "MarkerLinked",
         serde_json::json!({
@@ -985,7 +985,7 @@ pub async fn do_delete(
         linkage_model::Entity::delete_safety(am)?.exec(&txn).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast(
         "MarkerLinkageDeleted",
         serde_json::json!({

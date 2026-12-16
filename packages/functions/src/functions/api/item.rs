@@ -699,7 +699,7 @@ pub async fn do_delete(
     txn.commit().await?;
 
     // Java ItemController：删除成功后同时清 item 缓存与 marker 缓存
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,

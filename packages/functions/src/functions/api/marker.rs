@@ -544,7 +544,7 @@ pub async fn do_tweak(
     if touched_ids.is_empty() {
         return Ok(CommonResponse::new(Ok(vec![])));
     }
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast("MarkerTweaked", serde_json::json!(touched_ids));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -879,7 +879,7 @@ pub async fn do_add_single(
         insert_item_link(&txn, auth.info.id, res.id, item_id, count).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     // 直接返回裸 id，前端期望 data 为 number
     super::super::ws::ws_broadcast("MarkerAdded", serde_json::json!(res.id));
     // 对齐 Java `MarkerController.createMarker`：仅清 item + marker 缓存，
@@ -1015,7 +1015,7 @@ pub async fn do_update_single(
     }
     txn.commit().await?;
 
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -1427,7 +1427,7 @@ pub async fn do_delete(
 
     txn.commit().await?;
 
-    super::binary_doc::invalidate_doc_cache_debounced(db).await;
+    super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast("MarkerDeleted", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",

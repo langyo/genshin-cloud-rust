@@ -142,8 +142,7 @@ def main() -> int:
     # before parents so the foreign keys hold (marker_linkage and
     # marker_item_link reference marker, icon_type_link references icon). One
     # simple-query call: PostgreSQL runs them in order. 整段 DELETE 与后续插入
-    # 在同一事务里（autocommit=False）：中途失败回滚，不留「删了一半」的库。
-    conn.autocommit = False
+    # （autocommit 已在连接后设为 False：DELETE 与后续插入同事务，失败整体回滚。）
     cur.execute(
         "DELETE FROM marker_punctuate; "
         "DELETE FROM marker_linkage; "
