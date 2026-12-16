@@ -836,6 +836,7 @@ pub async fn do_add_single(
         payload.content.as_ref(),
         payload.picture.as_ref(),
         payload.video_path.as_ref(),
+        payload.extra.as_ref(),
     )?;
     // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
     // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
@@ -907,12 +908,29 @@ pub async fn do_add_single(
 /// 单个点位文本字段的字节上限（round-9 P2）：`content` / `picture` / `videoPath` 在库里是 TEXT，写路径原先没有上限——16 MiB 的请求体能塞满一行，再被每次 update/tweak 复制进 `history`（TEXT，无保留策略），容易把表撑爆。64 KiB 足以覆盖真实点位描述（线上极值约 10 KB）。
 const MARKER_TEXT_FIELD_MAX_BYTES: usize = 64 * 1024;
 
+/// 单个点位 `extra` JSON 的字节上限（round-9 P2）：`extra` 是 `jsonb`，写路径
+/// 原先只按请求体大小（16 MiB）兜底，一个点位就能塞进数 MB 的结构化数据，
+/// 且每次 update/tweak 都会把它整份复制进 `history.content`。
+const MARKER_EXTRA_MAX_BYTES: usize = 16 * 1024;
+
 /// 校验点位文本字段大小；超限按业务错误拒绝（而不是让 DB 报 22001）。
-fn ensure_marker_text_sizes(
+fn ensure_marker_text_sizes<Extra: serde::Serialize>(
     content: Option<&String>,
     picture: Option<&String>,
     video_path: Option<&String>,
+    extra: Option<&Extra>,
 ) -> Result<()> {
+    if let Some(extra) = extra {
+        // 序列化长度等价于落库的字节量级（jsonb 会压缩键名但不改数量级）。
+        let bytes = serde_json::to_string(extra).map_or(usize::MAX, |text| text.len());
+        if bytes > MARKER_EXTRA_MAX_BYTES {
+            return Err(DomainError::Business(format!(
+                "extra 超过大小上限（{} KiB），请精简后再试",
+                MARKER_EXTRA_MAX_BYTES / 1024
+            ))
+            .into());
+        }
+    }
     for (field, value) in [
         ("content", content),
         ("picture", picture),
@@ -964,6 +982,7 @@ pub async fn do_update_single(
         payload.content.as_ref(),
         payload.picture.as_ref(),
         payload.video_path.as_ref(),
+        payload.extra.as_ref(),
     )?;
     let old_extra = m.extra.clone();
     let old_version = m.version;

@@ -1139,6 +1139,38 @@ CDN 重定向、SQL 日志、single-flight）。本波清理剩下的 P3，并�
   断言结果；CI 的 `DB integration` job 已跑该测试。
 - 上一波已修的 P3-04 / 06 / 07 / 09 / 11 见 PR #180。
 
+## 2026-12-16 第六波修复（第九轮盲审）
+
+第九轮盲审（全服务端盲扫）的 3 条 P1 与主要 P2 在 PR #182 闭环。本波登记
+四处对外可见的行为变化，其余均为内部加固：
+
+- **`/cdn` 不再接受可构造的上游**（P1-01）。`nest_service` 已剥掉前缀，handler 又
+  `trim_start_matches("/cdn")` 一次，于是 `/cdn/cdn@api.github.com/zen` 被拼成
+  `https://upstream@host/`，服务端真的去 GET 并把响应回传（线上实证）。现在上游
+  用 `Url::parse` + `set_path` 构造，host 只能来自 `CDN_UPSTREAM`，并拒绝带
+  userinfo 或非 http(s) 的配置。
+- **历史与关联图按「生效可见性」过滤**（P1-02 / P1-03）。点位历史的可见性原先
+  只看快照里原始的 `hiddenFlag`，被 item / area 覆盖成隐藏的点位历史仍可读；
+  `marker_link` 的 `visible_marker_ids` / `path_marker_coords` 同样只看原始 flag，
+  生效隐藏的点位坐标与拓扑会泄漏。现在两者与 JSON 端点共用
+  `effectively_visible_marker_ids`。
+- **写路径有大小上限**（P2）。点位 `content` / `picture` / `videoPath` 单字段
+  64 KiB、`extra` 16 KiB；超限按业务错误拒绝。Java 无此上限——登记偏离（线上
+  真实极值约 10 KB）。
+- **缓存清除端点每 IP 限流 30 次/分钟**（P2，`/api/cache/*` 与
+  `/api/app/trigger/update`）。每次清除会让全部档案结果键打冷并触发全表重算，
+  限流挡住「一个管理员令牌 → 整库扫描」的放大。可用
+  `CACHE_CLEAR_RATE_LIMIT_PER_MINUTE` 调整；多实例各有一份额度。
+
+内部加固（无外部行为变化）：审计日志的 `User-Agent` 截断到 500 字符、`ipv4` 列
+加宽到 45 支持 IPv6；会话吊销在 Redis 不可用时不再静默成功；`sys_user` 信封对
+Visitor / MapUser 隐去 `qq` / `phone` / `remark`；公告有效期解析失败改为报错而非
+回落到 `now`；结果缓存与进程内缓存都按 Redis epoch 取键，`redis_epoch` 区分
+「读失败」与「未设置」；`score/generate` 限制 366 天窗口并串行化；`deploy.sh`
+用 `docker inspect` 精确判定 healthy 并在每条 `up` 路径传 `IMAGE_TAG`；
+`seed_demo.py` 加回环地址与清库确认守卫、全程单事务；测试库加 schema 门禁
+（`GCS_TEST_DB` 下拒绝 `public` 与非回环 `DB_HOST`）；`tag` / `item_type_link` /
+`item_area_public` / `tag_type_link` 加部分唯一索引。
 ## 跟进事项
 
 - 上述差距项排入迭代 backlog（见根目录 `PLAN.md`），
