@@ -830,6 +830,13 @@ pub async fn do_add_single(
     // 入参校验先于任何查询：坐标缺失 / 非法的新增直接拒绝，不落任何行
     // （Java 同请求因 `marker.position` NOT NULL 约束失败回滚，同样建不出点位）。
     let position = validate_add_position(payload.position.as_deref())?;
+    // 文本字段大小上限（round-9 P2）：与 update 同口径，避免 16 MiB 的 content
+    // 直接落库并被后续每次写复制进 history。
+    ensure_marker_text_sizes(
+        payload.content.as_ref(),
+        payload.picture.as_ref(),
+        payload.video_path.as_ref(),
+    )?;
     // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
     // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
     // 默认等级 Visible(0)。
@@ -897,6 +904,33 @@ pub async fn do_add_single(
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
+/// 单个点位文本字段的字节上限（round-9 P2）：`content` / `picture` / `videoPath` 在库里是 TEXT，写路径原先没有上限——16 MiB 的请求体能塞满一行，再被每次 update/tweak 复制进 `history`（TEXT，无保留策略），容易把表撑爆。64 KiB 足以覆盖真实点位描述（线上极值约 10 KB）。
+const MARKER_TEXT_FIELD_MAX_BYTES: usize = 64 * 1024;
+
+/// 校验点位文本字段大小；超限按业务错误拒绝（而不是让 DB 报 22001）。
+fn ensure_marker_text_sizes(
+    content: Option<&String>,
+    picture: Option<&String>,
+    video_path: Option<&String>,
+) -> Result<()> {
+    for (field, value) in [
+        ("content", content),
+        ("picture", picture),
+        ("videoPath", video_path),
+    ] {
+        if let Some(value) = value
+            && value.len() > MARKER_TEXT_FIELD_MAX_BYTES
+        {
+            return Err(DomainError::Business(format!(
+                "{field} 超过大小上限（{} KiB），请精简后再试",
+                MARKER_TEXT_FIELD_MAX_BYTES / 1024
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn do_update_single(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -925,6 +959,12 @@ pub async fn do_update_single(
     {
         return Err(DomainError::Business("无权操作该点位".into()).into());
     }
+    // 文本字段大小上限（round-9 P2）：放进 history 之前先拒绝超大内容。
+    ensure_marker_text_sizes(
+        payload.content.as_ref(),
+        payload.picture.as_ref(),
+        payload.video_path.as_ref(),
+    )?;
     let old_extra = m.extra.clone();
     let old_version = m.version;
     // 乐观锁（Java @Version）：携带版本时先比对当前库内版本，冲突同文案报错；

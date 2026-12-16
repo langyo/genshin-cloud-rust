@@ -33,13 +33,11 @@ use sea_orm::prelude::*;
 use _database::models::system::sys_user as sys_user_model;
 use _utils::{errors::DomainError, jwt::AuthInfo};
 
-/// 是否为唯一约束冲突（PG 23505 / sea-orm `DbErr::RecordNotInserted` 或
-
-/// `Query` 里带 `duplicate key value violates unique constraint`）。
+/// 是否为唯一约束冲突（PG 23505，或错误文本里带 `duplicate key value
+/// violates unique constraint`）。
 ///
-/// 并发「先查后插」落败方靠它转成业务语义（round-9 P2：业务键已加部分唯一索引），
-
-/// 而不是把 23505 当成通用内部错误回 `请求失败`。
+/// 并发「先查后插」的落败方靠它转成业务语义（round-9 P2：业务键已加部分唯一
+/// 索引），而不是把 23505 当成通用内部错误回 `请求失败`。
 pub(super) fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
     let text = error.to_string();
     text.contains("23505")

@@ -126,7 +126,7 @@ pub const EXPECTED_UNIQUE_INDEXES: &[(&str, &str, &str)] = &[
     (
         "uq_item_area_public_live",
         "item_area_public",
-        r#"("item_id", "area_id") WHERE "del_flag" = false"#,
+        r#"("item_id") WHERE "del_flag" = false"#,
     ),
     (
         "uq_tag_type_link_live",

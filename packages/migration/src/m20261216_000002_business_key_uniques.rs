@@ -24,11 +24,13 @@ const UNIQUES: &[(&str, &str, &str, &str)] = &[
         r#"("item_id", "type_id")"#,
         r#""item_id", "type_id""#,
     ),
+    // `item_area_public` 是「该物品对所有地区公开」的标记表，只有 item_id 一列
+    // （没有 area_id），唯一键就是物品本身。
     (
         "uq_item_area_public_live",
         "item_area_public",
-        r#"("item_id", "area_id")"#,
-        r#""item_id", "area_id""#,
+        r#"("item_id")"#,
+        r#""item_id""#,
     ),
     (
         "uq_tag_type_link_live",
@@ -98,6 +100,57 @@ mod tests {
                 "{columns}"
             );
             assert!(!key.is_empty(), "{table} needs a dedupe key");
+        }
+    }
+
+    /// 索引列必须真的存在于对应实体上——`item_area_public` 只有 `item_id`
+    /// （没有 `area_id`），写错列名会在真实迁移时以 `column does not exist`
+    /// 阻断整条链（第九轮已发生过一次）。
+    #[test]
+    fn indexed_columns_exist_on_their_entities() {
+        use sea_orm_migration::sea_orm::{EntityTrait, Schema};
+
+        /// 从实体生成的建表语句里取列名集合——与迁移真正执行的 DDL 同源，
+        /// 因此「实体没有这一列」一定会在这里被抓住。
+        fn columns_of<E: EntityTrait>() -> Vec<String> {
+            let stmt = Schema::new(sea_orm_migration::sea_orm::DbBackend::Postgres)
+                .create_table_from_entity(E::default());
+            stmt.get_columns()
+                .iter()
+                .map(|col| col.get_column_name().to_string())
+                .collect()
+        }
+
+        for (name, table, columns, _) in UNIQUES {
+            let cols: Vec<&str> = columns
+                .trim_matches(|c| c == '(' || c == ')')
+                .split(',')
+                .map(|col| col.trim().trim_matches('"'))
+                .collect();
+            for col in cols {
+                let present = match *table {
+                    "tag" => columns_of::<_database::models::tag::tag::Entity>()
+                        .iter()
+                        .any(|name| name == col),
+                    "item_type_link" => {
+                        columns_of::<_database::models::item::item_type_link::Entity>()
+                            .iter()
+                            .any(|name| name == col)
+                    },
+                    "item_area_public" => {
+                        columns_of::<_database::models::area::item_area_public::Entity>()
+                            .iter()
+                            .any(|name| name == col)
+                    },
+                    "tag_type_link" => {
+                        columns_of::<_database::models::tag::tag_type_link::Entity>()
+                            .iter()
+                            .any(|name| name == col)
+                    },
+                    other => panic!("unexpected table in {name}: {other}"),
+                };
+                assert!(present, "{table}.{col} does not exist ({name})");
+            }
         }
     }
 }
