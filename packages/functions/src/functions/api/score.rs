@@ -602,20 +602,38 @@ pub async fn do_get_score_data(
         std::collections::HashMap::new();
     if !user_ids.is_empty() {
         use sea_orm::{ColumnTrait, QueryFilter};
-        let users = sys_user_model::Entity::find()
-            .filter(sys_user_model::Column::Id.is_in(&user_ids))
-            .all(db)
-            .await?;
+        // 按 1000 分块（round-9 P2）：贡献者可达 limit(100_000) 量级，一次性
+        // `IN (...)` 会超出 PG 的绑定参数上限（65535）直接 500。分块后与
+        // `sys_user_map` 的做法一致。
+        let mut users = Vec::with_capacity(user_ids.len());
+        for chunk in user_ids.chunks(1000) {
+            users.extend(
+                sys_user_model::Entity::find()
+                    .filter(sys_user_model::Column::Id.is_in(chunk.to_vec()))
+                    .all(db)
+                    .await?,
+            );
+        }
+        // 与 `sys_user_map` 同一口径：低权角色拿不到联系方式（round-9 P2）。
+        let contact_visible = !matches!(
+            _auth.info.role_id,
+            _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
+        );
         for u in users {
+            let (qq, phone, remark) = if contact_visible {
+                (u.qq, u.phone, u.remark)
+            } else {
+                (None, None, None)
+            };
             user_infos.insert(
                 u.id,
                 _utils::models::SysUserSmallVo {
                     username: Some(u.username),
                     nickname: u.nickname,
-                    qq: u.qq,
-                    phone: u.phone,
+                    qq,
+                    phone,
                     logo: u.logo,
-                    remark: u.remark,
+                    remark,
                 },
             );
         }

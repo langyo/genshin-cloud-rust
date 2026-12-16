@@ -243,7 +243,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
 
                             let mut builder = Response::builder().status(status);
                             for (k, v) in headers.iter() {
-                                if k != "transfer-encoding" && k != "content-length" {
+                                if is_passthrough_response_header(k.as_str()) {
                                     builder = builder.header(k, v);
                                 }
                             }
@@ -281,6 +281,30 @@ pub(super) fn cdn_proxy() -> axum::Router {
             },
         )
         .with_state(client)
+}
+
+/// 上游响应头里哪些可以原样透传。
+///
+/// 排除的几类（round-9 P2）：
+/// - `transfer-encoding` / `content-length`：分帧由本服务的流式 body 决定；
+/// - `set-cookie`：会以本服务域名种下上游的 cookie（会话固定 / 第三方跟踪）；
+/// - `access-control-*`：CORS 由本服务统一给（通配 + 不带凭据）；
+/// - `x-content-type-options` / `x-frame-options` / `content-security-policy`：
+///   安全头由本服务统一给，上游不应覆盖。
+fn is_passthrough_response_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "transfer-encoding"
+            | "content-length"
+            | "set-cookie"
+            | "access-control-allow-origin"
+            | "access-control-allow-credentials"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
+            | "x-content-type-options"
+            | "x-frame-options"
+            | "content-security-policy"
+    )
 }
 
 /// 已解析的 `CDN_UPSTREAM`：通用代理只改 path/query，host 恒为它自己。
@@ -341,7 +365,7 @@ fn bz2_bump(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMG_PROXY_ALLOWED_HOSTS, UpstreamUrl, url_host};
+    use super::{IMG_PROXY_ALLOWED_HOSTS, UpstreamUrl, is_passthrough_response_header, url_host};
 
     /// 白名单 host 解析必须与 reqwest 的 WHATWG 解析一致：反斜杠 userinfo
     /// 绕过（`http://127.0.0.1\@allowed`）必须解析成内网 Host 而不是 allowed。
@@ -449,6 +473,38 @@ mod tests {
                 UpstreamUrl::new(raw).join_path("/x").is_none(),
                 "{raw:?} must not be usable"
             );
+        }
+    }
+
+    /// 回归（round-9 P2）：上游的会话/安全类响应头不得透传——`Set-Cookie` 会以
+    /// 本服务域名种 cookie，CORS 与安全头由本服务统一给，分帧头由流式 body 决定。
+    #[test]
+    fn upstream_response_headers_filter_the_dangerous_ones() {
+        for blocked in [
+            "set-cookie",
+            "Set-Cookie",
+            "SET-COOKIE",
+            "transfer-encoding",
+            "content-length",
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "x-content-type-options",
+            "x-frame-options",
+            "content-security-policy",
+        ] {
+            assert!(
+                !is_passthrough_response_header(blocked),
+                "{blocked} must not be relayed from the upstream"
+            );
+        }
+        for allowed in [
+            "content-type",
+            "etag",
+            "last-modified",
+            "cache-control",
+            "content-encoding",
+        ] {
+            assert!(is_passthrough_response_header(allowed), "{allowed}");
         }
     }
 }

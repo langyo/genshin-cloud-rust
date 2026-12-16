@@ -935,28 +935,30 @@ async fn item_add_accepts_null_fields_like_java() {
         .expect("seed user");
     let auth = auth(uid, SystemUserRole::MapManager);
     // 新增要求 area 必须存在（round-9 P2：库层无外键后，查不到就静默放行会写出
-    // 不可达的孤儿物品），这里先播种用例引用的 area 1。
-    area_model::Entity::insert(area_model::ActiveModel {
-        version: Set(1),
-        id: Set(1),
-        create_time: Set(chrono::Utc::now().naive_utc()),
-        update_time: Set(None),
-        creator_id: Set(Some(uid)),
-        updater_id: Set(Some(uid)),
-        del_flag: Set(false),
-        name: Set("mkadd_area".into()),
-        code: Set(Some("C:MKT".into())),
-        content: Set(Some(String::new())),
-        icon_id: Set(0),
-        parent_id: Set(-1),
-        is_final: Set(true),
-        hidden_flag: Set(_utils::types::HiddenFlag::Visible),
-        sort_index: Set(0),
-        special_flag: Set(0),
-    })
-    .exec(db)
-    .await
-    .expect("seed area");
+    // 不可达的孤儿物品），这里播种用例引用的全部地区（1、2、3）。
+    for area_id in [1i64, 2, 3] {
+        area_model::Entity::insert(area_model::ActiveModel {
+            version: Set(1),
+            id: Set(area_id),
+            create_time: Set(chrono::Utc::now().naive_utc()),
+            update_time: Set(None),
+            creator_id: Set(Some(uid)),
+            updater_id: Set(Some(uid)),
+            del_flag: Set(false),
+            name: Set(format!("mkadd_area_{area_id}")),
+            code: Set(Some(format!("C:MKT{area_id}"))),
+            content: Set(Some(String::new())),
+            icon_id: Set(0),
+            parent_id: Set(-1),
+            is_final: Set(true),
+            hidden_flag: Set(_utils::types::HiddenFlag::Visible),
+            sort_index: Set(0),
+            special_flag: Set(0),
+        })
+        .exec(db)
+        .await
+        .expect("seed area");
+    }
 
     let parse_add = |body: serde_json::Value| -> _utils::models::item::ItemAddRequest {
         serde_json::from_value(body).expect("item add body must parse")
