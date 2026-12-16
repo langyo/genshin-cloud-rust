@@ -33,6 +33,14 @@ just test          # cargo test --workspace --all-targets --no-fail-fast
 just ci            # fmt-check + clippy + check + test (the local CI mirror)
 ```
 
+The Markdown / `Cargo.toml` parts of `just fmt` and `just fmt-check` come from
+the shared celestia-devtools recipes (`just fetch` stages them into the
+gitignored `.just/`). On a fresh clone without that staging they do not exist
+and `just fmt-check` fails with `justfile does not contain recipe
+`fmt-markdown``. Use `cargo fmt --all -- --check` and `cargo fmt --all` instead:
+those are what CI actually enforces, and CI's hygiene job runs
+`celestia-devtools init` before checking the shared recipes.
+
 `just` uses verb-first dispatch (`just <verb> [target]`), so `just build`,
 `just test`, `just dev` all do what you would expect.
 

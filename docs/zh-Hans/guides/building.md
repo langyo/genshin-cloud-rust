@@ -34,6 +34,14 @@ just ci            # fmt-check + clippy + check + test（CI 等价）
 just fmt           # cargo fmt + Markdown 格式化
 ```
 
+`just fmt` / `just ci` 里的 Markdown 与 Cargo.toml 排版来自 celestia-devtools 的
+共享 recipe（`just fetch` 暂存到 gitignored 的 `.just/`）。**未暂存时**这两个
+recipe 不存在，`just fmt-check` 会报 `justfile does not contain recipe
+\`fmt-markdown\``——此时用 `cargo fmt --all -- --check` 与 `cargo fmt --all`
+代替，它们就是 CI 真正强制的部分；本仓库的 `fmt-check` 在未暂存 `.just/` 的
+干净克隆上不可用是已知限制（不阻塞，CI 的 hygiene job 会先 `celestia-devtools
+init` 再检查）。
+
 ## `.env` 文件
 
 在仓库根目录创建 `.env`（供 `just dev`、`scripts/*.py` 与 `docker compose`
