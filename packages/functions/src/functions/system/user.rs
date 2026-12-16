@@ -429,7 +429,7 @@ pub async fn do_update(
         && let Some(rid) = role_id
         && old_role != rid
     {
-        let _ = revoke_user_sessions(db, id).await;
+        revoke_user_sessions(db, id).await?;
     }
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -489,7 +489,7 @@ pub async fn do_update_password(
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 改密成功后吊销该用户全部会话（含其他设备）：已签发 token 一律失效。
     // Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, user_id).await;
+    revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -522,7 +522,7 @@ pub async fn do_update_password_by_admin(
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 管理员重置密码后吊销该用户全部会话，旧 token 一律失效（无旧密码
     // 校验的管理员通道同样生效）。Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, user_id).await;
+    revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -533,7 +533,7 @@ pub async fn do_delete(db: &DatabaseConnectionMap, _auth: AuthInfo, work_id: i64
         .await?;
     // 删除后吊销该用户全部 Redis 会话：软删用户的 token 靠缓存 VO 仍能
     // 最长有效 15 天，必须立即失效。Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, work_id).await;
+    revoke_user_sessions(db, work_id).await?;
     Ok(())
 }
 
@@ -632,15 +632,20 @@ pub async fn do_list(
 /// 否则 Redis 中缓存的用户 VO 快照最长还能续命 15 天（被删/降权用户继续持有
 /// 旧权限、改密后旧设备仍可访问）。用 SCAN + pipeline 而非 KEYS：KEYS 会阻塞
 /// Redis 主线程（大 key 空间下长时间阻塞），SCAN 按游标分批遍历，收集后一次
-/// pipeline 删除。Redis 不可用时退化为无操作（与 oauth 的降级策略一致）。
+/// pipeline 删除。
+///
+/// Redis 不可用时**不再静默成功**（round-9 P2）：吊销是「降权 / 改密 / 删号 /
+/// 踢出」这几条安全路径的唯一生效手段，调用方据此判断操作是否真的落地。
+/// `REDIS_REQUIRED=true` 时连不上 Redis 直接返回错误（调用方随之上抛，管理端
+/// 看到失败而不是假的成功）；未强制时降级但打 ERROR 日志，让运维能在日志里
+/// 发现「这次吊销没生效」，而不是无声无息。
 pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i64) -> Result<()> {
+    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let Some(pool) = &db.redis_conn else {
-        // Redis 不可用时退化为无操作（与 oauth 的降级策略一致）
-        return Ok(());
+        return revoke_unavailable(user_id, redis_required, "no Redis connection configured");
     };
     let Some(mut redis_conn) = pool.connection().await else {
-        // Redis 连接失败同样降级（与 oauth 的降级策略一致）
-        return Ok(());
+        return revoke_unavailable(user_id, redis_required, "Redis connection failed");
     };
 
     let access_prefix = format!("jwt:access:{user_id}:*");
@@ -656,6 +661,22 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
         }
         pipe.query_async::<()>(&mut redis_conn).await?;
     }
+    Ok(())
+}
+
+/// 吊销无法执行时的统一处置：`REDIS_REQUIRED=true` → 返回错误（让上层操作失败，
+/// 避免「改密成功但旧令牌仍有效」）；否则降级并打 ERROR 日志。
+fn revoke_unavailable(user_id: i64, redis_required: bool, reason: &str) -> Result<()> {
+    if redis_required {
+        return Err(anyhow!(
+            "cannot revoke sessions for user {user_id}: {reason}"
+        ));
+    }
+    tracing::error!(
+        user_id,
+        reason,
+        "session revocation could not reach Redis; stale tokens stay valid until expiry"
+    );
     Ok(())
 }
 

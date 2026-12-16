@@ -99,7 +99,7 @@ pub async fn do_list(
         })
         .collect();
 
-    let users = crate::functions::api::sys_user_map(db, &user_ids).await?;
+    let users = crate::functions::api::sys_user_map(db, &user_ids, _auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(serde_json::json!({
         "total": total,
         "size": window.size,

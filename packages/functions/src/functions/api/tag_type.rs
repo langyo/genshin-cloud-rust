@@ -58,7 +58,7 @@ pub async fn do_add(
     // 父级不再是末端（Java updateTagTypeIsFinal）
     set_parent_is_final(&txn, payload.parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -147,7 +147,7 @@ pub async fn do_update(
 
     tag_type_model::Entity::update_safety_strict(am, &txn).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -305,7 +305,7 @@ pub async fn do_delete(
     // 失败就会永久留下错误派生值且无法回滚。
     recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,

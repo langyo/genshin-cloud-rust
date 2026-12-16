@@ -166,7 +166,7 @@ pub async fn do_add(
     // 地区的 flag / is_final / 层级都参与 item_doc 与 marker_doc 的分组键，
     // 新增地区（含复制公共物品）必须让档案缓存失效，否则其它副本在 TTL 内
     // 继续下发旧分组。
-    super::binary_doc::invalidate_doc_cache(map).await;
+    super::binary_doc::invalidate_doc_cache_debounced(map).await;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
@@ -325,7 +325,7 @@ pub async fn do_update(
     }
     txn.commit().await?;
     // 地区 update 会改 flag / is_final / parentId，全部参与档案分组。
-    super::binary_doc::invalidate_doc_cache(map).await;
+    super::binary_doc::invalidate_doc_cache_debounced(map).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -469,7 +469,7 @@ pub async fn do_list(
         user_ids.extend(it.updater_id);
         ret.push(area_to_vo(it));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(AreaListResponse(ret))).with_users(users))
 }
 
@@ -494,7 +494,7 @@ pub async fn do_get(
     let mut user_ids: HashSet<i64> = HashSet::new();
     user_ids.extend(item.creator_id);
     user_ids.extend(item.updater_id);
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     let vo = area_to_vo(&item);
     Ok(CommonResponse::new(Ok(vo)).with_users(users))
 }
@@ -564,7 +564,7 @@ pub async fn do_delete(
     recalc_is_final(&txn, parent_area_id).await?;
     txn.commit().await?;
     // 级联软删会移除物品与点位，并改动父级 is_final——档案分组随之变化。
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 

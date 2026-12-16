@@ -382,7 +382,9 @@ fn history_row(id: i64, creator_id: Option<i64>, updater_id: Option<i64>) -> his
         content: "{}".into(),
         md5: Some("0123456789abcdef0123456789abcdef".into()),
         t_id: 100 + id,
-        history_type: Some(HistoryOperationType::Position),
+        // 物品类历史：可见性只看内容 flag，不触发生效可见性链路（本用例测的是
+        // 分页与信封形状）。
+        history_type: Some(HistoryOperationType::Item),
         ipv4: None,
         edit_type: HistoryEditType::Modified,
     }
@@ -1989,11 +1991,23 @@ async fn marker_link_list_matches_java_vo_with_nullable_extra() {
             marker_linkage_row(1, 10, 20, None),
             marker_linkage_row(2, 20, 30, Some(json!({"label": "portal"}))),
         ]])
-        // visibility query for the referenced marker ids (10, 20, 30)
+        // 生效可见性（round-9 P1-03）的查询链：候选点位 → marker_item_link →
+        // item（marker_item_map 取 icon）→ item_area_map → area_flag_maps →
+        // 点位原始 flag。零值夹具让三个点位都落在「可见」集合里，从而保住
+        // grp-1 的关联（本用例测的是 VO 形状）。
+        .append_query_results([vec![marker_id_row(10), marker_id_row(20), marker_id_row(30)]])
         .append_query_results([vec![
-            marker_id_row(10),
-            marker_id_row(20),
-            marker_id_row(30),
+            marker_item_link_row(1, 10, 1),
+            marker_item_link_row(2, 20, 1),
+            marker_item_link_row(3, 30, 1),
+        ]])
+        .append_query_results([vec![item_row(1, 0, Some(1), None)]])
+        .append_query_results([vec![item_row(1, 0, Some(1), None)]])
+        .append_query_results([vec![area_row(1, Some(1), None)]])
+        .append_query_results([vec![
+            marker_row(10, Some(1), None),
+            marker_row(20, Some(1), None),
+            marker_row(30, Some(1), None),
         ]]);
     let db = db_map(mock);
 

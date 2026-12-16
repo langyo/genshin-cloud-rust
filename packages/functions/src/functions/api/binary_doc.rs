@@ -93,14 +93,24 @@ static BIN_CACHE: Lazy<moka::future::Cache<String, CachedPage>> = Lazy::new(|| {
 /// `link:graph`) that encodes the domain + group/page identity, so each page
 /// is computed at most once per TTL window.
 pub async fn get_or_compute(
+    db: &DatabaseConnectionMap,
     key: String,
     compute: impl std::future::Future<Output = anyhow::Result<CachedPage>>,
 ) -> anyhow::Result<CachedPage> {
-    if let Some(cached) = BIN_CACHE.get(&key).await {
+    // 页键带 epoch（round-9 P2）：旧实现用裸 key（`icon:all`）。写操作清的是
+    // **当前**条目，但一次落在冷计算窗口里的写会让随后恢复的协程把**写前**
+    // 的页插回去——下一个请求读到这份旧页、以「epoch 未变」通过外层复检，
+    // 于是旧页被固化进结果缓存与 Redis（最长 2h）。键里带 epoch 后，这种
+    // 回填天然落在旧 epoch 下，再也不会被任何新请求命中。
+    let cache_key = match redis_epoch(db).await {
+        Some(epoch) => format!("{epoch}:{key}"),
+        None => key.clone(),
+    };
+    if let Some(cached) = BIN_CACHE.get(&cache_key).await {
         return Ok(cached);
     }
     let page = compute.await?;
-    BIN_CACHE.insert(key, page.clone()).await;
+    BIN_CACHE.insert(cache_key, page.clone()).await;
     Ok(page)
 }
 
@@ -156,14 +166,21 @@ impl From<RedisResultEntry> for ResultEntry {
     }
 }
 
-/// Current Redis epoch (1 when unset). `None` when Redis is unavailable.
+/// Current Redis epoch (1 when the key is genuinely absent).
+///
+/// **`None` means "Redis is unusable right now"** (no connection, or the GET
+/// failed) — it is NOT the same as "key absent" (round-9 P2). 旧实现把
+/// `Err` 与 `Ok(None)` 合并成 `None` 后回落 `Some(1)`：Redis 抖动时读到的
+/// 是 epoch=1 的旧键（首小时内一定还在 TTL 内），等于把陈旧档案当成新鲜
+/// 结果返回，并可能写进 epoch=1 命名空间等下���次抖动再读出来。现在区分
+/// 两者：命令失败直接放弃 Redis 层（调用方退回进程内缓存 / 重新计算）。
 async fn redis_epoch(db: &DatabaseConnectionMap) -> Option<i64> {
     let mut c = db.redis_conn.as_ref()?.connection().await?;
-    let epoch: Option<i64> = c.get(REDIS_EPOCH_KEY).await.ok().flatten();
-    match epoch {
-        Some(e) => Some(e),
-        None => {
-            // First touch: initialize under NX so concurrent replicas agree.
+    let raw: Result<Option<i64>, redis::RedisError> = c.get(REDIS_EPOCH_KEY).await;
+    match raw {
+        Ok(Some(e)) => Some(e),
+        // 明确不存在：初始化（NX 保证并发副本收敛到同一个值）。
+        Ok(None) => {
             let _: Result<i64, redis::RedisError> = c
                 .set_options(
                     REDIS_EPOCH_KEY,
@@ -173,12 +190,24 @@ async fn redis_epoch(db: &DatabaseConnectionMap) -> Option<i64> {
                 .await;
             Some(1)
         },
+        // 命令失败：无法判定 epoch，放弃 Redis 层而不是猜成 1。
+        Err(error) => {
+            tracing::warn!(%error, "binmd5 epoch read failed; skipping the Redis cache layer");
+            None
+        },
     }
 }
 
-/// Try to load the result set for `key` from Redis.
-async fn redis_load(db: &DatabaseConnectionMap, key: &str) -> Option<Vec<ResultEntry>> {
-    let epoch = redis_epoch(db).await?;
+/// Try to load the result set for `key` from Redis under `epoch`.
+///
+/// `epoch` 由调用方传入（已经读过一次）：两次独立读取会让「读 epoch → 写方
+/// 失效 → 读数据」这个窗口读到旧 epoch 的条目（round-9 P2）。
+async fn redis_load(
+    db: &DatabaseConnectionMap,
+    key: &str,
+    epoch: Option<i64>,
+) -> Option<Vec<ResultEntry>> {
+    let epoch = epoch?;
     let mut c = db.redis_conn.as_ref()?.connection().await?;
     let raw: Option<String> = c
         .get(format!("{REDIS_RESULT_PREFIX}{epoch}:{key}"))
@@ -190,8 +219,15 @@ async fn redis_load(db: &DatabaseConnectionMap, key: &str) -> Option<Vec<ResultE
 }
 
 /// Store the result set for `key` in Redis (best-effort; Redis may be down).
-async fn redis_store(db: &DatabaseConnectionMap, key: &str, entries: &[ResultEntry]) {
-    let Some(epoch) = redis_epoch(db).await else {
+async fn redis_store(
+    db: &DatabaseConnectionMap,
+    key: &str,
+    epoch: Option<i64>,
+    entries: &[ResultEntry],
+) {
+    // epoch 为 None = 读不到（Redis 不可用）：不写，避免把结果落到一个
+    // 可能与真实 epoch 不符的命名空间里。
+    let Some(epoch) = epoch else {
         return;
     };
     let Some(pool) = db.redis_conn.as_ref() else {
@@ -225,6 +261,47 @@ async fn redis_store(db: &DatabaseConnectionMap, key: &str, entries: &[ResultEnt
             REDIS_RESULT_TTL_SECS,
         )
         .await;
+}
+
+/// 失效请求的尾沿去抖窗口（round-9 P2）。
+///
+/// 旧实现是「每次写立即 `invalidate_all`」：16 个结果键全部打冷，而同一写
+/// 路径的 WS 广播却是 30s 尾沿去抖。批量编辑时每次写都让任何一次重算作废，
+/// 缓存永远热不起来，所有读者（含访客）都在等全表扫描。这里对齐广播的窗口：
+/// 写操作只「标记脏」，窗口内最后一次写静默满窗口后才真正失效一次。
+///
+/// 语义取舍：窗口内读者可能拿到最多 `window` 的旧数据——与写路径已有的
+/// Kafka/WS 去抖一致，且远小于原来的 3600s TTL。
+const INVALIDATE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(30);
+
+/// 挂起的失效任务（已去抖）：存在即表示窗口内已经排了一次全局失效。
+static PENDING_INVALIDATE: Lazy<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+    Lazy::new(|| std::sync::Mutex::new(None));
+
+/// 写路径调用：把「全局失效」延后到 `INVALIDATE_DEBOUNCE_WINDOW` 之后的尾沿。
+///
+/// 没有 Tokio 运行时（纯同步单测）时立即失效，语义不丢。
+pub fn invalidate_all_debounced(db: &DatabaseConnectionMap) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // 同步上下文无法 spawn：退化成「标记脏 + 清本进程」，下一次请求重算。
+        BIN_CACHE.invalidate_all();
+        RESULT_CACHE.invalidate_all();
+        return;
+    };
+    let db = db.clone();
+    let mut pending = PENDING_INVALIDATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(previous) = pending.replace(handle.spawn(async move {
+        tokio::time::sleep(INVALIDATE_DEBOUNCE_WINDOW).await;
+        invalidate_all(&db).await;
+        *PENDING_INVALIDATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    })) {
+        // 尾沿：取消上一次待发任务，重新计时（与 ws_broadcast_debounced 同规则）。
+        previous.abort();
+    }
 }
 
 /// Drop every cached page (in-process + Redis across replicas).
@@ -263,6 +340,20 @@ pub async fn invalidate_doc_cache(db: &DatabaseConnectionMap) {
     invalidate_all(db).await;
 }
 
+/// 写路径用的去抖版：把「全局失效」延后到窗口之后的尾沿（round-9 P2）。
+///
+/// 写路径原先每次写都立即 `invalidate_all`（16 个结果键全部打冷），而同一
+/// 写路径的 WS 广播却是 30s 尾沿去抖——批量编辑时每次写都让任何重算作废，
+/// 缓存永远热不起来，所有读者都在等全表扫描。这里对齐广播的窗口语义：
+/// 写只排队，窗口内最后一次写满 30s 后失效一次。窗口内读者最多拿到 30s
+/// 的旧档案（原 TTL 3600s，且写路径本就有 30s 去抖的缓存清理广播）。
+///
+/// `/api/cache/*` 与 `/api/app/trigger/update` 这类「管理员显式要求立即清」
+/// 的入口继续用 `invalidate_all`。
+pub async fn invalidate_doc_cache_debounced(db: &DatabaseConnectionMap) {
+    invalidate_all_debounced(db);
+}
+
 /// Result-level cache entry: one page's md5 metadata plus its compressed
 /// bytes, so both the md5-list and the bin-fetch endpoints can be served
 /// without any database scan on a warm hit.
@@ -292,8 +383,14 @@ pub struct ResultEntry {
 const RESULT_KEY_INVENTORY: u64 = 4 + 3 * (2 + 2);
 const RESULT_CACHE_CAPACITY: u64 = RESULT_KEY_INVENTORY * 4;
 
+///
+/// **键里带 epoch**（round-9 P2）：`invalidate_all` 在其它副本上只做 Redis
+/// `INCR`，进程内 moka 无从得知——旧实现用裸 key（`marker:result`），于是
+/// 写操作后其它副本会继续吐最长 1 小时的陈旧档案（含刚被隐藏的内容）。
+/// 把 epoch 拼进 key 后，epoch 一变旧条目再也命不中，等价于全副本同时失效。
 static RESULT_CACHE: Lazy<moka::future::Cache<String, Vec<ResultEntry>>> = Lazy::new(|| {
     moka::future::Cache::builder()
+        // 每个逻辑键在若干 epoch 下各留一份：容量按「逻辑键数 × 4」给足。
         .max_capacity(RESULT_CACHE_CAPACITY)
         .time_to_live(Duration::from_secs(3600))
         .build()
@@ -333,28 +430,37 @@ pub async fn get_result_cached(
     key: String,
     compute: impl std::future::Future<Output = anyhow::Result<Vec<ResultEntry>>>,
 ) -> anyhow::Result<Vec<ResultEntry>> {
-    if let Some(cached) = RESULT_CACHE.get(&key).await {
+    // epoch 参与两层缓存的 key（round-9 P2）：其它副本的写操作只做 Redis
+    // `INCR`，进程内 moka 靠 key 变化失效，不依赖任何跨进程广播。
+    // Redis 不可用（含瞬时命令失败）时不参与——此时无跨副本失效语义，
+    // 进程内缓存按 TTL 自然收敛，单副本部署不受影响。
+    let epoch = redis_epoch(db).await;
+    let cache_key = match epoch {
+        Some(epoch) => format!("{epoch}:{key}"),
+        None => key.clone(),
+    };
+    if let Some(cached) = RESULT_CACHE.get(&cache_key).await {
         return Ok(cached);
     }
     // 同一 key 的并发冷未命中在此串行化；拿到锁后胜者可能已经回填了
     // moka / Redis，所以先复查两级缓存再决定是否真的计算。
-    let lock = compute_lock(&key);
+    let lock = compute_lock(&cache_key);
     let _guard = lock.lock().await;
-    if let Some(cached) = RESULT_CACHE.get(&key).await {
+    if let Some(cached) = RESULT_CACHE.get(&cache_key).await {
         return Ok(cached);
     }
-    if let Some(entries) = redis_load(db, &key).await {
-        RESULT_CACHE.insert(key.clone(), entries.clone()).await;
+    if let Some(entries) = redis_load(db, &key, epoch).await {
+        RESULT_CACHE
+            .insert(cache_key.clone(), entries.clone())
+            .await;
         return Ok(entries);
     }
-    // compute 前记录 epoch：compute 期间若有写操作 invalidate（bump epoch），
-    // 计算结果是陈旧数据，复检不一致则丢弃回填（下次请求自然重新计算），
-    // 防止「失效 = 没失效」竞态把旧结果写进新 epoch 键。
-    let epoch_before = redis_epoch(db).await;
     let result = compute.await?;
-    if redis_epoch(db).await == epoch_before {
-        RESULT_CACHE.insert(key.clone(), result.clone()).await;
-        redis_store(db, &key, &result).await;
+    // 落盘前复检 epoch：compute 期间若有写操作失效，这份结果是陈旧的，
+    // 只返回给本次调用方、不写回任何一层缓存（下次请求自然重算）。
+    if redis_epoch(db).await == epoch {
+        RESULT_CACHE.insert(cache_key, result.clone()).await;
+        redis_store(db, &key, epoch, &result).await;
     }
     Ok(result)
 }

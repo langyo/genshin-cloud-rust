@@ -59,6 +59,7 @@ pub async fn do_all_bin(db: &DatabaseConnectionMap, _auth: AuthInfo) -> Result<V
 /// Compute (and cache) the single icon blob.
 async fn icon_result(db: &DatabaseConnectionMap) -> Result<ResultEntry> {
     let entries = get_result_cached(db, "icon:result".into(), async {
+        let map_db = db;
         let db = &db.pg_conn;
         // 主键升序：无 ORDER BY 时行序取决于物理布局，同一份数据在不同进程 /
         // VACUUM 之后可能不同，blob 的 MD5 会无故漂移。
@@ -105,7 +106,7 @@ async fn icon_result(db: &DatabaseConnectionMap) -> Result<ResultEntry> {
             })
             .collect();
         let (compressed, md5_hex) = serialize_compress_md5(&vos)?;
-        let page = get_or_compute("icon:all".to_string(), async {
+        let page = get_or_compute(map_db, "icon:all".to_string(), async {
             Ok(CachedPage {
                 md5: md5_hex,
                 time: chrono::Utc::now().timestamp_millis(),

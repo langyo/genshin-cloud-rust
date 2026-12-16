@@ -302,7 +302,8 @@ pub const EXPECTED_VARCHAR_LENGTHS: &[(&str, &str, i32)] = &[
     ("area", "code", 255),
     ("area", "content", 255),
     ("area", "name", 255),
-    ("history", "ipv4", 32),
+    // 45 = IPv6 文本上限（39）+ 方括号/端口余量，见 m20261216_000001。
+    ("history", "ipv4", 45),
     ("history", "md5", 255),
     ("icon", "description", 255),
     ("icon", "tag", 255),
@@ -329,7 +330,7 @@ pub const EXPECTED_VARCHAR_LENGTHS: &[(&str, &str, i32)] = &[
     ("score_stat", "span", 255),
     ("sys_action_log", "action", 255),
     ("sys_action_log", "device_id", 500),
-    ("sys_action_log", "ipv4", 32),
+    ("sys_action_log", "ipv4", 45),
     ("sys_user", "nickname", 90),
     ("sys_user", "password", 255),
     ("sys_user", "phone", 90),
@@ -466,11 +467,11 @@ mod tests {
 
     #[test]
     fn varchar_lengths_use_java_domains() {
-        for (_, _, len) in EXPECTED_VARCHAR_LENGTHS {
-            assert!(
-                matches!(*len, 32 | 90 | 255 | 500),
-                "unexpected length {len}"
-            );
+        // 32/90/255/500 是 Java 侧的长度域；45 是本仓库后来扩宽的审计 IP 列
+        // （IPv6 文本最长 39，见 m20261216_000001_widen_audit_ip）。
+        for (table, column, len) in EXPECTED_VARCHAR_LENGTHS {
+            let allowed = matches!(*len, 32 | 45 | 90 | 255 | 500);
+            assert!(allowed, "unexpected length {len} at {table}.{column}");
         }
         // Name 域（Java varchar(90)）逐条核对。
         let name_domain: &[(&str, &str)] = &[

@@ -108,6 +108,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
             .expect("build img proxy client")
     };
     let upstream = cdn_upstream();
+    let upstream_url = UpstreamUrl::new(&upstream);
     let dadian_override = dadian_config_file();
 
     Router::new()
@@ -117,9 +118,17 @@ pub(super) fn cdn_proxy() -> axum::Router {
                 let client = client.clone();
                 let img_client = img_client.clone();
                 let upstream = upstream.clone();
+                let upstream_url = upstream_url.clone();
                 let dadian_override = dadian_override.clone();
                 async move {
-                    let path = req.uri().path().trim_start_matches("/cdn");
+                    // `nest_service("/cdn", ...)` 已经剥掉挂载前缀（axum 的
+                    // `StripPrefix`），这里拿到的就是 `/xxx`。**不能再 trim 一次**：
+                    // 旧实现 `trim_start_matches("/cdn")` 把 `GET /cdn/cdn@host/x`
+                    // 的内层路径 `/cdn@host/x` 再剥成 `@host/x`，拼出的
+                    // `https://upstream@host/x` 被 WHATWG 解析成「userinfo +
+                    // host=host」——未鉴权调用方即可让服务端去 GET 任意主机并把
+                    // 响应回传（SSRF）。
+                    let path = req.uri().path();
 
                     // Special case: serve locally generated dadian config
                     if path == "/dadian-preview.json.bz2" {
@@ -198,10 +207,20 @@ pub(super) fn cdn_proxy() -> axum::Router {
                             },
                         }
                     }
-                    // All other CDN paths: proxy to the configured upstream
-                    let url = format!("{upstream}{path}");
+                    // All other CDN paths: proxy to the configured upstream.
+                    // Host 只能来自 `CDN_UPSTREAM`：用 URL 解析 + set_path 拼，
+                    // 而不是字符串拼接——拼接时内层路径里的 `@` 会被解析成
+                    // userinfo 并改写 host（SSRF）。
+                    let Some(url) = upstream_url.join_path(path) else {
+                        return Response::builder()
+                            .status(502)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(axum::body::Body::from("CDN proxy error"))
+                            .unwrap()
+                            .into_response();
+                    };
 
-                    match client.get(&url).send().await {
+                    match client.get(url).send().await {
                         Ok(mut resp) => {
                             let status = resp.status();
                             let headers = resp.headers().clone();
@@ -264,6 +283,54 @@ pub(super) fn cdn_proxy() -> axum::Router {
         .with_state(client)
 }
 
+/// 已解析的 `CDN_UPSTREAM`：通用代理只改 path/query，host 恒为它自己。
+///
+/// 为什么不用 `format!("{upstream}{path}")`：字符串拼接会把内层路径里的
+/// `@` 变成 URL 的 userinfo 分隔符，`https://upstream@evil/x` 解析出的 host
+/// 是 `evil`——未鉴权调用方即可让本服务去 GET 任意主机（SSRF）。`set_path`
+/// 只会改写 path，host 由解析结果锁死；`//` 开头之类的畸形输入也被夹在
+/// 路径里而不是变成 authority。
+#[derive(Debug, Clone)]
+struct UpstreamUrl {
+    base: Option<reqwest::Url>,
+}
+
+impl UpstreamUrl {
+    fn new(raw: &str) -> Self {
+        let base = reqwest::Url::parse(raw).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host().is_some()
+        });
+        if base.is_none() {
+            log::error!("CDN_UPSTREAM is not a usable http(s) base URL; /cdn forwarding disabled");
+        }
+        Self { base }
+    }
+
+    /// 拼出上游 URL：`path` 必须以 `/` 开头（axum 剥前缀后即是），非法输入
+    /// 返回 `None`。内部路径段里的 `@`、`?`、`#`、`..` 都由 `Url` 规则处理，
+    /// 不会逃出 host。
+    fn join_path(&self, path: &str) -> Option<reqwest::Url> {
+        let mut url = self.base.clone()?;
+        // 去掉点段，避免 `../` 逃出上游前缀。
+        let mut segments: Vec<&str> = Vec::new();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {},
+                ".." => {
+                    segments.pop();
+                },
+                other => segments.push(other),
+            }
+        }
+        url.set_path(&format!("/{}", segments.join("/")));
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url)
+    }
+}
 /// Compress data with bz2 (pure Rust, no C dependency).
 fn bz2_bump(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
@@ -274,7 +341,7 @@ fn bz2_bump(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMG_PROXY_ALLOWED_HOSTS, url_host};
+    use super::{IMG_PROXY_ALLOWED_HOSTS, UpstreamUrl, url_host};
 
     /// 白名单 host 解析必须与 reqwest 的 WHATWG 解析一致：反斜杠 userinfo
     /// 绕过（`http://127.0.0.1\@allowed`）必须解析成内网 Host 而不是 allowed。
@@ -319,5 +386,69 @@ mod tests {
             IMG_PROXY_ALLOWED_HOSTS.contains(&_functions::functions::api::IMAGE_PROXY_TRIGGER_HOST),
             "the rewrite trigger host must be reachable through the image proxy"
         );
+    }
+
+    /// 回归：`nest_service` 已剥前缀，内层路径里的 `@` 不得改写 host。
+    /// 这是 round-9 P1-01：旧实现 `format!("{upstream}{path}")` 把
+    /// `GET /cdn/cdn@attacker/x` 变成 `https://upstream@attacker/x`，
+    /// 服务端真的去 GET attacker 并把响应原样回传（未鉴权 SSRF）。
+    #[test]
+    fn upstream_url_never_lets_the_path_redefine_the_host() {
+        let upstream = UpstreamUrl::new("https://v3.yuanshen.site");
+        for path in [
+            "/cdn@attacker.example/x",
+            "/cdn%2f@attacker.example/x",
+            "/@attacker.example/x",
+            "//attacker.example/x",
+            "/cdn@10.0.0.5:8443/",
+        ] {
+            let url = upstream.join_path(path).expect("valid upstream");
+            assert_eq!(
+                url.host_str(),
+                Some("v3.yuanshen.site"),
+                "path {path:?} must not move the host"
+            );
+            assert!(url.username().is_empty(), "path {path:?} produced userinfo");
+            assert!(
+                url.password().is_none(),
+                "path {path:?} produced a password"
+            );
+        }
+    }
+
+    /// 正常路径照旧转发，且点段不会逃出上游前缀。
+    #[test]
+    fn upstream_url_keeps_the_path_and_normalises_dot_segments() {
+        let upstream = UpstreamUrl::new("https://v3.yuanshen.site");
+        assert_eq!(
+            upstream.join_path("/marker/all").unwrap().as_str(),
+            "https://v3.yuanshen.site/marker/all"
+        );
+        assert_eq!(
+            upstream.join_path("/a/../b/./c").unwrap().as_str(),
+            "https://v3.yuanshen.site/b/c"
+        );
+        assert_eq!(
+            upstream.join_path("/").unwrap().as_str(),
+            "https://v3.yuanshen.site/"
+        );
+    }
+
+    /// 上游配置非法（空串 / 非 http(s) / 带 userinfo）时一律拒绝转发，
+    /// 而不是拼出一个畸形 URL。
+    #[test]
+    fn upstream_url_rejects_unusable_configuration() {
+        for raw in [
+            "",
+            "not a url",
+            "file:///etc",
+            "https://user:pass@v3.yuanshen.site",
+            "ftp://v3.yuanshen.site",
+        ] {
+            assert!(
+                UpstreamUrl::new(raw).join_path("/x").is_none(),
+                "{raw:?} must not be usable"
+            );
+        }
     }
 }

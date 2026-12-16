@@ -78,7 +78,7 @@ pub async fn do_add(
     };
 
     let res = tag_model::Entity::insert(am).exec(pg).await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -163,7 +163,7 @@ pub async fn do_update(
             .await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -314,7 +314,7 @@ pub async fn do_delete(
     am.updater_id = Set(Some(auth.info.id));
     tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -393,7 +393,7 @@ pub async fn do_update_type(
     }
     txn.commit().await?;
 
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -437,7 +437,7 @@ pub async fn do_create_by_name(
     })
     .exec(pg)
     .await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -487,7 +487,7 @@ pub async fn do_delete_by_name(
     am.updater_id = Set(Some(auth.info.id));
     tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,
@@ -516,7 +516,7 @@ pub async fn do_update_by_name(
     am.updater_id = Set(Some(auth.info.id));
     am.icon_id = Set(icon_id);
     tag_model::Entity::update_safety_strict(am, pg).await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
         serde_json::Value::Null,

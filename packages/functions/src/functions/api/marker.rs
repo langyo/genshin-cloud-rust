@@ -159,6 +159,31 @@ pub(crate) async fn marker_linkage_map<C: sea_orm::ConnectionTrait>(
     Ok(map)
 }
 
+/// **生效可见点位集合**：与 JSON 端点 / `marker_doc` 档案同一口径——点位未删、
+/// 原始 `hidden_flag ∈ allowed`，且至少有一条指向「未删且可见物品」的未删除
+/// 关联（该物品所属地区也未删且可见）。等价于 Java `valid_id_list` CTE。
+///
+/// 为什么需要它（round-9 P1-02/P1-03）：本仓库对「可见」存在两套口径——JSON
+/// 端点与 `marker_doc` 用上面这套生效判定，而 history 与 marker_link 的读侧
+/// 只看了点位自身的原始 `hidden_flag`。原始 flag 可见、但关联物品或物品所属
+/// 地区不可见的点位因此在档案里不可见，却能经 history 快照（标题/坐标/正文）
+/// 与连线图（ID/坐标/拓扑）泄漏。所有读路径共用本函数。
+pub(crate) async fn effectively_visible_marker_ids<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    allowed: &[i32],
+) -> Result<std::collections::HashSet<i64>> {
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let ids: Vec<(i64,)> = marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_marker_ids_query(&allowed_vals, None)))
+        .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
+        .select_only()
+        .column(marker_model::Column::Id)
+        .into_tuple::<(i64,)>()
+        .all(db)
+        .await?;
+    Ok(ids.into_iter().map(|(id,)| id).collect())
+}
+
 /// 批量调整点位数据，目前实现常用字段的替换/更新逻辑：
 /// 对于复杂的 item_list 调整暂时跳过（可在后续增强）。
 fn model_to_vo(
@@ -508,7 +533,7 @@ pub async fn do_tweak(
     if touched_ids.is_empty() {
         return Ok(CommonResponse::new(Ok(vec![])));
     }
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast("MarkerTweaked", serde_json::json!(touched_ids));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -843,7 +868,7 @@ pub async fn do_add_single(
         insert_item_link(&txn, auth.info.id, res.id, item_id, count).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     // 直接返回裸 id，前端期望 data 为 number
     super::super::ws::ws_broadcast("MarkerAdded", serde_json::json!(res.id));
     // 对齐 Java `MarkerController.createMarker`：仅清 item + marker 缓存，
@@ -979,7 +1004,7 @@ pub async fn do_update_single(
     }
     txn.commit().await?;
 
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
@@ -1168,7 +1193,7 @@ pub async fn do_get_list_by_info(
             arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
         }
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
@@ -1213,7 +1238,7 @@ pub async fn do_get_list_by_id(
     for it in items {
         arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
@@ -1308,7 +1333,7 @@ pub async fn do_get_page(
     for it in items {
         arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(MarkerListResponse {
         total: total as usize,
         size: Some(win.size),
@@ -1391,7 +1416,7 @@ pub async fn do_delete(
 
     txn.commit().await?;
 
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast("MarkerDeleted", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",

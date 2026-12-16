@@ -479,7 +479,7 @@ pub async fn do_get_list(
     // Java ItemController.listItemIdByType：对当前页记录各调一次 appendUser
     //（creatorId、updaterId）—— 前端物品管理页按 users 显示创建者昵称。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(resp)).with_users(users))
 }
 
@@ -600,7 +600,7 @@ pub async fn do_get_list_by_id(
     // Java ItemController.listItemById：对结果各调一次 appendUser（creatorId、
     // updaterId）—— 前端点位弹窗按 users 解析物品作者。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
@@ -672,7 +672,7 @@ pub async fn do_delete(
     txn.commit().await?;
 
     // Java ItemController：删除成功后同时清 item 缓存与 marker 缓存
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,

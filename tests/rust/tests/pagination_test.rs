@@ -592,6 +592,7 @@ async fn history_list_negative_size_fetches_everything_capped() {
     assert_eq!(w["data"]["total"], 420_000, "total stays the real count");
     assert_eq!(w["data"]["size"], -1);
     let sql = sql_log(db);
+    // sql[0]=count、sql[1]=历史页（该页没有点位类可见候选行，不触发生效可见性查询）。
     assert!(sql[1].contains("LIMIT 10000 OFFSET 0"), "{}", sql[1]);
 }
 
@@ -629,7 +630,8 @@ fn history_row(id: i64, hidden_flag: Option<i64>) -> history_model::Model {
 async fn history_list_small_result_set_reports_the_visible_total() {
     let payload: HistoryListRequest =
         serde_json::from_value(json!({"creatorId": 7})).expect("history list request");
-    // 8 行匹配：6 行 hiddenFlag=1（MAP_USER 不可见）、2 行可见、0 行无标记。
+    // 8 行匹配：6 行 hiddenFlag=1（MAP_USER 不可见）、2 行可见（0）。这里的目的
+    // 是锁「可见序列」的分页与 total，让可见行是物品类历史（不走生效可见性）。
     let rows: Vec<history_model::Model> = (1..=8)
         .map(|id| {
             let flag = match id {
@@ -639,6 +641,8 @@ async fn history_list_small_result_set_reports_the_visible_total() {
             history_row(id, flag)
         })
         .collect();
+    // 这些是物品类历史（`history_type` 为空 → 只走内容 flag 判定，不触发生效
+    // 可见性查询），被测的是「可见序列的分页与 total」。
     let mock = sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres)
         .append_query_results([[count_row(8)]])
         .append_query_results([rows])

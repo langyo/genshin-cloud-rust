@@ -163,9 +163,15 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
 ///
 /// 查询**不过滤软删**：Java `SysUserMapper.selectUserWithDelete` 取的就是
 /// 含软删用户的行 —— 记录的创建者/编辑者被删后，昵称仍要能被前端解析。
+///
+/// **字段按调用者角色裁剪**（round-9 P2）：`phone` / `qq` 是个人身份信息，
+/// 而访客（匿名 client_credentials）与普通用户通过任意读接口都能拿到点位/
+/// 物品的创建者列表。低权角色只回 `username` / `nickname` / `logo` 三个与
+/// 前端展示相关的字段，`qq` / `phone` / `remark` 仅对 MapManager 及以上返回。
 pub(crate) async fn sys_user_map(
     db: &sea_orm::DatabaseConnection,
     user_ids: &HashSet<i64>,
+    role: _utils::types::SystemUserRole,
 ) -> Result<serde_json::Value> {
     if user_ids.is_empty() {
         return Ok(serde_json::json!({}));
@@ -179,15 +185,25 @@ pub(crate) async fn sys_user_map(
             .all(db)
             .await?;
         for u in rows {
+            // 低权角色读不到联系方式（见函数文档）。
+            let contact_visible = !matches!(
+                role,
+                _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
+            );
+            let (qq, phone, remark) = if contact_visible {
+                (u.qq, u.phone, u.remark)
+            } else {
+                (None, None, None)
+            };
             users.insert(
                 u.id.to_string(),
                 serde_json::to_value(_utils::models::SysUserSmallVo {
                     username: Some(u.username),
                     nickname: u.nickname,
-                    qq: u.qq,
-                    phone: u.phone,
+                    qq,
+                    phone,
                     logo: u.logo,
-                    remark: u.remark,
+                    remark,
                 })?,
             );
         }

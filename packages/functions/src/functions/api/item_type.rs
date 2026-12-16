@@ -422,7 +422,7 @@ pub async fn do_get_list(
         items: items_val,
         size: win.size,
     };
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(body)).with_users(users))
 }
 
@@ -458,7 +458,7 @@ pub async fn do_get_list_all(
             sort_index: i.sort_index,
         })
         .collect();
-    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    let users = super::sys_user_map(&db.pg_conn, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(ItemTypeAllResponse(vec))).with_users(users))
 }
 

@@ -78,6 +78,7 @@ fn entry_flag(key: &str) -> i32 {
 /// Compute (and cache) the full marker page set.
 async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
     get_result_cached(db, "marker:result".into(), async {
+        let map_db = db;
         let db = &db.pg_conn;
         let markers = marker_model::Entity::find()
             .select_only()
@@ -137,7 +138,7 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
                 }
                 for (page_index, page_markers) in &pages {
                     let key = marker_page_key(*flag, *page_index);
-                    let page = get_or_compute(key.clone(), async {
+                    let page = get_or_compute(map_db, key.clone(), async {
                         // camelCase `MarkerVO` naming (Java `MarkerVo` wire
                         // contract) — snake_case models would break the
                         // frontend parser.
@@ -167,7 +168,7 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
             } else {
                 // Other flags: single page (index 0)
                 let key = marker_page_key(*flag, 0);
-                let page = get_or_compute(key.clone(), async {
+                let page = get_or_compute(map_db, key.clone(), async {
                     let vos: Vec<_> = group_markers
                         .iter()
                         .map(|m| super::marker::model_to_vo_doc(m, &item_map, Some(&linkage_map)))
@@ -315,7 +316,7 @@ pub async fn do_list_diff_snapshot(
 /// 不同的最终 flag。
 ///
 /// `item_flags`: item_id → (item.hidden_flag, item.area_id)
-fn effective_marker_flag(
+pub(crate) fn effective_marker_flag(
     marker_flag: i32,
     links: &[_utils::models::marker::MarkerItemLinkVo],
     item_flags: &std::collections::HashMap<i64, (i32, i64)>,
@@ -339,8 +340,8 @@ fn effective_marker_flag(
 /// `item_id → (item.hidden_flag, item.area_id)`：marker 分组的覆盖规则需要
 /// 每个关联物品自身的 flag 与所属地区（Java `generateMarkerItemInfo:196-198`
 /// 只取未删除物品 `eq(Item::getDelFlag, false)`）。
-async fn item_area_map(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn item_area_map<C: sea_orm::ConnectionTrait>(
+    db: &C,
 ) -> Result<std::collections::HashMap<i64, (i32, i64)>> {
     use _database::models::item::item as item_model;
     Ok(item_model::Entity::find_safety()

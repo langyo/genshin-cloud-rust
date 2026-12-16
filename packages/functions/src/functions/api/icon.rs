@@ -82,7 +82,7 @@ pub async fn do_add(
         write_icon_type_links(&txn, auth.info.id, res.id, &type_ids).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
@@ -207,7 +207,7 @@ pub async fn do_list(
     // Java IconController.listIcon：对当前页记录各调一次 appendUser（creatorId、
     // updaterId）—— 前端图标管理页按 users 显示创建者昵称。
     let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
-    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    let users = super::sys_user_map(&db.pg_conn, &user_ids, _auth.info.role_id).await?;
     let resp = IconListResponse {
         total: total as i64,
         size: win.size,
@@ -238,7 +238,7 @@ pub async fn do_get_single(
         |it| it.creator_id,
         |it| it.updater_id,
     );
-    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    let users = super::sys_user_map(&db.pg_conn, &user_ids, _auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(Some(icon_to_vo(&item, &type_map)))).with_users(users))
 }
 
@@ -341,7 +341,7 @@ pub async fn do_delete(
         .exec(&txn)
         .await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -429,7 +429,7 @@ pub async fn do_update(
         write_icon_type_links(&txn, auth.info.id, id, &type_ids).await?;
     }
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 

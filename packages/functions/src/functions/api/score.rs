@@ -30,6 +30,9 @@ use _utils::{
 /// 空串处理——调用方对齐 Java `ScoreGenerateService` / `ScoreDataService`：
 /// 仅 `scope == "PUNCTUATE"` 时读写库，其它取值直接返回（generate 不写库、
 /// data 返回空列表）。
+/// 单次评分生成允许的最大时间窗口（天）。见 `resolve_score_span` 的说明。
+const MAX_SCORE_SPAN_DAYS: i64 = 366;
+
 fn resolve_score_span(
     start_time: Option<f64>,
     end_time: Option<f64>,
@@ -44,6 +47,18 @@ fn resolve_score_span(
     };
     let start = day_bucket_utc(timestamp_to_naive(start_time));
     let end = day_bucket_utc(timestamp_to_naive(end_time)) + chrono::Duration::seconds(86_399);
+    // 窗口上限（round-9 P2）：`timestamp_to_naive` 会把越界输入饱和到 0001/9999 年，
+    // 于是 `[start=-∞, end=+∞]` 是合法入参——旧实现会一次性把整张 history
+    //（几十万行、含 TEXT content）读进内存并逐对跑 Levenshtein。生成接口本就
+    // 面向「按日/按周出报表」，把窗口封在 366 天内（含日界余量）既覆盖一切正常
+    // 用法，又挡掉全量扫描。
+    let span_days = (end - start).num_days();
+    if span_days > MAX_SCORE_SPAN_DAYS {
+        return Err(DomainError::Business(format!(
+            "时间范围过大（最多 {MAX_SCORE_SPAN_DAYS} 天），请缩小范围后再生成"
+        ))
+        .into());
+    }
     Ok((start, end, scope.unwrap_or_default(), span.to_string()))
 }
 
@@ -64,6 +79,16 @@ fn resolve_score_span(
 ///    `creator_id` / `updater_id` 是触发生成的操作者（Java `getScoreData`）。
 ///
 /// 入参对应 Java `ScoreParamsVo`：时间范围 / 颗粒度缺省按 Java 文案拒绝。
+/// 评分生成的并发互斥（round-9 P2）：两次 generate 并发会各自读到同一批
+/// `old_ids`、各写一套新行，live 行翻倍、`score/data` 的合并结果随之翻倍。
+/// 进程内用一把异步锁串行化同一进程的并发生成；跨进程再加一把事务级
+/// advisory lock（事务提交即释放，不依赖任何清理）。
+static SCORE_GENERATE_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// 事务级 advisory lock 的键（任意固定值，只要本仓库内唯一）。
+const SCORE_GENERATE_ADVISORY_LOCK: i64 = 0x5343_4f52_4539_0001;
+
 pub async fn do_generate_score(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -85,10 +110,18 @@ pub async fn do_generate_score(
     }
     let now = Utc::now().naive_utc();
 
+    // 并发生成互斥（round-9 P2）：同一进程用异步锁串行；跨进程靠事务级
+    // advisory lock——事务提交/回滚即自动释放，不需要显式解锁。
+    let _generate_guard = SCORE_GENERATE_LOCK.lock().await;
+
     // Java `generateScore` 的 `clearData` + `saveData` 虽然不是同一事务（与 Java
     // 一致），但清空旧数据与重新写入之间不能留下「清了一半」：整个生成过程放在
     // 一个事务里，失败时旧数据原样保留，而不是整段 score 变成空表。
     let txn = db.begin().await?;
+    txn.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock({SCORE_GENERATE_ADVISORY_LOCK})"
+    ))
+    .await?;
 
     // 1. 批量软删除旧数据（该 scope + span + 时间范围内的 score_stat 行）
     let old_ids: Vec<i64> = score_stat_model::Entity::find_safety()

@@ -154,7 +154,7 @@ pub async fn do_update(
     am.is_final = Set(children == 0);
     icon_type_model::Entity::update_safety_strict(am, &txn).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -224,7 +224,7 @@ pub async fn do_list(
             is_final: it.is_final,
         });
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, _auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(IconTypeListResponse {
         total,
         size: win.size,
@@ -302,7 +302,7 @@ pub async fn do_delete(
     // commit 之后用自动提交连接重算，属于事务边界画错。
     recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -342,6 +342,6 @@ pub async fn do_add(
     // 父级不再是末端
     set_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-    super::binary_doc::invalidate_doc_cache(db).await;
+    super::binary_doc::invalidate_doc_cache_debounced(db).await;
     Ok(res.id)
 }
