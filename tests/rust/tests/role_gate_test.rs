@@ -92,7 +92,7 @@ async fn call(
     token: &str,
     json_body: Option<&str>,
 ) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder()
+    let builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -101,10 +101,7 @@ async fn call(
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(json.to_owned()))
             .expect("request"),
-        None => {
-            builder = builder;
-            builder.body(Body::empty()).expect("request")
-        },
+        None => builder.body(Body::empty()).expect("request"),
     };
     let response = app.oneshot(request).await.expect("call router");
     let (parts, body) = response.into_parts();
