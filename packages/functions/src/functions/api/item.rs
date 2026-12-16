@@ -186,11 +186,14 @@ pub async fn do_update(
         if let Some(flag) = p.hidden_flag {
             super::ensure_hidden_flag_allowed(&auth, flag as i32)?;
         }
-        if let Some(area_id) = p.area_id
-            && let Some(area) = area_model::Entity::find_safety_by_id(area_id)
+        if let Some(area_id) = p.area_id {
+            // 地区必须存在且可见（round-9 P2）：否则会写出不可达的孤儿物品。
+            let Some(area) = area_model::Entity::find_safety_by_id(area_id)
                 .one(&txn)
                 .await?
-        {
+            else {
+                return Err(DomainError::Business("地区不存在".into()).into());
+            };
             super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
         }
 
@@ -224,6 +227,30 @@ pub async fn do_update(
         //    显式提交时对比自身旧集合，有变化则软删 itemIds 旧关联，editSame == 1 给所有
         //    存在项重建，否则仅给自身重建。
         if let Some(ref new_type_list) = p.type_id_list {
+            // 与 do_add / do_join_type 同口径（round-9 P2）：update 分支此前把
+            // 客户端给的 typeIdList 原样写进 item_type_link，而库层已无外键兜底，
+            // 于是能挂到不存在的类型、或调用者不可见的 Beta 类型上。
+            let new_type_ids: std::collections::HashSet<i64> =
+                new_type_list.iter().copied().collect();
+            if !new_type_ids.is_empty() {
+                let existing_types: std::collections::HashMap<i64, i32> =
+                    item_type_model::Entity::find_safety()
+                        .filter(
+                            item_type_model::Column::Id
+                                .is_in(new_type_ids.iter().copied().collect::<Vec<_>>()),
+                        )
+                        .all(&txn)
+                        .await?
+                        .into_iter()
+                        .map(|t| (t.id, t.hidden_flag as i32))
+                        .collect();
+                for type_id in &new_type_ids {
+                    let Some(hidden_flag) = existing_types.get(type_id).copied() else {
+                        return Err(DomainError::Business("类型ID错误".into()).into());
+                    };
+                    super::ensure_hidden_flag_allowed(&auth, hidden_flag)?;
+                }
+            }
             let old_type_ids: std::collections::HashSet<i64> =
                 p.id.and_then(|self_id| type_map.get(&self_id))
                     .map(|ids| ids.iter().copied().collect())
@@ -774,12 +801,15 @@ pub async fn do_add(
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
     super::ensure_hidden_flag_allowed(&auth, payload.hidden_flag as i32)?;
-    if let Some(area) = area_model::Entity::find_safety_by_id(payload.area_id)
+    // 地区必须存在且可见（round-9 P2）：库层已无外键，查不到时静默放行会写出
+    // 孤儿物品（任何列表都不可达）。
+    let Some(area) = area_model::Entity::find_safety_by_id(payload.area_id)
         .one(&db.pg_conn)
         .await?
-    {
-        super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
-    }
+    else {
+        return Err(DomainError::Business("地区不存在".into()).into());
+    };
+    super::ensure_hidden_flag_allowed(&auth, area.hidden_flag as i32)?;
     let now = chrono::Utc::now().naive_utc();
 
     let icon_id =

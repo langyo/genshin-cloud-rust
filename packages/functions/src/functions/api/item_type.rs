@@ -103,10 +103,14 @@ pub async fn do_update(
 
     if let Some(new_parent_id) = payload.parent_id
         && new_parent_id > 0
-        && let Some(parent) = item_type_model::Entity::find_safety_by_id(new_parent_id)
+    {
+        // 父级必须存在且可见（round-9 P2）。
+        let Some(parent) = item_type_model::Entity::find_safety_by_id(new_parent_id)
             .one(&db.pg_conn)
             .await?
-    {
+        else {
+            return Err(DomainError::Business("父级类型不存在".into()).into());
+        };
         super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
     }
 
@@ -202,12 +206,15 @@ pub async fn do_move_to_target(
     // 父子环防护：Java 只挡「目标在移动集合内」，这里额外挡「目标本身是待移动
     // 类型的后代」——A 挂到自己的孙节点下同样成环，且不会出现在 payload 里。
     if target_type_id > 0 {
-        if let Some(target) = item_type_model::Entity::find_safety_by_id(target_type_id)
+        // 目标类型必须存在且可见（round-9 P2）：此前查不到时静默跳过，整批类型会被
+        // 挂到一个不存在的父级下，成为不可达孤儿。
+        let Some(target) = item_type_model::Entity::find_safety_by_id(target_type_id)
             .one(pg)
             .await?
-        {
-            super::ensure_hidden_flag_allowed(&auth, target.hidden_flag as i32)?;
-        }
+        else {
+            return Err(DomainError::Business("目标类型不存在".into()).into());
+        };
+        super::ensure_hidden_flag_allowed(&auth, target.hidden_flag as i32)?;
         for type_id in &payload {
             if super::creates_parent_cycle(
                 pg,
@@ -556,11 +563,15 @@ pub async fn do_add(
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
     super::ensure_hidden_flag_allowed(&auth, payload.hidden_flag as i32)?;
-    if payload.parent_id > 0
-        && let Some(parent) = item_type_model::Entity::find_safety_by_id(payload.parent_id)
+    if payload.parent_id > 0 {
+        // 父级必须存在且可见（round-9 P2）：库层已无外键，查不到时静默放行会写出
+        // 孤儿类型（任何列表都不可达）。
+        let Some(parent) = item_type_model::Entity::find_safety_by_id(payload.parent_id)
             .one(&db.pg_conn)
             .await?
-    {
+        else {
+            return Err(DomainError::Business("父级类型不存在".into()).into());
+        };
         super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
     }
     let now = chrono::Utc::now().naive_utc();

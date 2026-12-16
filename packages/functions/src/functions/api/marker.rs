@@ -375,8 +375,19 @@ pub async fn do_tweak(
     // 点位已改、history 已写」的中间态。多个 `TweakVo` 之间仍是各自独立的事务
     // （Java `tweakMultiMarkers` 逐个调用 `tweakMarkers`）。
     for payload in payloads {
+        // 空 tweaks = 没有要改的字段：跳过整批（round-9 P2）。旧实现会对每个
+        // marker 照写一条 history、把 version+1 并失效缓存——调用方只要发一个
+        // 空 tweaks 的请求就能无界刷历史表、把别人的表单一直撞「已更新」。
+        if payload.tweaks.is_empty() {
+            continue;
+        }
         let txn = pg.begin().await?;
+        // 同批重复的 marker_id 只处理一次（否则同一事务里成倍写 history）。
+        let mut seen_markers: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for marker_id in payload.marker_ids.iter() {
+            if !seen_markers.insert(*marker_id) {
+                continue;
+            }
             let m = marker_model::Entity::find_safety_by_id(*marker_id)
                 .one(&txn)
                 .await?;

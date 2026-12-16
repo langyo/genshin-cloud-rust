@@ -46,6 +46,13 @@ persist_image_tag() {
   fi
 }
 
+# 容器的健康状态（精确值：healthy / unhealthy / starting / 空）。
+# 旧实现用 `grep -q healthy` 匹配 `docker compose ps` 的 STATUS 列，而
+# `running (unhealthy)` 里同样含 `healthy` 子串——坏版本会被判为就绪。
+container_health() {
+  docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' gcs-backend 2>/dev/null || true
+}
+
 if [[ -n "${GHCR_TOKEN:-}" ]]; then
   echo "[INFO] 登录 GHCR ..."
   echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_USER:?GHCR_USER 未设置}" --password-stdin
@@ -57,9 +64,9 @@ docker pull "$IMAGE" 2>&1 | tail -2
 if [[ "$FORCE" != "1" ]] && docker compose ps -q gcs-backend >/dev/null 2>&1; then
   CUR_IMG_ID=$(docker inspect --format '{{.Image}}' gcs-backend 2>/dev/null || true)
   NEW_IMG_ID=$(docker inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null || true)
-  # `grep -q` reads from a process substitution, not a pipe: under pipefail an
-  # early-exiting grep could otherwise fail the pipeline with SIGPIPE.
-  if [[ -n "$CUR_IMG_ID" && "$CUR_IMG_ID" == "$NEW_IMG_ID" ]] && grep -q healthy < <(docker compose ps gcs-backend); then
+  # 精确比对 .State.Health.Status：旧写法 `grep -q healthy` 会把 "unhealthy"
+  # 也匹配成健康（子串），坏镜像据此被记为 last-good 并 exit 0。
+  if [[ -n "$CUR_IMG_ID" && "$CUR_IMG_ID" == "$NEW_IMG_ID" ]] && [[ "$(container_health)" == "healthy" ]]; then
     echo "[INFO] 镜像 digest 未变化且服务健康，跳过重建。"
     persist_image_tag "$TAG"
     exit 0
@@ -67,11 +74,16 @@ if [[ "$FORCE" != "1" ]] && docker compose ps -q gcs-backend >/dev/null 2>&1; th
 fi
 
 echo "[INFO] 部署 ${IMAGE} ..."
-if docker compose ps -q gcs-backend >/dev/null 2>&1 && [[ "$TAG" != "latest" ]]; then
-  # 固定 tag：通过 IMAGE_TAG 覆盖 compose 默认的 latest，只重建 gcs-backend
+# 无论容器是否已存在、TAG 是否为 latest，都必须显式把本次的 TAG 传给 compose：
+# compose 的 `${IMAGE_TAG:-latest}` 以 shell 环境优先、其次才是 .env。旧实现只在
+# 「容器已存在且 TAG != latest」时传，另外两条路径跑的是 .env 里被 persist_image_tag
+# 钉住的旧 tag 或 latest——实际容器与记录的版本不一致却报告成功（round-9 P2）。
+if docker compose ps -q gcs-backend >/dev/null 2>&1; then
+  # 已有容器：只重建 gcs-backend，带上固定 tag。
   IMAGE_TAG="$TAG" docker compose up -d --no-deps gcs-backend
 else
-  docker compose up -d
+  # 首次部署：整栈起，同样带上固定 tag。
+  IMAGE_TAG="$TAG" docker compose up -d
 fi
 
 echo "[INFO] 等待健康检查 ..."
@@ -86,12 +98,12 @@ case "$HOST_PORT" in
 esac
 ok=0
 for _ in $(seq 1 30); do
-  if grep -q healthy < <(docker compose ps gcs-backend); then
+  if [[ "$(container_health)" == "healthy" ]]; then
     echo "[OK] gcs-backend 已就绪：${ACCESS_URL}"
     echo "     健康检查：curl -s ${ACCESS_URL}/.well-known/jwks.json"
     echo "     日志：docker compose logs -f gcs-backend"
-    mkdir -p "$(dirname "$LAST_GOOD_FILE")"
-    echo "$TAG" > "$LAST_GOOD_FILE"
+    mkdir -p "$(dirname "$LAST_GOOD_FILE")" || echo "[WARN] 无法创建 $(dirname "$LAST_GOOD_FILE")" >&2
+    echo "$TAG" > "$LAST_GOOD_FILE" || echo "[WARN] 写 last-good 失败，回滚基线未更新" >&2
     persist_image_tag "$TAG"
     ok=1
     break

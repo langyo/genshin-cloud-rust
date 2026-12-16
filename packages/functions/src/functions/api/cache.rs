@@ -16,6 +16,17 @@ use _utils::{jwt::AuthInfo, models::wrapper::CommonResponse};
 use super::super::ws;
 use super::binary_doc;
 
+/// 缓存清除的纵深防御（round-9 P2）：路由层是 `ExtractAdmin`，这里再断言一次
+/// 调用者确实是 Admin——避免将来路由层被放宽时静默放开「全量打冷 16 个结果键」
+/// 的能力（单点凭据失效会放大成整库扫描 DoS）。
+fn require_cache_admin(auth: &AuthInfo) -> Result<()> {
+    auth.require_non_anonymous()?;
+    if auth.info.role_id != _utils::types::SystemUserRole::Admin {
+        return Err(_utils::errors::DomainError::Business("无权操作缓存".into()).into());
+    }
+    Ok(())
+}
+
 /// 缓存清除的 WS 广播：与写接口同口径，经 30s 尾沿去抖——Java
 /// `CacheController` 调用的 `CacheService.clean*` 同样走
 /// `runAfterTransactionDebounceByKey`，事件名只有四个（无 `IconTagBinaryPurged`）。
@@ -25,7 +36,7 @@ fn purge_broadcast(event: &str) {
 
 /// 清除地区缓存。当前无对应缓存层，为 no-op。
 pub async fn do_delete_area_cache(auth: AuthInfo) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -34,7 +45,7 @@ pub async fn do_delete_item_cache(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
 ) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     binary_doc::invalidate_all(db).await;
     purge_broadcast("ItemBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
@@ -42,7 +53,7 @@ pub async fn do_delete_item_cache(
 
 /// 清除公共物品缓存。当前无对应缓存层，为 no-op。
 pub async fn do_delete_common_item_cache(auth: AuthInfo) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -61,7 +72,7 @@ pub async fn do_delete_icon_tag_cache(
     auth: AuthInfo,
     _tags: Vec<String>,
 ) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     binary_doc::invalidate_all(db).await;
     purge_broadcast("IconBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
@@ -79,7 +90,7 @@ pub async fn do_delete_icon_cache(
     auth: AuthInfo,
     _icon_ids: Vec<i64>,
 ) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     binary_doc::invalidate_all(db).await;
     purge_broadcast("IconBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
@@ -90,7 +101,7 @@ pub async fn do_delete_marker_cache(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
 ) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     binary_doc::invalidate_all(db).await;
     purge_broadcast("MarkerBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
@@ -101,7 +112,7 @@ pub async fn do_delete_marker_link_cache(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
 ) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     binary_doc::invalidate_all(db).await;
     purge_broadcast("MarkerLinkageBinaryPurged");
     Ok(CommonResponse::new(Ok(true)))
@@ -109,6 +120,6 @@ pub async fn do_delete_marker_link_cache(
 
 /// 清除公告缓存。当前无对应缓存层，为 no-op。
 pub async fn do_delete_notice_cache(auth: AuthInfo) -> Result<CommonResponse<bool>> {
-    auth.require_non_anonymous()?;
+    require_cache_admin(&auth)?;
     Ok(CommonResponse::new(Ok(true)))
 }

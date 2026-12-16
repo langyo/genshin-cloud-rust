@@ -94,14 +94,53 @@ pub async fn init_db_conn() -> anyhow::Result<Arc<DatabaseConnectionMap>> {
 /// anything else falls back to the default with a warning so a hostile
 /// env value can never smuggle SQL through the connection `search_path`.
 pub fn default_schema() -> String {
-    match std::env::var("DB_SCHEMA") {
+    let schema = match std::env::var("DB_SCHEMA") {
         Ok(s) if is_valid_schema_name(&s) => s,
         Ok(s) => {
             warn!("DB_SCHEMA '{s}' is not a valid SQL identifier, falling back to 'genshin_map'");
             "genshin_map".into()
         },
         Err(_) => "genshin_map".into(),
+    };
+    assert_safe_test_schema(&schema);
+    schema
+}
+
+/// 测试库门禁（round-9 P2）：`*_db` 测试会 `DROP TABLE … CASCADE` 再重建表，
+/// 而它们只认 `GCS_TEST_DB` 这个开关（任意值都算开）——于是 `DB_SCHEMA=public`
+/// 或把 `DB_HOST` 指向共享库时，测试会直接删真实表。这里在解析 schema 的统一
+/// 入口加两道保护，仅在 `GCS_TEST_DB` 已设置（即测试进程）时生效：
+///
+/// - 拒绝 `public`（PG 默认 schema，几乎不可能是专用测试库）；
+/// - 拒绝非回环 `DB_HOST`，除非显式设置 `GCS_TEST_ALLOW_REMOTE=true`。
+///
+/// 正常生产进程不会设置 `GCS_TEST_DB`，因此不受影响。
+fn assert_safe_test_schema(schema: &str) {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        return;
     }
+    assert!(
+        schema != "public",
+        "refusing to run DB tests against the `public` schema: tests DROP and recreate tables; set DB_SCHEMA to a dedicated test schema"
+    );
+    let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let allow_remote = std::env::var("GCS_TEST_ALLOW_REMOTE")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    assert!(
+        is_loopback_host(&host) || allow_remote,
+        "refusing to run DB tests against non-loopback DB_HOST {host:?}: tests DROP and recreate tables (set GCS_TEST_ALLOW_REMOTE=true to override)"
+    );
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn is_valid_schema_name(name: &str) -> bool {
