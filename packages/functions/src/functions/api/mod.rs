@@ -180,6 +180,19 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
 /// 而访客（匿名 client_credentials）与普通用户通过任意读接口都能拿到点位/
 /// 物品的创建者列表。低权角色只回 `username` / `nickname` / `logo` 三个与
 /// 前端展示相关的字段，`qq` / `phone` / `remark` 仅对 MapManager 及以上返回。
+/// 调用者能否看到他人的联系方式（`qq` / `phone` / `remark`）。
+///
+/// round-9 P2（C1-P2-01）：Visitor 与 MapUser 只能拿到 `username` /
+/// `nickname` / `logo`——这三个字段是前端展示作者名所需的全部。JSON 信封的
+/// `sys_user_map` 与二进制档案 `marker_doc/list_markers` 共用本判定，两处口径
+/// 不能各写一份（否则又会出现「一个端点裁了、另一个没裁」）。
+pub(crate) fn user_contacts_visible(role: _utils::types::SystemUserRole) -> bool {
+    !matches!(
+        role,
+        _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
+    )
+}
+
 pub(crate) async fn sys_user_map(
     db: &sea_orm::DatabaseConnection,
     user_ids: &HashSet<i64>,
@@ -198,10 +211,7 @@ pub(crate) async fn sys_user_map(
             .await?;
         for u in rows {
             // 低权角色读不到联系方式（见函数文档）。
-            let contact_visible = !matches!(
-                role,
-                _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
-            );
+            let contact_visible = user_contacts_visible(role);
             let (qq, phone, remark) = if contact_visible {
                 (u.qq, u.phone, u.remark)
             } else {

@@ -533,6 +533,17 @@ pub async fn do_tweak(
                 }
             }
 
+            // 文本 / extra 上限（round-10 复检 N-03）：tweak 走的是与 add /
+            // update 不同的字段赋值分支，早前没有共用 `ensure_marker_text_sizes`，
+            // 于是一条 tweak 就能把 16 MiB 正文写进 marker 并整份复制进 history。
+            // 这里在落库前按**最终值**校验一次，覆盖 Content / Title / VideoPath /
+            // Extra 四条分支（含链式 tweak 的累积结果）。
+            ensure_marker_text_sizes(
+                active_text(&am.content),
+                active_text(&am.picture),
+                active_text(&am.video_path),
+                active_extra(&am.extra),
+            )?;
             // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             marker_model::Entity::update_safety_strict(am, &txn).await?;
@@ -912,6 +923,28 @@ const MARKER_TEXT_FIELD_MAX_BYTES: usize = 64 * 1024;
 /// 原先只按请求体大小（16 MiB）兜底，一个点位就能塞进数 MB 的结构化数据，
 /// 且每次 update/tweak 都会把它整份复制进 `history.content`。
 const MARKER_EXTRA_MAX_BYTES: usize = 16 * 1024;
+
+/// 取 `ActiveModel` 里已设置/未改的文本值（用于落库前的大小校验）。
+fn active_text(value: &sea_orm::ActiveValue<Option<String>>) -> Option<&String> {
+    match value {
+        sea_orm::ActiveValue::Set(Some(text)) | sea_orm::ActiveValue::Unchanged(Some(text)) => {
+            Some(text)
+        },
+        _ => None,
+    }
+}
+
+/// 取 `ActiveModel` 里已设置/未改的 JSON 值。
+fn active_extra(
+    value: &sea_orm::ActiveValue<Option<serde_json::Value>>,
+) -> Option<&serde_json::Value> {
+    match value {
+        sea_orm::ActiveValue::Set(Some(json)) | sea_orm::ActiveValue::Unchanged(Some(json)) => {
+            Some(json)
+        },
+        _ => None,
+    }
+}
 
 /// 校验点位文本字段大小；超限按业务错误拒绝（而不是让 DB 报 22001）。
 fn ensure_marker_text_sizes<Extra: serde::Serialize>(

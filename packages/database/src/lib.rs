@@ -106,12 +106,17 @@ pub fn default_schema() -> String {
     schema
 }
 
-/// 测试库门禁（round-9 P2）：`*_db` 测试会 `DROP TABLE … CASCADE` 再重建表，
-/// 而它们只认 `GCS_TEST_DB` 这个开关（任意值都算开）——于是 `DB_SCHEMA=public`
-/// 或把 `DB_HOST` 指向共享库时，测试会直接删真实表。这里在解析 schema 的统一
-/// 入口加两道保护，仅在 `GCS_TEST_DB` 已设置（即测试进程）时生效：
+/// 测试库门禁（round-9 P2，round-10 N-07 收口）：`*_db` 测试会
+/// `DROP TABLE … CASCADE` 再重建表，而它们只认 `GCS_TEST_DB` 这个开关（任意值
+/// 都算开）——于是 `DB_SCHEMA=public`、或把库指向共享 schema 时，测试会直接删
+/// 真实表。这里在解析 schema 的统一入口加三道保护，仅在 `GCS_TEST_DB` 已设置
+///（即测试进程）时生效：
 ///
 /// - 拒绝 `public`（PG 默认 schema，几乎不可能是专用测试库）；
+/// - **要求 schema 前缀是 `gcs_test` 或 `migchain`**（round-10 N-07）：只挡
+///   `public` 是不够的——`DB_SCHEMA` 缺省回退 `genshin_map`，而那是线上共享
+///   schema 的名字，本地回环库上跑测试会照删不误。前缀约定把「测试库」变成
+///   一个显式声明，而不是靠运气；
 /// - 拒绝非回环 `DB_HOST`，除非显式设置 `GCS_TEST_ALLOW_REMOTE=true`。
 ///
 /// 正常生产进程不会设置 `GCS_TEST_DB`，因此不受影响。
@@ -122,6 +127,12 @@ fn assert_safe_test_schema(schema: &str) {
     assert!(
         schema != "public",
         "refusing to run DB tests against the `public` schema: tests DROP and recreate tables; set DB_SCHEMA to a dedicated test schema"
+    );
+    // 前缀白名单：CI 与本地约定好的专用 schema 前缀。`migchain` 给迁移链测试
+    // 用（它需要建一个临时 schema 跑 up/down），`gcs_test` 给其余 `*_db` 测试。
+    assert!(
+        schema.starts_with("gcs_test") || schema.starts_with("migchain"),
+        "refusing to run DB tests against schema {schema:?}: the schema name must start with `gcs_test` or `migchain` so a mis-set DB_SCHEMA cannot DROP a real schema (got {schema:?})"
     );
     let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let allow_remote = std::env::var("GCS_TEST_ALLOW_REMOTE")

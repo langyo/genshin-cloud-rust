@@ -114,12 +114,18 @@ pub async fn do_add(
 
     // 缺省 / null 的可空字段按 Java「INSERT 省略 null 列 → 数据库默认值」落库：
     // icon_id / hidden_flag / sort_index / special_flag 默认均为 0。
-    if parent_id > 0
-        && let Some(parent) = area_model::Entity::find_safety_by_id(parent_id)
+    // 父级必须存在（round-10 复检 N-02）：库层没有外键，查不到就放行会写出
+    // 父级悬空的孤儿地区，前端按 parent 组装树时整枝丢失。
+    if parent_id > 0 {
+        match area_model::Entity::find_safety_by_id(parent_id)
             .one(db)
             .await?
-    {
-        super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+        {
+            Some(parent) => {
+                super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+            },
+            None => return Err(DomainError::Business("父级地区不存在".into()).into()),
+        }
     }
 
     let icon_id = resolve_icon_id(
@@ -235,6 +241,17 @@ pub async fn do_update(
         .await?
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
+
+    // 父级必须存在（round-10 复检 N-02）：`creates_parent_cycle` 对「父级
+    // 不存在」返回 false（它只查得到的关系），不先挡就会写出孤儿地区。
+    if parent_id > 0
+        && area_model::Entity::find_safety_by_id(parent_id)
+            .one(db)
+            .await?
+            .is_none()
+    {
+        return Err(DomainError::Business("父级地区不存在".into()).into());
+    }
 
     // 父子环防护：Java 只挡自指，这里额外挡「把地区挂到自己的后代下」。
     // 读路径 list_descendants 有 seen 去重不会死循环，但写路径放过去就会在

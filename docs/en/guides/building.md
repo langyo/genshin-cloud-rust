@@ -149,9 +149,9 @@ keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 
 The CI `DB integration` job runs twelve DB-backed binaries in one invocation,
 alphabetically, against the same database (`api_db`, `login_policy_db`,
-`marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
-`score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
-`write_integrity_db`, `write_validation`). Two rules keep a suite sound in
+`marker_create_validation`, `migration_chain_test`, `oauth_client_db`,
+`redis_cache_db`, `score_parity_test`, `system_contract_db`, `tag_domain`,
+`user_db`, `write_integrity_db`, `write_validation`). Two rules keep a suite sound in
 that order: if your suite seeds through an auto-increment id after a suite
 that used explicit ids, align the sequence to `max(id) + 1` yourself
 (`write_validation` and `marker_create_validation` do this for `sys_user` /
@@ -165,7 +165,7 @@ caches behind.
 ## CI
 
 GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
-`.github/workflows/` (12 workflows):
+`.github/workflows/` (11 workflows):
 
 | Workflow | What it does |
 | --- | --- |

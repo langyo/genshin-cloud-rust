@@ -857,7 +857,13 @@ pub async fn do_add(
     let new_id = res.id;
 
     // Java：typeIdList 缺省 / null 都跳过类型关联处理（`if (typeIdList != null)`）。
-    let type_id_list = payload.type_id_list.unwrap_or_default();
+    let mut type_id_list = payload.type_id_list.unwrap_or_default();
+    // 去重（round-10 复检 N-04）：`uq_item_type_link_live(item_id,type_id)` 生效后，
+    // 客户端传 `[5,5]` 这类重复 id 会在第二条撞 23505，整个新增事务回滚成
+    // 通用「请求失败」。Java 的两参 `Collectors.toMap` 对重复是抛异常，但
+    // 处理重复输入本来就不该是 500——与 update 分支的 `dedup_new_types` 同口径。
+    type_id_list.sort_unstable();
+    type_id_list.dedup();
     // 插入类型关联前校验类型存在（item_type 表）：
     // Java ItemService 对不存在的类型抛「类型ID错误」，不做静默跳过。
     if !type_id_list.is_empty() {

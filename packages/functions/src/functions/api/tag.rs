@@ -382,8 +382,12 @@ pub async fn do_update_type(
             .await?;
     }
 
-    // 重建关联
-    for type_id in payload.type_id_list {
+    // 重建关联（去重：`uq_tag_type_link_live(tag_name,type_id)` 生效后重复 id
+    // 会撞 23505 变成通用 500，与 item 侧同口径处理）。
+    let mut type_id_list = payload.type_id_list;
+    type_id_list.sort_unstable();
+    type_id_list.dedup();
+    for type_id in type_id_list {
         ttl_model::Entity::insert(ttl_model::ActiveModel {
             version: Set(1),
             id: NotSet,

@@ -183,8 +183,27 @@ fn write_rate_limit() -> u32 {
 }
 
 /// 写域限流层。
+///
+/// 只对写方法（POST / PUT / PATCH / DELETE）计数（round-10 复检 N-05）：写域
+/// 子路由里同时挂着读接口（`/marker/get/page`、`/item/get/list`、`/area/get/list`
+/// 等，都是 POST 形态的读），把整棵子树都算进 `write` 桶会让正常浏览消耗编辑
+/// 额度。限流的目的只是挡住脚本化写循环，读路径另有 `doc_read` 桶与自身的
+/// 分页上限。
 async fn write_limit_layer(ExtractIP(proxy_ip): ExtractIP, req: Request, next: Next) -> Response {
-    ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await
+    let is_write = matches!(
+        *req.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    // 读态请求（含 GET 形态的分页读）直通：它们不写 history、不失效缓存。
+    // 注意 POST 形态的读接口无法与写区分，故仍计入——这是有意的保守选择：
+    // 假阴性的代价是「读也吃额度」，假阳性（漏掉真实写）才是要避免的。
+    if is_write {
+        return ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await;
+    }
+    next.run(req).await
 }
 
 /// 把一个写域子路由包上写限流层（`route_layer` 只作用于已匹配的路由）。
@@ -204,7 +223,7 @@ pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
         .nest("/icon_doc", doc_read_limited(icon_doc::router().await?))
         .nest("/icon_type", write_limited(icon_type::router().await?))
         .nest("/item", write_limited(item::router().await?))
-        .nest("/item_common", item_common::router().await?)
+        .nest("/item_common", write_limited(item_common::router().await?))
         .nest("/item_doc", doc_read_limited(item_doc::router().await?))
         .nest("/item_type", write_limited(item_type::router().await?))
         .nest("/marker", write_limited(marker::router().await?))
@@ -214,7 +233,7 @@ pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
             "/marker_link_doc",
             doc_read_limited(marker_link_doc::router().await?),
         )
-        .nest("/notice", notice::router().await?)
+        .nest("/notice", write_limited(notice::router().await?))
         .nest("/res", res::router().await?)
         // .nest("/route", route::router().await?)
         .nest("/score", score::router().await?)

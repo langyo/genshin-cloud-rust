@@ -443,8 +443,12 @@ pub async fn do_update(
 
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 角色变更（仅 Admin 操作生效）后吊销该用户全部会话：被降权/换角的
-    // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。Redis 不可用
-    // 时忽略错误（降级）。
+    // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。
+    //
+    // 失败语义（round-9 P2 / round-10 N-06）：`revoke_user_sessions` 在
+    // `REDIS_REQUIRED` 开启（部署默认）时把 Redis 故障作为错误向上传播——
+    // 先落库后吊销，接口因此会「报错但角色已改」；这是有意的取舍：宁可让
+    // 调用方看到失败并重试，也不能假装成功而让旧令牌继续持旧权限。
     if is_admin
         && let Some(rid) = role_id
         && old_role != rid
@@ -509,7 +513,8 @@ pub async fn do_update_password(
     am.password = Set(new_password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 改密成功后吊销该用户全部会话（含其他设备）：已签发 token 一律失效。
-    // Redis 不可用时忽略错误（降级）。
+    // 失败语义同 `do_update`：`REDIS_REQUIRED` 开启时 Redis 故障向上传播
+    //（报错但库内已改），关闭时降级并在日志里记 ERROR。
     revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -543,7 +548,7 @@ pub async fn do_update_password_by_admin(
     am.password = Set(password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 管理员重置密码后吊销该用户全部会话，旧 token 一律失效（无旧密码
-    // 校验的管理员通道同样生效）。Redis 不可用时忽略错误（降级）。
+    // 校验的管理员通道同样生效）。失败语义同 `do_update_password`。
     revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -554,7 +559,8 @@ pub async fn do_delete(db: &DatabaseConnectionMap, _auth: AuthInfo, work_id: i64
         .exec(&db.pg_conn)
         .await?;
     // 删除后吊销该用户全部 Redis 会话：软删用户的 token 靠缓存 VO 仍能
-    // 最长有效 15 天，必须立即失效。Redis 不可用时忽略错误（降级）。
+    // 最长有效 15 天，必须立即失效。失败语义同上：`REDIS_REQUIRED` 开启时
+    // 向上传播（报错但库内已删），关闭时降级并记 ERROR。
     revoke_user_sessions(db, work_id).await?;
     Ok(())
 }

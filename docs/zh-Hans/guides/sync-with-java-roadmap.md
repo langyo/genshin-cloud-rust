@@ -1162,6 +1162,15 @@ CDN 重定向、SQL 日志、single-flight）。本波清理剩下的 P3，并�
   限流挡住「一个管理员令牌 → 整库扫描」的放大。可用
   `CACHE_CLEAR_RATE_LIMIT_PER_MINUTE` 调整；多实例各有一份额度。
 
+**一处有意的回退（D1-P2-04）**：曾试着把写路径的「立即全量失效」改成 30s 尾沿
+去抖（对齐 WS 广播窗口），实测被 `area_writes_invalidate_binary_doc_cache` 拦下
+——「写后立刻失效」是读后写一致性的硬契约，去抖会让写方刚改完的内容在窗口内
+仍从缓存返回。批次里已完整回退（`invalidate_all_debounced` /
+`invalidate_doc_cache_debounced` 删除，28 个写路径恢复立即 `invalidate_all`），
+只保留 epoch 取键与 `redis_epoch` 区分 Err/Ok(None) 这两项无副作用的修正。
+性能代价（写负载下缓存反复打冷）留作后续优化项，需先解决「写后立即可见」的
+表达方式再谈。
+
 内部加固（无外部行为变化）：审计日志的 `User-Agent` 截断到 500 字符、`ipv4` 列
 加宽到 45 支持 IPv6；会话吊销在 Redis 不可用时不再静默成功；`sys_user` 信封对
 Visitor / MapUser 隐去 `qq` / `phone` / `remark`；公告有效期解析失败改为报错而非

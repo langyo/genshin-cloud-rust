@@ -729,19 +729,29 @@ fn gzip(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// `invalidate_doc_cache()` 整体失效本键。
 pub async fn do_list_markers(db: &DatabaseConnectionMap, auth: AuthInfo) -> Result<bytes::Bytes> {
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    // 联系方式可见性（round-9 P2 / C1-P2-01 的二进制档案面）：与 `sys_user_map`
+    // 同一口径，Visitor / MapUser 只拿 username / nickname / logo。
+    let contact_visible = super::user_contacts_visible(auth.info.role_id);
     let mut flags = allowed.clone();
     flags.sort_unstable();
+    // 角色维度必须进缓存键：同一 flag 集下不同角色拿到的 users 小表不同，
+    // 共用一份缓存等于把管理员可见的联系方式发给访客。
     let key = format!(
-        "marker:list_markers:{}",
+        "marker:list_markers:{}:{}",
         flags
             .iter()
             .map(|f| f.to_string())
             .collect::<Vec<_>>()
-            .join(",")
+            .join(","),
+        if contact_visible {
+            "contacts"
+        } else {
+            "public"
+        }
     );
     let mut entries = get_result_cached(db, key, async {
         let db = &db.pg_conn;
-        let bytes = list_markers_bytes(db, &allowed).await?;
+        let bytes = list_markers_bytes(db, &allowed, contact_visible).await?;
         let digest = md5::compute(&bytes);
         Ok(vec![ResultEntry {
             key: "marker:list_markers".into(),
@@ -761,6 +771,7 @@ pub async fn do_list_markers(db: &DatabaseConnectionMap, auth: AuthInfo) -> Resu
 pub async fn list_markers_bytes(
     db: &sea_orm::DatabaseConnection,
     allowed: &[i32],
+    contact_visible: bool,
 ) -> Result<Vec<u8>> {
     let markers: Vec<marker_model::Model> = visible_markers_full_query(allowed).all(db).await?;
     let ids: Vec<i64> = markers.iter().map(|m| m.id).collect();
@@ -789,15 +800,22 @@ pub async fn list_markers_bytes(
             .all(db)
             .await?;
         for u in rows {
+            // 低权角色不下发联系方式（round-9 P2）：这些字段会进 protobuf
+            // 字段 3/4/15，客户端拿到的就是明文 qq / 手机号 / 备注。
+            let (qq, phone, remark) = if contact_visible {
+                (u.qq.unwrap_or_default(), u.phone, u.remark)
+            } else {
+                (String::new(), None, None)
+            };
             users.insert(
                 u.id as u64,
                 SysUserSmallInfo {
                     username: u.username,
                     nickname: u.nickname.unwrap_or_default(),
-                    qq: u.qq.unwrap_or_default(),
-                    phone: u.phone,
+                    qq,
+                    phone,
                     logo: u.logo,
-                    remark: u.remark,
+                    remark,
                 },
             );
         }

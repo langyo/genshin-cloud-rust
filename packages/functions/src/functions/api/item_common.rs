@@ -195,7 +195,15 @@ pub async fn do_add(
             item_id: Set(item_id),
         });
     }
-    iap_model::Entity::insert_many(models).exec(pg).await?;
+    // 唯一索引兜底（round-10 复检 N-04）：`uq_item_area_public_live(item_id)`
+    // 生效后，并发/重复 add 同一物品会撞 23505；那是「已存在」语义，不该把
+    // 通用 500 抛给调用方。
+    if let Err(error) = iap_model::Entity::insert_many(models).exec(pg).await {
+        if super::is_unique_violation(&error) {
+            return Ok(CommonResponse::new(Ok(true)));
+        }
+        return Err(error.into());
+    }
     super::binary_doc::invalidate_item_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }

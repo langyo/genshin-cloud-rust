@@ -142,7 +142,7 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
 
 ## CI（GitHub Actions）
 
-`.github/workflows/` 下共有 12 个工作流：
+`.github/workflows/` 下共有 11 个工作流：
 
 - **`rust.yml`**：`Build & Check`（`cargo fmt --check` / `check` /
   `clippy --workspace --all-targets -- -D warnings` / `build --release`），
@@ -153,8 +153,8 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、显式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   运行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
   `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
-  `score_parity_test`、`marker_create_validation`、`login_policy_db` 十二个二进制，不含
-  `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
+  `score_parity_test`、`marker_create_validation`、`login_policy_db`、
+  `migration_chain_test` 十二个二进制，不含 `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 触发策略起仅手动
   `workflow_dispatch` 运行，按 PR 号以 `celestia-devtools` 校验提交主题。
 - **`pr-title-check.yml`**：自 2026-11-06 触发策略起仅手动
