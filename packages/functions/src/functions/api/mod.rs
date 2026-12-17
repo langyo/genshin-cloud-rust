@@ -166,6 +166,19 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
     }
 }
 
+/// 调用者能否看到他人的联系方式（`qq` / `phone` / `remark`）。
+///
+/// round-9 P2（C1-P2-01）：Visitor 与 MapUser 只能拿到 `username` /
+/// `nickname` / `logo`——这三个字段是前端展示作者名所需的全部。JSON 信封的
+/// `sys_user_map` 与二进制档案 `marker_doc/list_markers` 共用本判定，两处口径
+/// 不能各写一份（否则又会出现「一个端点裁了、另一个没裁」）。
+pub(crate) fn user_contacts_visible(role: _utils::types::SystemUserRole) -> bool {
+    !matches!(
+        role,
+        _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
+    )
+}
+
 /// 按用户 id 批量查询，构建前端 `Record<string, SysUserSmallVo>` 契约的
 /// `users` map，用于 `CommonResponse.users`（Java `UserAppenderService.getUserMap`）。
 ///
@@ -180,19 +193,6 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
 /// 而访客（匿名 client_credentials）与普通用户通过任意读接口都能拿到点位/
 /// 物品的创建者列表。低权角色只回 `username` / `nickname` / `logo` 三个与
 /// 前端展示相关的字段，`qq` / `phone` / `remark` 仅对 MapManager 及以上返回。
-/// 调用者能否看到他人的联系方式（`qq` / `phone` / `remark`）。
-///
-/// round-9 P2（C1-P2-01）：Visitor 与 MapUser 只能拿到 `username` /
-/// `nickname` / `logo`——这三个字段是前端展示作者名所需的全部。JSON 信封的
-/// `sys_user_map` 与二进制档案 `marker_doc/list_markers` 共用本判定，两处口径
-/// 不能各写一份（否则又会出现「一个端点裁了、另一个没裁」）。
-pub(crate) fn user_contacts_visible(role: _utils::types::SystemUserRole) -> bool {
-    !matches!(
-        role,
-        _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
-    )
-}
-
 pub(crate) async fn sys_user_map(
     db: &sea_orm::DatabaseConnection,
     user_ids: &HashSet<i64>,
@@ -329,4 +329,22 @@ where
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::user_contacts_visible;
+    use _utils::types::SystemUserRole;
+
+    /// round-10 N-01：联系方式可见性只给 Manager 及以上；JSON 信封与二进制档案
+    /// 共用这一个判定。
+    #[test]
+    fn contacts_are_hidden_from_visitor_and_map_user() {
+        assert!(!user_contacts_visible(SystemUserRole::Visitor));
+        assert!(!user_contacts_visible(SystemUserRole::MapUser));
+        assert!(user_contacts_visible(SystemUserRole::MapPunctuate));
+        assert!(user_contacts_visible(SystemUserRole::MapBeta));
+        assert!(user_contacts_visible(SystemUserRole::MapManager));
+        assert!(user_contacts_visible(SystemUserRole::Admin));
+    }
 }

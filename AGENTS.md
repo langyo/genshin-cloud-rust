@@ -179,10 +179,16 @@ bump 补丁 PR（除非用户明确要求）。
     未设置时降级并打印提示。
   - `res_db` 在 `GCS_TEST_DB` 开启时需要 MinIO（缺失直接失败），需在本地全栈
     compose 下运行；CI 的 `DB integration` job 不提供 MinIO，不跑 `res_db`。
-  - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式
-    设置 `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只跑 `user_db`、
-    `api_db`、`redis_cache_db`、`write_integrity_db`、`write_validation`、
-    `oauth_client_db`、`system_contract_db` 七个二进制。
+  - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、
+    `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` 与 `DB_SCHEMA=gcs_test_ci`，
+    跑 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+    `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
+    `score_parity_test`、`marker_create_validation`、`login_policy_db`、
+    `migration_chain_test` 十二个二进制（`res_db` 需要 MinIO，不在该 job 内）。
+  - **测试库门禁**（round-9 P2 / round-10 N-07）：`GCS_TEST_DB` 开启时，
+    `DB_SCHEMA` 必须匹配 `^(gcs_test|migchain)` 前缀（防误删 `genshin_map` /
+    `public` 等真实 schema），且 `DB_HOST` 必须是回环地址；非回环需显式
+    `GCS_TEST_ALLOW_REMOTE=true`。本地跑真库测试请设 `DB_SCHEMA=gcs_test_local`。
   - **本地并行跑多个工作区时**，每个 runner 必须使用**独占的 `DB_SCHEMA`**
     （真库测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
     档案结果缓存在 Redis 1 号库（库号硬编码在 `packages/database/src/lib.rs`，

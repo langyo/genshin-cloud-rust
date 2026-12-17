@@ -445,10 +445,12 @@ pub async fn do_update(
     // 角色变更（仅 Admin 操作生效）后吊销该用户全部会话：被降权/换角的
     // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。
     //
-    // 失败语义（round-9 P2 / round-10 N-06）：`revoke_user_sessions` 在
+    // 失败语义（round-9 P2 / round-10 N-06/N-15）：`revoke_user_sessions` 在
     // `REDIS_REQUIRED` 开启（部署默认）时把 Redis 故障作为错误向上传播——
-    // 先落库后吊销，接口因此会「报错但角色已改」；这是有意的取舍：宁可让
-    // 调用方看到失败并重试，也不能假装成功而让旧令牌继续持旧权限。
+    // 先落库后吊销，接口因此会「报错但角色已改」。**重试并不能补吊销**：
+    // 第二次调用时 `old_role == rid`，不会再次进入这里。所以这里报错的意义
+    // 是让运维在 Redis 恢复后手工执行一次吊销（`revoke_user_sessions`），
+    // 而不是假装成功。真正的原子化需要把会话存储并入 DB 事务，属后续改造。
     if is_admin
         && let Some(rid) = role_id
         && old_role != rid
@@ -679,7 +681,19 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
     let access_prefix = format!("jwt:access:{user_id}:*");
     let refresh_prefix = format!("jwt:refresh:{user_id}:*");
     for prefix in [access_prefix, refresh_prefix] {
-        let keys = scan_keys(&mut redis_conn, &prefix).await?;
+        // 命令级失败（SCAN 被拒 / DEL 管道失败）与「连不上 Redis」同样对待
+        //（round-10 N-15）：`REDIS_REQUIRED` 开启时上抛，否则降级并记 ERROR，
+        // 而不是不管开关一律 `?`——否则「关闭时降级」的承诺只覆盖建连失败。
+        let keys = match scan_keys(&mut redis_conn, &prefix).await {
+            Ok(keys) => keys,
+            Err(error) => {
+                return revoke_unavailable(
+                    user_id,
+                    redis_required,
+                    &format!("SCAN {prefix} failed: {error}"),
+                );
+            },
+        };
         if keys.is_empty() {
             continue;
         }
@@ -687,7 +701,9 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
         for k in &keys {
             pipe.cmd("DEL").arg(k);
         }
-        pipe.query_async::<()>(&mut redis_conn).await?;
+        if let Err(error) = pipe.query_async::<()>(&mut redis_conn).await {
+            return revoke_unavailable(user_id, redis_required, &format!("DEL failed: {error}"));
+        }
     }
     Ok(())
 }

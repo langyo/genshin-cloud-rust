@@ -129,8 +129,14 @@ schema 裏的表）**和獨佔的 Redis 實例**（BinaryMD5 結果快取在硬�
 1 號庫，見 `packages/database/src/lib.rs`，鍵形如 `binmd5:result:{epoch}:…`）。
 Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`。
 
-CI 的 `DB integration` job 在同一個庫裏按字母序一次呼叫執行十二個真庫二進位目標
-（`api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
+**測試庫門禁**：設定 `GCS_TEST_DB` 後，`DB_SCHEMA` 必須以 `gcs_test` 或
+`migchain` 開頭（測試會刪並重建所設定 schema 裏的表，缺省會回退 `genshin_map`
+——那正是線上共享 schema 的名字），且 `DB_HOST` 必須是回環位址（非回環需顯式
+`GCS_TEST_ALLOW_REMOTE=true`）。本地請顯式設 `DB_SCHEMA=gcs_test_local`。
+
+CI 的 `DB integration` job 在同一個庫裏（`DB_SCHEMA=gcs_test_ci`）按字母序一次
+呼叫執行十二個真庫二進位目標（`api_db`、`login_policy_db`、
+`marker_create_validation`、`migration_chain_test`、`oauth_client_db`、
 `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
 `user_db`、`write_integrity_db`、`write_validation`）。在這個順序下要守住兩條規則：用自增
 id 播種、且前序套件用過顯式 id 時，自己把序列對齊到 `max(id) + 1`（`write_validation`
@@ -163,7 +169,8 @@ schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結
 - **`hygiene.yml`**：`actionlint`（workflow 語法）、`shellcheck`（shell 腳本）
   與 `justfile drift`（共享配方漂移檢測）。
 - **`coverage.yml`**：`cargo-llvm-cov` 覆蓋率報告（僅供參考，不做閾值門禁）。
-- **`bench.yml`**：Criterion 基準測試（配 Postgres 與 `GCS_TEST_DB=1`，資訊性）。
+- **`bench.yml`**：Criterion 基準測試（配 Postgres、`GCS_TEST_DB=1` 與
+  `DB_SCHEMA=gcs_test_bench`，資訊性；缺 `DB_SCHEMA` 會觸發測試庫門禁斷言）。
 - **`ci-cache.yml`**：`CI Cache Policy` 檢查（`master` push 或手動觸發）。
 - **`docker.yml`**：`Build image`（PR 上驗證構建；官方倉 `kongying-tavern`
   的 `master` push 與 `v*` tag 構建並推送 GHCR 生產映像檔）。

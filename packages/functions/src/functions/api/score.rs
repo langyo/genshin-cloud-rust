@@ -615,10 +615,7 @@ pub async fn do_get_score_data(
             );
         }
         // 与 `sys_user_map` 同一口径：低权角色拿不到联系方式（round-9 P2）。
-        let contact_visible = !matches!(
-            _auth.info.role_id,
-            _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
-        );
+        let contact_visible = super::user_contacts_visible(_auth.info.role_id);
         for u in users {
             let (qq, phone, remark) = if contact_visible {
                 (u.qq, u.phone, u.remark)

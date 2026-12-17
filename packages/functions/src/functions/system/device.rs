@@ -237,13 +237,17 @@ pub async fn do_update(
     // 映射，无法按设备精确吊销）。封禁场景是安全必须：已签发的 access（15
     // 天）/refresh（30 天）若不吊销，`block_disallow_*` 只挡新登录、旧 token
     // 在 Redis 会话缓存有效期内照常可用；解封场景同样强制重新登录。封禁是
-    // 低频管理动作，踢全端可接受。Redis 不可用时忽略错误（降级，与
-    // revoke_user_sessions 语义一致）。
+    // 低频管理动作，踢全端可接受。
+    //
+    // 失败语义（round-10 N-15）：与 user.rs 的四处调用点一致——
+    // `revoke_user_sessions` 在 `REDIS_REQUIRED` 开启时把 Redis 故障向上传播，
+    // 这里不能再 `let _ =` 吞掉（否则封禁报成功、令牌却未吊销）；
+    // `REDIS_REQUIRED` 关闭时它自身降级并记 ERROR。
     if let Some(status) = status
         && old_status != status
         && let Some(uid) = user_id
     {
-        let _ = crate::functions::system::user::revoke_user_sessions(db, uid).await;
+        crate::functions::system::user::revoke_user_sessions(db, uid).await?;
     }
 
     Ok(CommonResponse::new(Ok(true)))

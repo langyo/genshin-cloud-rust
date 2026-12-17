@@ -141,41 +141,39 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
     // ── Admin-only 路由（ExtractAdmin）对 MAP_MANAGER / MAP_USER / VISITOR 一律空体 403
     // 全部 22 条 `ExtractAdmin` 路由条目（round-10 复检 N-09：此前只覆盖 9 条，
     // 漏掉的 13 条即使把 `ExtractAdmin` 放宽成 `ExtractManager` 也不会变红）。
-    let admin_routes: &[(Method, &str, Option<&str>, usize)] = &[
+    let admin_routes: &[(Method, &str, Option<&str>)] = &[
         // /api/cache/* —— 10 条（camelCase 与 snake 别名各算一条路由）
-        (Method::DELETE, "/api/cache/marker", None, 1),
-        (Method::DELETE, "/api/cache/iconTag", None, 1),
-        (Method::DELETE, "/api/cache/icon_tag", None, 1),
-        (Method::DELETE, "/api/cache/icon", None, 1),
-        (Method::DELETE, "/api/cache/area", None, 1),
-        (Method::DELETE, "/api/cache/item", None, 1),
-        (Method::DELETE, "/api/cache/commonItem", None, 1),
-        (Method::DELETE, "/api/cache/common_item", None, 1),
-        (Method::DELETE, "/api/cache/marker_link", None, 1),
-        (Method::DELETE, "/api/cache/notice", None, 1),
+        (Method::DELETE, "/api/cache/marker", None),
+        (Method::DELETE, "/api/cache/iconTag", None),
+        (Method::DELETE, "/api/cache/icon_tag", None),
+        (Method::DELETE, "/api/cache/icon", None),
+        (Method::DELETE, "/api/cache/area", None),
+        (Method::DELETE, "/api/cache/item", None),
+        (Method::DELETE, "/api/cache/commonItem", None),
+        (Method::DELETE, "/api/cache/common_item", None),
+        (Method::DELETE, "/api/cache/marker_link", None),
+        (Method::DELETE, "/api/cache/notice", None),
         // /api/app、/api/score —— 3 条
         (
             Method::POST,
             "/api/app/trigger/update",
             Some("{\"channel\":\"all\"}"),
-            1,
         ),
-        (Method::POST, "/api/score/generate", Some("{}"), 1),
-        (Method::POST, "/api/score/data", Some("{}"), 1),
+        (Method::POST, "/api/score/generate", Some("{}")),
+        (Method::POST, "/api/score/data", Some("{}")),
         // /system/* —— 9 条
-        (Method::POST, "/system/action_log/list", Some("{}"), 1),
-        (Method::POST, "/system/device/list", Some("{}"), 1),
-        (Method::POST, "/system/device/update", Some("{}"), 1),
-        (Method::POST, "/system/invitation/list", Some("{}"), 1),
-        (Method::POST, "/system/invitation/update", Some("{}"), 1),
-        (Method::DELETE, "/system/invitation/999", None, 1),
-        (Method::DELETE, "/system/user/999", None, 1),
-        (Method::DELETE, "/system/user/kick_out/999", None, 1),
+        (Method::POST, "/system/action_log/list", Some("{}")),
+        (Method::POST, "/system/device/list", Some("{}")),
+        (Method::POST, "/system/device/update", Some("{}")),
+        (Method::POST, "/system/invitation/list", Some("{}")),
+        (Method::POST, "/system/invitation/update", Some("{}")),
+        (Method::DELETE, "/system/invitation/999", None),
+        (Method::DELETE, "/system/user/999", None),
+        (Method::DELETE, "/system/user/kick_out/999", None),
         (
             Method::POST,
             "/system/user/update_password_by_admin",
             Some("{\"userId\":999,\"password\":\"newpassword1\"}"),
-            1,
         ),
     ];
     // 每个角色尝试一遍全部 admin 路由（三个角色各 22 次）。
@@ -217,7 +215,7 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
         minio_conn: None,
     }));
 
-    for (method, uri, body, _) in admin_routes {
+    for (method, uri, body) in admin_routes {
         let (status, headers, resp) = call(
             router_with(handler_db()).await,
             method.clone(),
@@ -228,7 +226,7 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
         .await;
         assert_empty_403(status, &headers, &resp, &format!("manager {method} {uri}"));
     }
-    for (method, uri, body, _) in admin_routes {
+    for (method, uri, body) in admin_routes {
         let (status, headers, resp) = call(
             router_with(handler_db()).await,
             method.clone(),
@@ -239,7 +237,7 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
         .await;
         assert_empty_403(status, &headers, &resp, &format!("mapuser {method} {uri}"));
     }
-    for (method, uri, body, _) in admin_routes {
+    for (method, uri, body) in admin_routes {
         let (status, headers, resp) = call(
             router_with(handler_db()).await,
             method.clone(),

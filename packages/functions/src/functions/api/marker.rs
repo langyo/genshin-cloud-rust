@@ -544,6 +544,7 @@ pub async fn do_tweak(
                 active_text(&am.video_path),
                 active_extra(&am.extra),
             )?;
+            ensure_marker_title(active_text(&am.marker_title))?;
             // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             marker_model::Entity::update_safety_strict(am, &txn).await?;
@@ -849,6 +850,7 @@ pub async fn do_add_single(
         payload.video_path.as_ref(),
         payload.extra.as_ref(),
     )?;
+    ensure_marker_title(Some(&payload.marker_title))?;
     // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
     // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
     // 默认等级 Visible(0)。
@@ -924,26 +926,44 @@ const MARKER_TEXT_FIELD_MAX_BYTES: usize = 64 * 1024;
 /// 且每次 update/tweak 都会把它整份复制进 `history.content`。
 const MARKER_EXTRA_MAX_BYTES: usize = 16 * 1024;
 
-/// 取 `ActiveModel` 里已设置/未改的文本值（用于落库前的大小校验）。
+/// 点位标题上限（round-10 N-14）：`marker_title` 是 `VARCHAR(255)`，超长会以
+/// PG `22001` 失败并回成通用「请求失败」。按**字符数**（PG varchar 的计数口径）
+/// 校验，超限给业务文案。
+const MARKER_TITLE_MAX_CHARS: usize = 255;
+
+/// 取 `ActiveModel` 里**本次要写入**的文本值（用于落库前的大小校验）。
+///
+/// 只认 `Set`：`Unchanged` 是库里的存量值（可能是上限引入之前、或 Java 侧
+/// 写入的超限行）——若也校验它，那些行连「只改 hiddenFlag / position」的
+/// tweak 都会被拒，等于无法再维护（round-10 N-14）。
 fn active_text(value: &sea_orm::ActiveValue<Option<String>>) -> Option<&String> {
     match value {
-        sea_orm::ActiveValue::Set(Some(text)) | sea_orm::ActiveValue::Unchanged(Some(text)) => {
-            Some(text)
-        },
+        sea_orm::ActiveValue::Set(Some(text)) => Some(text),
         _ => None,
     }
 }
 
-/// 取 `ActiveModel` 里已设置/未改的 JSON 值。
+/// 取 `ActiveModel` 里本次要写入的 JSON 值（同样只认 `Set`，理由同上）。
 fn active_extra(
     value: &sea_orm::ActiveValue<Option<serde_json::Value>>,
 ) -> Option<&serde_json::Value> {
     match value {
-        sea_orm::ActiveValue::Set(Some(json)) | sea_orm::ActiveValue::Unchanged(Some(json)) => {
-            Some(json)
-        },
+        sea_orm::ActiveValue::Set(Some(json)) => Some(json),
         _ => None,
     }
+}
+
+/// 校验点位标题（`marker_title` 为 `VARCHAR(255)`，按字符数）。
+fn ensure_marker_title(title: Option<&String>) -> Result<()> {
+    if let Some(title) = title
+        && title.chars().count() > MARKER_TITLE_MAX_CHARS
+    {
+        return Err(DomainError::Business(format!(
+            "title 超过长度上限（{MARKER_TITLE_MAX_CHARS} 字符），请精简后再试"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// 校验点位文本字段大小；超限按业务错误拒绝（而不是让 DB 报 22001）。
@@ -1017,6 +1037,7 @@ pub async fn do_update_single(
         payload.video_path.as_ref(),
         payload.extra.as_ref(),
     )?;
+    ensure_marker_title(payload.marker_title.as_ref())?;
     let old_extra = m.extra.clone();
     let old_version = m.version;
     // 乐观锁（Java @Version）：携带版本时先比对当前库内版本，冲突同文案报错；
@@ -1537,4 +1558,42 @@ pub async fn do_delete(
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
     Ok(CommonResponse::new(Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// round-10 N-14：tweak 的文本/标题上限必须覆盖 Title，且只对本次写入的
+    /// 字段（`Set`）校验——存量超限行仍可只改 hiddenFlag / position。
+    #[test]
+    fn active_text_validates_only_newly_set_values() {
+        let set = sea_orm::ActiveValue::Set(Some("x".repeat(MARKER_TEXT_FIELD_MAX_BYTES + 1)));
+        assert!(active_text(&set).is_some(), "Set values are candidates");
+        let unchanged = sea_orm::ActiveValue::Unchanged(Some("x".repeat(10)));
+        assert!(
+            active_text(&unchanged).is_none(),
+            "legacy Unchanged rows are skipped"
+        );
+    }
+
+    #[test]
+    fn marker_title_is_capped_by_characters() {
+        let ok = "字".repeat(MARKER_TITLE_MAX_CHARS);
+        assert!(ensure_marker_title(Some(&ok)).is_ok());
+        let too_long = "字".repeat(MARKER_TITLE_MAX_CHARS + 1);
+        assert!(ensure_marker_title(Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn marker_text_sizes_reject_oversize_fields() {
+        let big = "a".repeat(MARKER_TEXT_FIELD_MAX_BYTES + 1);
+        assert!(
+            ensure_marker_text_sizes(Some(&big), None, None, None::<&serde_json::Value>).is_err()
+        );
+        let ok = "a".repeat(MARKER_TEXT_FIELD_MAX_BYTES);
+        assert!(
+            ensure_marker_text_sizes(Some(&ok), None, None, None::<&serde_json::Value>).is_ok()
+        );
+    }
 }

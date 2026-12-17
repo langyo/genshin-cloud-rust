@@ -320,6 +320,13 @@ pub struct ResultEntry {
 /// and two linkage views — 16 keys in all. The capacity is derived from that
 /// inventory (4× headroom), so it can never thrash; [`RESULT_KEY_INVENTORY`]
 /// locks the count in a test.
+///
+/// `marker:list_markers` keys also carry a `contacts`/`public` suffix (round-10
+/// N-01) because the users payload is role-trimmed. Today each of the 3 flag sets
+/// maps to exactly one visibility (admin/beta + manager/punctuate are `contacts`,
+/// user/visitor is `public`), so the count is still 3 and this inventory holds.
+/// If a future role ever shares a flag set with the other contact visibility, the
+/// marker key count doubles and this constant (plus the test) must be updated.
 const RESULT_KEY_INVENTORY: u64 = 4 + 3 * (2 + 2);
 const RESULT_CACHE_CAPACITY: u64 = RESULT_KEY_INVENTORY * 4;
 

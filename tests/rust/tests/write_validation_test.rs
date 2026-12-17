@@ -1099,6 +1099,29 @@ async fn cleanup(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
             .await?;
     }
 
+    // 其他 DB 套件会重建 `item` 表（自增 id 从头开始）却留下自己的
+    // `item_area_public` 行：本套件新建物品一旦复用了这些 id，`item_common::do_add`
+    // 按「已存在的公用名称」集合会把新物品误判成「同名已存在」而返回 false
+    //（CI 的 DB integration job 上实际发生过）。指向不存在 / 已删物品的公用
+    // 标记是任何读路径都触达不到的垃圾数据（删除物品时总是连同关联一起处理），
+    // 一并清掉。
+    let live_items: Vec<i64> = item_model::Entity::find()
+        .select_only()
+        .column(item_model::Column::Id)
+        .filter(item_model::Column::DelFlag.eq(false))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let stale_common = iap_model::Entity::delete_many();
+    if live_items.is_empty() {
+        stale_common.exec(db).await?;
+    } else {
+        stale_common
+            .filter(iap_model::Column::ItemId.is_not_in(&live_items))
+            .exec(db)
+            .await?;
+    }
+
     let users: Vec<i64> = sys_user_model::Entity::find()
         .filter(sys_user_model::Column::Username.starts_with("cstream_"))
         .all(db)
@@ -1310,15 +1333,46 @@ async fn area_marker_link_write_paths_against_db() {
         }),
     )
     .await;
-    let orphan = add_area(
+    // 孤儿地区：写路径现在会拒绝「父级不存在」（round-10 N-02），因此这里直接
+    // 写库造一行悬空 parent 的存量数据，验证读路径（遍历）仍然不可达——
+    // 同时在下面断言 `do_add` 会以业务错误拒绝同样的入参。
+    let orphan = area_model::Entity::insert(area_model::ActiveModel {
+        version: Set(1),
+        id: NotSet,
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(Some(user_id)),
+        updater_id: Set(Some(user_id)),
+        del_flag: Set(false),
+        name: Set(format!("{run}_orphan")),
+        code: Set(Some("CSTREAM_ORPHAN".into())),
+        content: Set(Some(String::new())),
+        icon_id: Set(0),
+        parent_id: Set(987_654_321),
+        is_final: Set(true),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(9),
+        special_flag: Set(0),
+    })
+    .exec(&db)
+    .await
+    .expect("seed ghost-parent area directly")
+    .last_insert_id;
+    // 写路径拒绝悬空父级：同样的入参经 do_add 必须报业务错误。
+    let rejected = area_fns::do_add(
         &map,
-        &admin,
-        json!({
-            "name": format!("{run}_orphan"), "code": "CSTREAM_ORPHAN",
+        admin.clone(),
+        parse(json!({
+            "name": format!("{run}_ghost"), "code": "CSTREAM_GHOST",
             "parentId": 987_654_321, "sortIndex": 9,
-        }),
+        })),
     )
     .await;
+    let err = rejected.expect_err("ghost parent must be rejected");
+    assert!(
+        err.to_string().contains("父级地区不存在"),
+        "unexpected error: {err}"
+    );
     let beta = add_area(
         &map,
         &admin,
@@ -3450,6 +3504,15 @@ async fn item_common_delete_write_path_against_db() {
     .expect("add item")
     .data
     .expect("item id");
+    // 其它套件重建过 item 表（自增 id 从头开始）却留下了 item_area_public 行：
+    // 这次新建的物品一旦复用了那个 id，`item_common::do_add` 会把它当成
+    // 「同名已存在」而提前返回 false（CI 的 DB integration job 上实际发生过）。
+    // `cleanup` 已清掉大部分孤儿行，这里再按本次的 item_id 精确扫一遍兜底。
+    iap_model::Entity::delete_many()
+        .filter(iap_model::Column::ItemId.eq(item_id))
+        .exec(&db)
+        .await
+        .expect("clear stale item_area_public row for reused item id");
 
     assert_eq!(
         item_common_fns::do_add(&map, admin.clone(), vec![item_id])

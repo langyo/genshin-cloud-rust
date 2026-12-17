@@ -90,6 +90,20 @@ impl MigrationTrait for Migration {
 mod tests {
     use super::UNIQUES;
 
+    /// round-10 N-22：000001 的 `DEFERRED_UNIQUE_INDEXES` 与本迁移的 `UNIQUES`
+    /// 是手写两份名单——两者必须逐项相同，否则改错一个名字要到真库才暴露
+    ///（000001 会重新抢建、或 000002 建了却没被 `init_db --check` 认）。
+    #[test]
+    fn deferred_list_matches_the_indexes_defined_here() {
+        use crate::DEFERRED_UNIQUE_INDEXES;
+
+        let mut ours: Vec<&str> = UNIQUES.iter().map(|(name, _, _, _)| *name).collect();
+        let mut deferred: Vec<&str> = DEFERRED_UNIQUE_INDEXES.to_vec();
+        ours.sort_unstable();
+        deferred.sort_unstable();
+        assert_eq!(ours, deferred);
+    }
+
     #[test]
     fn every_business_key_gets_a_partial_unique_index() {
         assert_eq!(UNIQUES.len(), 4);

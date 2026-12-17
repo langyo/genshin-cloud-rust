@@ -147,6 +147,11 @@ instance** (BinaryMD5 results live in hard-coded Redis DB `1` under
 `binmd5:result:{epoch}:…`, see `packages/database/src/lib.rs`). On Windows,
 keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 
+**Test-schema guard**: with `GCS_TEST_DB` set, `DB_SCHEMA` must start with
+`gcs_test` or `migchain` (otherwise it may drop the real `genshin_map` /
+`public` tables), and `DB_HOST` must be loopback unless
+`GCS_TEST_ALLOW_REMOTE=true`. Locally set e.g. `DB_SCHEMA=gcs_test_local`.
+
 The CI `DB integration` job runs twelve DB-backed binaries in one invocation,
 alphabetically, against the same database (`api_db`, `login_policy_db`,
 `marker_create_validation`, `migration_chain_test`, `oauth_client_db`,
@@ -170,13 +175,13 @@ GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
 | Workflow | What it does |
 | --- | --- |
 | `rust.yml` | On push/PR to `master`: `Build & Check` (`cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --release`) plus `MSRV check` against the `rust-version` declared in the root `Cargo.toml`. Uses `dtolnay/rust-toolchain` + `sccache`. |
-| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres + Redis (`GCS_TEST_DB=1 GCS_TEST_REDIS=1`, explicit `DB_HOST` / `REDIS_HOST = 127.0.0.1`, running twelve binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`, `score_parity_test`, `marker_create_validation`, `login_policy_db` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
+| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres + Redis (`GCS_TEST_DB=1 GCS_TEST_REDIS=1`, explicit `DB_HOST` / `REDIS_HOST = 127.0.0.1` and `DB_SCHEMA=gcs_test_ci`, running twelve binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`, `score_parity_test`, `marker_create_validation`, `login_policy_db`, `migration_chain_test` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
 | `commit-msg-lint.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); lints a PR's commits by PR number with `celestia-devtools`. |
 | `pr-title-check.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); checks PR title gitmoji format on demand. |
 | `deny.yml` | `cargo-deny` advisories/licenses/sources check on push/PR plus a weekly scheduled sweep for newly disclosed advisories. |
 | `hygiene.yml` | `actionlint` (workflow syntax), `shellcheck` (shell scripts), and `justfile drift` (shared `celestia-devtools` recipe drift check). |
 | `coverage.yml` | `cargo-llvm-cov` coverage report (job summary + lcov artifact); informational, no threshold gate. |
-| `bench.yml` | Criterion benchmarks with a Postgres service (`GCS_TEST_DB=1`, quick-mode flags); informational. |
+| `bench.yml` | Criterion benchmarks with a Postgres service (`GCS_TEST_DB=1`, `DB_SCHEMA=gcs_test_bench`, quick-mode flags); informational. |
 | `ci-cache.yml` | `CI Cache Policy` check on `master` push and manual `workflow_dispatch`. |
 | `docker.yml` | `Build image`: verifies the Docker build on PRs; publishes to GHCR on official-repo (`kongying-tavern`) `master` pushes and `v*` tags. |
 | `docs.yml` | On changes under `docs/**` (or `docs.yml`): checks out the pinned `lagrange` v0.3.48 sources, builds its hikari shell renderer, builds the multilingual site through it, and deploys to GitHub Pages. |

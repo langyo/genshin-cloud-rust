@@ -242,9 +242,20 @@ pub async fn do_update(
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
 
+    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
+    // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
+    // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Ok(CommonResponse::new(Ok(false)));
+    }
+
     // 父级必须存在（round-10 复检 N-02）：`creates_parent_cycle` 对「父级
     // 不存在」返回 false（它只查得到的关系），不先挡就会写出孤儿地区。
+    // 父级未变时跳过：存量「父级已被软删」的孤儿地区仍能改其他字段（N-17）。
     if parent_id > 0
+        && parent_id != item.parent_id
         && area_model::Entity::find_safety_by_id(parent_id)
             .one(db)
             .await?
@@ -270,15 +281,6 @@ pub async fn do_update(
         return Err(
             DomainError::Business("不能把地区移动到自己的子地区下，会造成父子环".into()).into(),
         );
-    }
-
-    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
-    // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
-    // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。
-    if let Some(v) = payload.version
-        && v != item.version
-    {
-        return Ok(CommonResponse::new(Ok(false)));
     }
 
     // Java `updateArea` 是 `@Transactional`：新旧父级的末端标志、本地区行（含

@@ -124,24 +124,36 @@ fn assert_safe_test_schema(schema: &str) {
     if std::env::var("GCS_TEST_DB").is_err() {
         return;
     }
-    assert!(
-        schema != "public",
-        "refusing to run DB tests against the `public` schema: tests DROP and recreate tables; set DB_SCHEMA to a dedicated test schema"
-    );
-    // 前缀白名单：CI 与本地约定好的专用 schema 前缀。`migchain` 给迁移链测试
-    // 用（它需要建一个临时 schema 跑 up/down），`gcs_test` 给其余 `*_db` 测试。
-    assert!(
-        schema.starts_with("gcs_test") || schema.starts_with("migchain"),
-        "refusing to run DB tests against schema {schema:?}: the schema name must start with `gcs_test` or `migchain` so a mis-set DB_SCHEMA cannot DROP a real schema (got {schema:?})"
-    );
     let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let allow_remote = std::env::var("GCS_TEST_ALLOW_REMOTE")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    assert!(
-        is_loopback_host(&host) || allow_remote,
-        "refusing to run DB tests against non-loopback DB_HOST {host:?}: tests DROP and recreate tables (set GCS_TEST_ALLOW_REMOTE=true to override)"
-    );
+    if let Err(message) = check_test_database_target(schema, &host, allow_remote) {
+        panic!("{message}");
+    }
+}
+
+/// [`assert_safe_test_schema`] 的纯判定部分（可单测）：返回 `Err(文案)` 表示
+/// 目标库不安全。三条规则见 [`assert_safe_test_schema`] 的文档。
+fn check_test_database_target(schema: &str, host: &str, allow_remote: bool) -> Result<(), String> {
+    if schema == "public" {
+        return Err(
+            "refusing to run DB tests against the `public` schema: tests DROP and recreate tables; set DB_SCHEMA to a dedicated test schema".into(),
+        );
+    }
+    // 前缀白名单：CI 与本地约定好的专用 schema 前缀。`migchain` 给迁移链测试
+    // 用（它需要建一个临时 schema 跑 up/down），`gcs_test` 给其余 `*_db` 测试。
+    if !(schema.starts_with("gcs_test") || schema.starts_with("migchain")) {
+        return Err(format!(
+            "refusing to run DB tests against schema {schema:?}: the schema name must start with `gcs_test` or `migchain` so a mis-set DB_SCHEMA cannot DROP a real schema"
+        ));
+    }
+    if !(is_loopback_host(host) || allow_remote) {
+        return Err(format!(
+            "refusing to run DB tests against non-loopback DB_HOST {host:?}: tests DROP and recreate tables (set GCS_TEST_ALLOW_REMOTE=true to override)"
+        ));
+    }
+    Ok(())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -515,6 +527,24 @@ async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// round-10 N-07 / N-24：测试库门禁的三条规则。
+    #[test]
+    fn test_database_guard_rejects_public_shared_and_remote_targets() {
+        assert!(check_test_database_target("gcs_test_local", "127.0.0.1", false).is_ok());
+        assert!(check_test_database_target("migchain_1_2", "localhost", false).is_ok());
+        assert!(check_test_database_target("gcs_test_ci", "10.1.2.3", true).is_ok());
+
+        assert!(check_test_database_target("public", "127.0.0.1", false).is_err());
+        assert!(
+            check_test_database_target("genshin_map", "127.0.0.1", false).is_err(),
+            "the production schema name must never pass the test guard"
+        );
+        assert!(
+            check_test_database_target("gcs_test_local", "10.1.2.3", false).is_err(),
+            "non-loopback hosts need an explicit opt-in"
+        );
+    }
 
     #[test]
     fn encode_url_component_encodes_reserved_and_keeps_unreserved() {

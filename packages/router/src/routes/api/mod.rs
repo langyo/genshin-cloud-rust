@@ -184,26 +184,29 @@ fn write_rate_limit() -> u32 {
 
 /// 写域限流层。
 ///
-/// 只对写方法（POST / PUT / PATCH / DELETE）计数（round-10 复检 N-05）：写域
-/// 子路由里同时挂着读接口（`/marker/get/page`、`/item/get/list`、`/area/get/list`
-/// 等，都是 POST 形态的读），把整棵子树都算进 `write` 桶会让正常浏览消耗编辑
-/// 额度。限流的目的只是挡住脚本化写循环，读路径另有 `doc_read` 桶与自身的
-/// 分页上限。
-async fn write_limit_layer(ExtractIP(proxy_ip): ExtractIP, req: Request, next: Next) -> Response {
-    let is_write = matches!(
-        *req.method(),
-        axum::http::Method::POST
-            | axum::http::Method::PUT
-            | axum::http::Method::PATCH
-            | axum::http::Method::DELETE
-    );
-    // 读态请求（含 GET 形态的分页读）直通：它们不写 history、不失效缓存。
-    // 注意 POST 形态的读接口无法与写区分，故仍计入——这是有意的保守选择：
-    // 假阴性的代价是「读也吃额度」，假阳性（漏掉真实写）才是要避免的。
-    if is_write {
-        return ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await;
+/// 只对**写接口**计数，读接口直通（round-10 复检 N-05 / N-13）：写域子路由里
+/// 同时挂着读接口，且它们全是 POST 形态、路径统一在 `/get/` 之下（`/marker/get/page`、
+/// `/item/get/list`、`/area/get/list` 等）。早前按「非 GET 方法即写」过滤是死
+/// 代码（写域里根本没有 GET 路由），读接口仍吃 `write` 桶；现在改按路径判定：
+/// 路径含 `/get/` 或以 `/get` 结尾的请求视为读，不计写额度。将来若新增不带
+/// `/get/` 的读路由会被计入写桶——保守方向（宁可多限，不漏限真实写）。
+pub(super) async fn write_limit_layer(
+    ExtractIP(proxy_ip): ExtractIP,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_read_only_write_domain_path(req.uri().path()) {
+        return next.run(req).await;
     }
-    next.run(req).await
+    ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await
+}
+
+/// 写域子路由里的只读接口判定（round-10 N-05 / N-13）：这些域的全部读路由都
+/// 挂在 `/get/` 下（`/api/marker/get/page`、`/api/item/get/list` …），据此把读
+/// 请求排除在 `write` 桶之外。不带 `/get/` 的新读路由会被当作写计入——保守
+/// 方向（宁可多限，不漏限真实写）。
+fn is_read_only_write_domain_path(path: &str) -> bool {
+    path.contains("/get/") || path.ends_with("/get")
 }
 
 /// 把一个写域子路由包上写限流层（`route_layer` 只作用于已匹配的路由）。
@@ -243,4 +246,37 @@ pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
         .layer(from_extractor::<crate::middlewares::ExtractAuthInfo>());
 
     Ok(ret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_read_only_write_domain_path;
+
+    /// 写域里的读接口在 `/get/` 下，不计入写额度；写路径必须计入。
+    #[test]
+    fn read_paths_in_write_domains_are_exempt_from_the_write_bucket() {
+        for path in [
+            "/api/marker/get/page",
+            "/api/item/get/list",
+            "/api/area/get/list",
+            "/api/item_common/get/list",
+            "/api/notice/get/list",
+            "/api/tag/get/single/x",
+            "/api/marker_link/get/graph",
+            "/api/item_type/get/list_all",
+        ] {
+            assert!(is_read_only_write_domain_path(path), "{path}");
+        }
+        for path in [
+            "/api/marker/single",
+            "/api/marker/tweak",
+            "/api/marker/123",
+            "/api/item/add",
+            "/api/area/update",
+            "/api/score/generate",
+            "/api/notice/add",
+        ] {
+            assert!(!is_read_only_write_domain_path(path), "{path}");
+        }
+    }
 }

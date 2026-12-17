@@ -206,7 +206,8 @@ The server reads process environment variables directly; `just dev`,
 | `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | 仅本地 / CI / `just dev` + e2e only | 空 / empty | `/oauth/token` 要求 OAuth **客户端**凭据（对照 `oauth_client_details` 表校验，Java Spring OAuth2 契约）。这两个值由 `scripts/init_db.py`（`just dev`）与 `scripts/seed_oauth_client.py` 用来播种匹配的客户端行，并由 `tests/python`、`scripts/e2e` 作为 Basic 头发送；服务端本身不读取它们，只看数据库行。须与前端 `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致；全新库没有客户端行时登录一律 401。/ OAuth **client** credentials for `/oauth/token` (verified against `oauth_client_details`, Java Spring OAuth2 contract). Consumed by the seeding scripts and the test harnesses — never by the server, which only reads the database row. Must match the frontend's `VITE_API_AUTH_*`; on a fresh database without a client row every login answers 401 (see `deploy/README.md`). |
 | `E2E_VUE_FRONTEND` | 仅 `just dev` / `just dev` only | 无 / none | 本地 map_register_v3 前端项目绝对路径。/ Absolute path to the local map_register_v3 frontend project. |
 | `E2E_USERNAME` / `E2E_PASSWORD` | 否 / No | 空 / empty | e2e 已鉴权断言使用的真实账号；未设置时对应测试**显式跳过**。/ A real backend account for authenticated e2e assertions; without it those tests SKIP explicitly. |
-| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 未设置时真库集成测试跳过；**设置后连不上 Postgres 直接失败**（fail-closed，不再静默算通过）。/ DB-backed integration tests skip when unset; **once set, Postgres connection failures panic** (fail-closed, never silently counted as passed). |
+| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 未设置时真库集成测试跳过；**设置后连不上 Postgres 直接失败**（fail-closed，不再静默算通过）。开启时还启用**测试库门禁**：`DB_SCHEMA` 必须以 `gcs_test` / `migchain` 开头（防误删线上 `genshin_map` / `public` 表），且 `DB_HOST` 必须是回环地址（非回环需显式 `GCS_TEST_ALLOW_REMOTE=true`）。/ DB-backed integration tests skip when unset; **once set, Postgres connection failures panic** (fail-closed). When set, a test-schema guard also requires `DB_SCHEMA` to start with `gcs_test` or `migchain` and `DB_HOST` to be loopback (set `GCS_TEST_ALLOW_REMOTE=true` to override). |
+| `GCS_TEST_ALLOW_REMOTE` | 否（仅测试）/ No (tests only) | 未设置 / unset | 仅 `GCS_TEST_DB` 开启时生效：设为 `true` 才允许 `DB_HOST` 指向非回环地址（默认拒绝，防误连共享库）。/ Only honoured when `GCS_TEST_DB` is set: `true` lets DB tests target a non-loopback host (off by default). |
 | `GCS_TEST_REDIS` | 否（仅测试）/ No (tests only) | 未设置 / unset | 设置后 Redis 缺失、不可达或 `PING` 失败直接失败（fail-closed）；未设置时降级并打印提示。/ When set, a missing/unreachable Redis or failed `PING` panics (fail-closed); when unset the test degrades with a notice. |
 
 ### 真库集成测试 / Real-DB Integration Tests
@@ -216,10 +217,11 @@ The server reads process environment variables directly; `just dev`,
   job 不提供 MinIO，不跑 `res_db`。
 - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式设置
   `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，在同一个库里按字母序一次调用
-  运行十一个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
+  运行十二个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
   `write_integrity_db`、`write_validation`、`oauth_client_db`、
   `system_contract_db`、`tag_domain`、`score_parity_test`、
-  `marker_create_validation`、`login_policy_db`。
+  `marker_create_validation`、`login_policy_db`、`migration_chain_test`。
+  其 `DB_SCHEMA` 显式设为 `gcs_test_ci`（满足测试库门禁的前缀约定）。
 - **在同一个 schema 里重复运行前**先重建 schema 并清空独占的 Redis：套件会留下
   行、序列状态和带 epoch 的结果缓存，第二轮可能假失败（CI 每次都是全新库）。
 - **本地并行跑多个工作区时**：每个 runner 必须使用**独占的 `DB_SCHEMA`**
@@ -235,11 +237,16 @@ The server reads process environment variables directly; `just dev`,
   missing); run it locally against `tests/docker/docker-compose.e2e.yml`. The
   CI `DB integration` job provisions no MinIO and excludes `res_db`.
 - The CI `DB integration` job sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs eleven test
-  binaries in one invocation, alphabetically, against the same database:
-  `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
+  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and `DB_SCHEMA=gcs_test_ci`
+  and runs twelve test binaries in one invocation, alphabetically, against the
+  same database: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
   `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`,
-  `score_parity_test`, `marker_create_validation`, and `login_policy_db`.
+  `score_parity_test`, `marker_create_validation`, `login_policy_db`, and
+  `migration_chain_test`.
+- **Test-schema guard**: with `GCS_TEST_DB` set, `DB_SCHEMA` must start with
+  `gcs_test` or `migchain` (the suites drop and recreate tables), and `DB_HOST`
+  must be loopback unless `GCS_TEST_ALLOW_REMOTE=true` is set. Locally use e.g.
+  `DB_SCHEMA=gcs_test_local`; never point DB tests at `genshin_map` or `public`.
 - **Before re-running in the same schema**, recreate the schema and flush the
   exclusive Redis: the suites leave rows, sequence state and epoch-keyed result
   caches behind, and a second round can fail spuriously (CI starts from a fresh

@@ -94,17 +94,6 @@ pub async fn do_update(
         );
     }
 
-    // 父级必须存在（round-10 复检 N-02）：负数/0 是根哨兵，不查。
-    if let Some(new_parent_id) = payload.base.parent_id
-        && new_parent_id > 0
-        && tag_type_model::Entity::find_safety_by_id(new_parent_id)
-            .one(pg)
-            .await?
-            .is_none()
-    {
-        return Err(DomainError::Business("父级类型不存在".into()).into());
-    }
-
     let Some(t) = tag_type_model::Entity::find_safety_by_id(payload.id)
         .one(pg)
         .await?
@@ -117,6 +106,18 @@ pub async fn do_update(
         && v != t.version
     {
         return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+    // 父级必须存在（round-10 复检 N-02）：负数/0 是根哨兵，不查。放在目标行
+    // 存在性与乐观锁之后，保持「不存在 → data:false / 版本过期 → 冲突文案」的
+    // 既有响应顺序（round-10 N-17）。
+    if let Some(new_parent_id) = payload.base.parent_id
+        && new_parent_id > 0
+        && tag_type_model::Entity::find_safety_by_id(new_parent_id)
+            .one(pg)
+            .await?
+            .is_none()
+    {
+        return Err(DomainError::Business("父级类型不存在".into()).into());
     }
     // 父子环防护：与 area / icon_type / item_type 同口径，禁止挂到自己的后代下。
     if let Some(new_parent_id) = payload.base.parent_id

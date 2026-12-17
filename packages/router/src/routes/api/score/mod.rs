@@ -49,9 +49,15 @@ pub struct ScoreParams {
 }
 
 pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
-    let ret = Router::new()
+    // `/generate` 会按时间窗扫 `history` 并做 O(|a|·|b|) 编辑距离，因此吃写限流桶
+    //（round-10 N-13：`score/generate` 此前是唯一没有限流的写域）。`/data` 是
+    // 只读查询，不套写桶。
+    let compute = Router::new()
         .route("/generate", post(generate::generate_score))
-        .route("/data", post(data::get_score_data));
+        .route_layer(axum::middleware::from_fn(super::write_limit_layer));
+    let ret = Router::new()
+        .route("/data", post(data::get_score_data))
+        .merge(compute);
 
     Ok(ret)
 }
