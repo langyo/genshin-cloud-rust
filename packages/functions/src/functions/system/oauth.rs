@@ -466,21 +466,11 @@ async fn issue_token(
 
 /// SystemUserRole → Java `RoleEnum` code（前端 `RoleTypeEnum` 契约）。
 ///
-/// 代码必须与 Java `RoleEnum`（`genshin-map-data-system-model` 的 `RoleEnum.java`）
-/// 逐字一致：`userRoles` 随登录 / 刷新响应发给前端，前端按 code 查权限掩码
-/// （`ROLE_MASK_MAP[role.code]`、`HIDDEN_FLAG_BINARY_MASK`），对不上的 code 得到
-/// `undefined` 掩码。`MAP_NEIGUI` 是测试打点员的历史名——Java 与前端
-/// （`RoleTypeEnum.MAP_BETA`，2026-04 起）都已改用 `MAP_BETA`，这里不再签发。
+/// 映射的单一事实源是 [`SystemUserRole::code`]（DSP 的
+/// `DSP_ISSUE_ALLOWED_ROLES` 校验用同一张表的 `from_code` 反查）；这里保留
+/// 签发端的调用形态，输出仍为 `String` 以填 `userRoles`。
 fn role_code(role: _utils::types::SystemUserRole) -> String {
-    match role {
-        _utils::types::SystemUserRole::Admin => "ADMIN",
-        _utils::types::SystemUserRole::MapManager => "MAP_MANAGER",
-        _utils::types::SystemUserRole::MapBeta => "MAP_BETA",
-        _utils::types::SystemUserRole::MapPunctuate => "MAP_PUNCTUATE",
-        _utils::types::SystemUserRole::MapUser => "MAP_USER",
-        _utils::types::SystemUserRole::Visitor => "VISITOR",
-    }
-    .to_string()
+    role.code().to_string()
 }
 
 /// 密码登录签发的完整结果：token 响应体之外还带策略判定结果

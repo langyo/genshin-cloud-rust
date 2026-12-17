@@ -99,7 +99,36 @@ Mounted under `/system/*`, these are the administration and account surface.
 
 Public endpoints (Java gateway `pass-filter`): `/oauth/token`,
 `/.well-known/jwks.json`, `/system/invitation/info`,
-`/system/invitation/consume`, `/system/user/register/qq`, `/health`, `/metrics`.
+`/system/invitation/consume`, `/system/user/register/qq`, `/health`, `/metrics`,
+plus `/dsp/verify` while DSP is enabled (next section).
+
+### DSP (Data Shield Protection)
+
+DSP turns "scrape the CDN directly" into "obtain a short-lived ticket first". It is
+ported byte-for-byte from Java `site.yuanshen.genshin.core.dsp`, so it coexists with
+the Java verifier and the same edge. A non-blank `DSP_SIGNING_SECRET_KEY` enables it;
+every `DSP_*` value is validated at startup and any invalid one refuses to start.
+Blank = disabled (no cookies, `/dsp/verify` answers 404).
+
+- **Issuance**: on a successful `POST /oauth/token` (password / refresh) whose
+  `userRoles` intersect `DSP_ISSUE_ALLOWED_ROLES`, two independent `Set-Cookie`
+  headers are appended: `<prefix>Payload=uid=<uid>&exp=<exp>` and
+  `<prefix>Sign=<hex>`, where `Sign` is the lowercase-hex
+  `HMAC-SHA256(DSP_SIGNING_SECRET_KEY, <Payload value>)`; `Max-Age` equals the ticket
+  lifetime (`DSP_SIGNING_EXPIRY_SECONDS`). An issuance failure only logs a warning and
+  the login still succeeds; a successful issuance writes a `DSP_ISSUE` action log
+  (extraData: `sign` / `exp` / `traceTag`).
+- **Verification**: `POST /dsp/verify`, unauthenticated (the second HMAC is the trust
+  boundary). Body
+  `{"payload":"uid=1&exp=…","timestamp":"1760000100","signature":"<64 lowercase hex>","kid":0}`;
+  the signed message is `payload + "\n" + timestamp as written`, keyed by the
+  `DSP_EDGE_TOKENS` entry at `kid mod slot count`. Checks run in order: fields present
+  → `kid ∈ [0, 2^53-1]` → time window (`DSP_EDGE_CALLBACK_WINDOW_SECONDS`) → signature
+  shape → second signature (constant-time compare) → payload shape (`uid ≤ 2^53-1`,
+  `exp < 10^11`) → expiry tolerance (`DSP_EDGE_TICKET_TOLERANCE_SECONDS`) → business
+  decision. 200 with an empty body accepts; any failure answers 403 +
+  `{"message":"<reason>"}`; both carry `Cache-Control: no-store`. A non-`application/json`
+  Content-Type or an unparsable body is also 403.
 
 ### How protected endpoints reject (Java gateway parity)
 
