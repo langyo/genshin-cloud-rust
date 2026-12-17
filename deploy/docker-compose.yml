@@ -15,13 +15,16 @@ services:
     env_file:
       - .env
     environment:
-      # 容器内监听 80（main.rs 默认 PORT=80）；宿主机端口由 .env 的 HOST_PORT 控制
-      PORT: "80"
+      # 容器内监听非特权端口 8080：镜像以非 root（uid 10001）运行，绑 80 依赖
+      # Docker 默认注入的 net.ipv4.ip_unprivileged_port_start=0，podman / rootless
+      # 运行时没有这个默认值会 EACCED（bind: Permission denied）。宿主机端口仍由
+      # .env 的 HOST_PORT 控制。
+      PORT: "8080"
       # 默认走 compose 内网（服务名 gcs-redis）；在 .env 中设置 REDIS_HOST / REDIS_PORT 可覆盖为外部 Redis
       REDIS_HOST: "${REDIS_HOST:-gcs-redis}"
       REDIS_PORT: "${REDIS_PORT:-6379}"
     ports:
-      - "${HOST_PORT:-8101}:80"
+      - "${HOST_PORT:-8101}:8080"
     # 文件描述符上限（round-8 P2-01）：容器默认 soft limit 只有 1024，每条
     # WebSocket 连接（Socket.IO / 裸 WS）与每个入站请求都占一个 fd，全局连接
     # 上限 2048 在默认值下根本到不了。调到 65536 让连接上限与 nofile 解耦。
@@ -31,8 +34,8 @@ services:
         hard: 65536
     # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/Redis/MinIO」。
     # 只读根文件系统挡住落盘型攻击（日志目录与 /tmp 走 tmpfs）；丢弃全部
-    # capability（bind 80 由镜像的 CAP_NET_BIND_SERVICE 或非 root 用户满足，
-    # 需要 root 的能力一概不给）；禁止提权。
+    # capability（容器内监听 8080，非 root 无需任何 capability；需要 root 的
+    # 能力一概不给）；禁止提权。
     read_only: true
     tmpfs:
       - /tmp:size=64m
@@ -44,7 +47,7 @@ services:
         gcs-redis:
             condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/.well-known/jwks.json"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/.well-known/jwks.json"]
       interval: 30s
       timeout: 5s
       retries: 3
