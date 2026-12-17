@@ -7,6 +7,16 @@
 - 打 tag（`git tag v1.2.3 && git push --tags`）→ 额外推送 `1.2.3` / `1.2` / `1` / `latest`
 - PR 只构建不推送
 
+### 镜像同步到自建 registry（可选）
+
+国内机器直连 `ghcr.io` 常常不稳。`docker.yml` 在推送 GHCR 之后，若配置了
+`GITEA_REGISTRY`（registry 的 host:port）、`GITEA_IMAGE`（完整镜像名，不含 tag，
+如 `git.minemc.top:23001/<owner>/genshin-cloud-rust`，owner 须全小写）、
+`GITEA_REGISTRY_USER`、`GITEA_REGISTRY_TOKEN`（只需包读写权限的访问令牌）四个
+secrets，就用 `docker buildx imagetools create` 把同一组 tag 复制过去；明文 HTTP
+的 registry 另设仓库变量 `GITEA_REGISTRY_INSECURE=true`。令牌只放 secrets，不进
+任何文件。部署侧把编排的镜像名指到该 registry 即可（部署仓库的 `RUST_IMAGE`）。
+
 ## 二、部署（目标服务器）
 
 ```bash
