@@ -23,7 +23,7 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 | marker_link | `/marker_link` | 打點之間的關聯關係 |
 | notice | `/notice` | 公告管理 |
 | history | `/history` | 歷史版本列表 |
-| cache | `/cache` | 按域的緩存刷新（area/item/marker/icon_tag/notice 等） |
+| cache | `/cache` | 按域的緩存刷新（area/item/marker/icon_tag/notice 等）。每次呼叫會讓**全部**檔案結果鍵打冷並觸發全表重算，因此整組（含 `/api/app/trigger/update`）按 IP 限流，預設 30 次/分鐘（`CACHE_CLEAR_RATE_LIMIT_PER_MINUTE`）。 |
 | app | `/app` | 觸發應用更新（清空 BinaryMD5 緩存，客戶端下次輪詢重新拉取） |
 
 ## 歸檔與文檔導出
@@ -73,7 +73,7 @@ Java 側控制器的 Rust 移植：路徑、請求/響應結構與 Java 參考�
 | 端點 | 說明 |
 | --- | --- |
 | `GET /health` | 存活／就緒探測：以 `SELECT 1` 探測 Postgres，設定 Redis 時以 `PING` 探測。DB 不可達 → 503 `{"status":"unavailable","db":false,...}`；Redis 不可達 → 200 `{"status":"degraded",...}`（`REDIS_REQUIRED=true` 時改為 503 `{"status":"unavailable",...}`）；未設定 Redis 視為不參與（`"redis":null`）。 |
-| `GET /metrics` | Prometheus 文字（`text/plain; version=0.0.4`）：HTTP 請求計數 `http_requests_total{method,status}` 與延遲直方圖 `http_request_duration_seconds{method}`。 |
+| `GET /metrics` | Prometheus 文字（`text/plain; version=0.0.4`）：HTTP 請求計數 `http_requests_total{method,status}` 與延遲直方圖 `http_request_duration_seconds{method}`。**僅接受部署網路來源**（回環 / RFC 1918 私網 / 100.64/10 / 鏈路本地，以及 IPv6 的回環 / fc00::/7 / fe80::/10）；公網來源一律裸 404，與 nginx 攔掉該路徑不可區分。 |
 
 HTTP 訪問日誌在 info 級輸出 method、path、status 與耗時（target `genshin_cloud::access`）。
 
@@ -227,7 +227,9 @@ Java 的業務校驗在業務函數層執行，以 HTTP 200 +
   `槽位下标冲突，请重新选择下标`（`createSlotAndSaveArchive`，不再覆蓋）；
   `rename` / `delete` 保持 `槽位不存在`；`POST /system/archive/save/{slot}`
   對不存在槽位會建立（Java NPE）；`restore` 對缺失槽位報
-  `存档为空，无历史存档`（Java NPE）。
+  `存档为空，无历史存档`（Java NPE）。單條存檔上限 **1 MiB**（解碼後的存檔
+  位元組數），超限回傳業務錯誤「存档内容超过大小上限（1 MiB），请精简后再试」；
+  `GET /system/archive/all_history` 一次回傳該使用者全部槽位的版本歷史。
 - `POST /system/action_log/list`：`extraData` 按任意 JSON 物件原樣回顯
   （Java `SysActionLog.extraData` 為 `Map<String, Object>`），共用庫中 Java
   閘道寫入的 `DSP_ISSUE` 列（`{"sign","exp","traceTag"}`）不再導致整頁報錯。

@@ -69,12 +69,23 @@ pub(super) async fn path_marker_coords(
     db: &sea_orm::DatabaseConnection,
     ids: &[i64],
     allowed: &[i32],
+    visible: &HashSet<i64>,
 ) -> Result<HashMap<i64, (f64, f64)>> {
     let mut coords: HashMap<i64, (f64, f64)> = HashMap::new();
     if ids.is_empty() {
         return Ok(coords);
     }
+    // 只回填**生效可见**点位（round-9 P1-03）：原始 flag 之外还要过
+    // item/area 覆盖后的生效 flag，否则隐藏/测试服的坐标会随连线图泄漏。
     for chunk in ids.chunks(1000) {
+        let chunk: Vec<i64> = chunk
+            .iter()
+            .copied()
+            .filter(|id| visible.contains(id))
+            .collect();
+        if chunk.is_empty() {
+            continue;
+        }
         for (id, position) in marker_model::Entity::find_safety()
             .filter(marker_model::Column::Id.is_in(chunk))
             .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
@@ -156,24 +167,17 @@ async fn visible_marker_ids(
     ids: &HashSet<i64>,
     allowed: &[i32],
 ) -> Result<HashSet<i64>> {
-    let mut wanted: Vec<i64> = ids.iter().copied().filter(|id| *id > 0).collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    let mut visible = HashSet::new();
-    for chunk in wanted.chunks(1000) {
-        for id in marker_model::Entity::find_safety()
-            .filter(marker_model::Column::Id.is_in(chunk))
-            .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
-            .select_only()
-            .column(marker_model::Column::Id)
-            .into_tuple::<i64>()
-            .all(db)
-            .await?
-        {
-            visible.insert(id);
-        }
-    }
-    Ok(visible)
+    // 口径统一（round-9 P1-03）：`hidden_flag ∈ allowed` 只是必要条件，
+    // 还要过「生效 flag」（被可见 item/area 覆盖后的等级）。此前只看原始
+    // flag，导致生效隐藏的点位作为连线端点/路径节点泄漏 ID、坐标与拓扑。
+    // `effectively_visible_marker_ids` 一次算出可见集，这里直接求交，
+    // 与 history / JSON 端点 / marker_doc 共用同一份覆盖规则。
+    let effectively_visible = super::marker::effectively_visible_marker_ids(db, allowed).await?;
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| effectively_visible.contains(id))
+        .collect())
 }
 
 /// 读侧可见性过滤 + Java 读侧两步变换（reverse + 坐标回填）。
@@ -213,7 +217,7 @@ pub(super) async fn finish_vos(
         }
     }
     let path_ids = path_marker_ids(&vos);
-    let coords = path_marker_coords(db, &path_ids, allowed).await?;
+    let coords = path_marker_coords(db, &path_ids, allowed, &visible).await?;
     patch_path_coords(&mut vos, &coords);
     Ok(vos)
 }
@@ -903,8 +907,17 @@ pub async fn do_get_graph(
             }
         }
     }
-    let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
-    let coords = path_marker_coords(db, &path_ids, &allowed).await?;
+    // 坐标回填同样只对生效可见点位（round-9 P1-03）。`load_vos` 已按同一
+    // 口径过滤过连线，这里沿用可见集即可。
+    let referenced: HashSet<i64> = {
+        let mut set: HashSet<i64> = HashSet::new();
+        for id in &path_ids {
+            set.insert(*id);
+        }
+        set
+    };
+    let visible = visible_marker_ids(db, &referenced, &allowed).await?;
+    let coords = path_marker_coords(db, &path_ids, &allowed, &visible).await?;
     patch_graph_coords(&mut graphs, &coords);
     Ok(CommonResponse::new(Ok(serde_json::to_value(graphs)?)))
 }

@@ -155,6 +155,24 @@ pub async fn verify_qq_portrait(fetcher: &dyn QqPortraitFetcher, qq: &str) -> Re
 /// `remark` 落 NULL（Java 插入时该列没有值）。`roleId` 同样忽略、恒 MAP_USER。
 /// `creatorId` / `updaterId` 记调用者（Java `MybatisPlusMetaObjectHandler`
 /// insertFill 把 header `userId` 填入，MybatisPlusMetaObjectHandler.java:30-38）。
+/// 口令长度校验（round-9 P3）：bcrypt 只编码前 72 字节，超出部分被静默丢弃，
+/// 于是「A」与「A+任意后缀」会被判为同一个口令。这里在哈希前按业务错误拒绝，
+/// 给用户可读文案而不是底层的 bcrypt 报错。
+pub(super) fn ensure_password_length(password: &str) -> Result<(), DomainError> {
+    if _utils::bcrypt::exceeds_bcrypt_limit(password) {
+        return Err(DomainError::Business(format!(
+            "密码过长（上限 {} 字节），请缩短后再试",
+            _utils::bcrypt::BCRYPT_MAX_PASSWORD_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// [`ensure_password_length`] 的跨模块入口（邀请码注册在 `invitation` 域）。
+pub(super) fn ensure_password_length_public(password: &str) -> Result<(), DomainError> {
+    ensure_password_length(password)
+}
+
 pub async fn do_register(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -184,6 +202,7 @@ pub async fn do_register(
         return Err(DomainError::Business("用户已存在，请检查是否输入正确".into()).into());
     }
 
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
@@ -285,6 +304,7 @@ pub async fn do_register_qq_with_fetcher(
 
     // (5) 落库：username = qq，nickname = qqName，logo = q1.qlogo.cn，
     // role = MAP_USER；请求中的 logo / remark / accessPolicy 在此接口中忽略。
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
@@ -423,13 +443,19 @@ pub async fn do_update(
 
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 角色变更（仅 Admin 操作生效）后吊销该用户全部会话：被降权/换角的
-    // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。Redis 不可用
-    // 时忽略错误（降级）。
+    // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。
+    //
+    // 失败语义（round-9 P2 / round-10 N-06/N-15）：`revoke_user_sessions` 在
+    // `REDIS_REQUIRED` 开启（部署默认）时把 Redis 故障作为错误向上传播——
+    // 先落库后吊销，接口因此会「报错但角色已改」。**重试并不能补吊销**：
+    // 第二次调用时 `old_role == rid`，不会再次进入这里。所以这里报错的意义
+    // 是让运维在 Redis 恢复后手工执行一次吊销（`revoke_user_sessions`），
+    // 而不是假装成功。真正的原子化需要把会话存储并入 DB 事务，属后续改造。
     if is_admin
         && let Some(rid) = role_id
         && old_role != rid
     {
-        let _ = revoke_user_sessions(db, id).await;
+        revoke_user_sessions(db, id).await?;
     }
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -479,6 +505,7 @@ pub async fn do_update_password(
         return Err(DomainError::Business("密码错误".into()).into());
     }
 
+    ensure_password_length(&new_password)?;
     let new_password_hash = _utils::bcrypt::generate_storage_password_async(new_password)
         .await
         .map_err(|_| anyhow!("Internal server error"))?;
@@ -488,8 +515,9 @@ pub async fn do_update_password(
     am.password = Set(new_password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 改密成功后吊销该用户全部会话（含其他设备）：已签发 token 一律失效。
-    // Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, user_id).await;
+    // 失败语义同 `do_update`：`REDIS_REQUIRED` 开启时 Redis 故障向上传播
+    //（报错但库内已改），关闭时降级并在日志里记 ERROR。
+    revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -514,6 +542,7 @@ pub async fn do_update_password_by_admin(
         .await?;
     // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
     let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
+    ensure_password_length(&password)?;
     let password_hash = _utils::bcrypt::generate_storage_password_async(password).await?;
     let mut am: sys_user_model::ActiveModel = m.into();
     // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
@@ -521,8 +550,8 @@ pub async fn do_update_password_by_admin(
     am.password = Set(password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 管理员重置密码后吊销该用户全部会话，旧 token 一律失效（无旧密码
-    // 校验的管理员通道同样生效）。Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, user_id).await;
+    // 校验的管理员通道同样生效）。失败语义同 `do_update_password`。
+    revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -532,8 +561,9 @@ pub async fn do_delete(db: &DatabaseConnectionMap, _auth: AuthInfo, work_id: i64
         .exec(&db.pg_conn)
         .await?;
     // 删除后吊销该用户全部 Redis 会话：软删用户的 token 靠缓存 VO 仍能
-    // 最长有效 15 天，必须立即失效。Redis 不可用时忽略错误（降级）。
-    let _ = revoke_user_sessions(db, work_id).await;
+    // 最长有效 15 天，必须立即失效。失败语义同上：`REDIS_REQUIRED` 开启时
+    // 向上传播（报错但库内已删），关闭时降级并记 ERROR。
+    revoke_user_sessions(db, work_id).await?;
     Ok(())
 }
 
@@ -632,21 +662,38 @@ pub async fn do_list(
 /// 否则 Redis 中缓存的用户 VO 快照最长还能续命 15 天（被删/降权用户继续持有
 /// 旧权限、改密后旧设备仍可访问）。用 SCAN + pipeline 而非 KEYS：KEYS 会阻塞
 /// Redis 主线程（大 key 空间下长时间阻塞），SCAN 按游标分批遍历，收集后一次
-/// pipeline 删除。Redis 不可用时退化为无操作（与 oauth 的降级策略一致）。
+/// pipeline 删除。
+///
+/// Redis 不可用时**不再静默成功**（round-9 P2）：吊销是「降权 / 改密 / 删号 /
+/// 踢出」这几条安全路径的唯一生效手段，调用方据此判断操作是否真的落地。
+/// `REDIS_REQUIRED=true` 时连不上 Redis 直接返回错误（调用方随之上抛，管理端
+/// 看到失败而不是假的成功）；未强制时降级但打 ERROR 日志，让运维能在日志里
+/// 发现「这次吊销没生效」，而不是无声无息。
 pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i64) -> Result<()> {
+    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let Some(pool) = &db.redis_conn else {
-        // Redis 不可用时退化为无操作（与 oauth 的降级策略一致）
-        return Ok(());
+        return revoke_unavailable(user_id, redis_required, "no Redis connection configured");
     };
     let Some(mut redis_conn) = pool.connection().await else {
-        // Redis 连接失败同样降级（与 oauth 的降级策略一致）
-        return Ok(());
+        return revoke_unavailable(user_id, redis_required, "Redis connection failed");
     };
 
     let access_prefix = format!("jwt:access:{user_id}:*");
     let refresh_prefix = format!("jwt:refresh:{user_id}:*");
     for prefix in [access_prefix, refresh_prefix] {
-        let keys = scan_keys(&mut redis_conn, &prefix).await?;
+        // 命令级失败（SCAN 被拒 / DEL 管道失败）与「连不上 Redis」同样对待
+        //（round-10 N-15）：`REDIS_REQUIRED` 开启时上抛，否则降级并记 ERROR，
+        // 而不是不管开关一律 `?`——否则「关闭时降级」的承诺只覆盖建连失败。
+        let keys = match scan_keys(&mut redis_conn, &prefix).await {
+            Ok(keys) => keys,
+            Err(error) => {
+                return revoke_unavailable(
+                    user_id,
+                    redis_required,
+                    &format!("SCAN {prefix} failed: {error}"),
+                );
+            },
+        };
         if keys.is_empty() {
             continue;
         }
@@ -654,8 +701,26 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
         for k in &keys {
             pipe.cmd("DEL").arg(k);
         }
-        pipe.query_async::<()>(&mut redis_conn).await?;
+        if let Err(error) = pipe.query_async::<()>(&mut redis_conn).await {
+            return revoke_unavailable(user_id, redis_required, &format!("DEL failed: {error}"));
+        }
     }
+    Ok(())
+}
+
+/// 吊销无法执行时的统一处置：`REDIS_REQUIRED=true` → 返回错误（让上层操作失败，
+/// 避免「改密成功但旧令牌仍有效」）；否则降级并打 ERROR 日志。
+fn revoke_unavailable(user_id: i64, redis_required: bool, reason: &str) -> Result<()> {
+    if redis_required {
+        return Err(anyhow!(
+            "cannot revoke sessions for user {user_id}: {reason}"
+        ));
+    }
+    tracing::error!(
+        user_id,
+        reason,
+        "session revocation could not reach Redis; stale tokens stay valid until expiry"
+    );
     Ok(())
 }
 

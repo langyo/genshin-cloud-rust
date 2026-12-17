@@ -159,6 +159,31 @@ pub(crate) async fn marker_linkage_map<C: sea_orm::ConnectionTrait>(
     Ok(map)
 }
 
+/// **生效可见点位集合**：与 JSON 端点 / `marker_doc` 档案同一口径——点位未删、
+/// 原始 `hidden_flag ∈ allowed`，且至少有一条指向「未删且可见物品」的未删除
+/// 关联（该物品所属地区也未删且可见）。等价于 Java `valid_id_list` CTE。
+///
+/// 为什么需要它（round-9 P1-02/P1-03）：本仓库对「可见」存在两套口径——JSON
+/// 端点与 `marker_doc` 用上面这套生效判定，而 history 与 marker_link 的读侧
+/// 只看了点位自身的原始 `hidden_flag`。原始 flag 可见、但关联物品或物品所属
+/// 地区不可见的点位因此在档案里不可见，却能经 history 快照（标题/坐标/正文）
+/// 与连线图（ID/坐标/拓扑）泄漏。所有读路径共用本函数。
+pub(crate) async fn effectively_visible_marker_ids<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    allowed: &[i32],
+) -> Result<std::collections::HashSet<i64>> {
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let ids: Vec<(i64,)> = marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_marker_ids_query(&allowed_vals, None)))
+        .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
+        .select_only()
+        .column(marker_model::Column::Id)
+        .into_tuple::<(i64,)>()
+        .all(db)
+        .await?;
+    Ok(ids.into_iter().map(|(id,)| id).collect())
+}
+
 /// 批量调整点位数据，目前实现常用字段的替换/更新逻辑：
 /// 对于复杂的 item_list 调整暂时跳过（可在后续增强）。
 fn model_to_vo(
@@ -350,8 +375,19 @@ pub async fn do_tweak(
     // 点位已改、history 已写」的中间态。多个 `TweakVo` 之间仍是各自独立的事务
     // （Java `tweakMultiMarkers` 逐个调用 `tweakMarkers`）。
     for payload in payloads {
+        // 空 tweaks = 没有要改的字段：跳过整批（round-9 P2）。旧实现会对每个
+        // marker 照写一条 history、把 version+1 并失效缓存——调用方只要发一个
+        // 空 tweaks 的请求就能无界刷历史表、把别人的表单一直撞「已更新」。
+        if payload.tweaks.is_empty() {
+            continue;
+        }
         let txn = pg.begin().await?;
+        // 同批重复的 marker_id 只处理一次（否则同一事务里成倍写 history）。
+        let mut seen_markers: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for marker_id in payload.marker_ids.iter() {
+            if !seen_markers.insert(*marker_id) {
+                continue;
+            }
             let m = marker_model::Entity::find_safety_by_id(*marker_id)
                 .one(&txn)
                 .await?;
@@ -497,6 +533,18 @@ pub async fn do_tweak(
                 }
             }
 
+            // 文本 / extra 上限（round-10 复检 N-03）：tweak 走的是与 add /
+            // update 不同的字段赋值分支，早前没有共用 `ensure_marker_text_sizes`，
+            // 于是一条 tweak 就能把 16 MiB 正文写进 marker 并整份复制进 history。
+            // 这里在落库前按**最终值**校验一次，覆盖 Content / Title / VideoPath /
+            // Extra 四条分支（含链式 tweak 的累积结果）。
+            ensure_marker_text_sizes(
+                active_text(&am.content),
+                active_text(&am.picture),
+                active_text(&am.video_path),
+                active_extra(&am.extra),
+            )?;
+            ensure_marker_title(active_text(&am.marker_title))?;
             // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             marker_model::Entity::update_safety_strict(am, &txn).await?;
@@ -794,6 +842,15 @@ pub async fn do_add_single(
     // 入参校验先于任何查询：坐标缺失 / 非法的新增直接拒绝，不落任何行
     // （Java 同请求因 `marker.position` NOT NULL 约束失败回滚，同样建不出点位）。
     let position = validate_add_position(payload.position.as_deref())?;
+    // 文本字段大小上限（round-9 P2）：与 update 同口径，避免 16 MiB 的 content
+    // 直接落库并被后续每次写复制进 history。
+    ensure_marker_text_sizes(
+        payload.content.as_ref(),
+        payload.picture.as_ref(),
+        payload.video_path.as_ref(),
+        payload.extra.as_ref(),
+    )?;
+    ensure_marker_title(Some(&payload.marker_title))?;
     // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
     // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
     // 默认等级 Visible(0)。
@@ -861,6 +918,90 @@ pub async fn do_add_single(
     Ok(CommonResponse::new(Ok(res.id)))
 }
 
+/// 单个点位文本字段的字节上限（round-9 P2）：`content` / `picture` / `videoPath` 在库里是 TEXT，写路径原先没有上限——16 MiB 的请求体能塞满一行，再被每次 update/tweak 复制进 `history`（TEXT，无保留策略），容易把表撑爆。64 KiB 足以覆盖真实点位描述（线上极值约 10 KB）。
+const MARKER_TEXT_FIELD_MAX_BYTES: usize = 64 * 1024;
+
+/// 单个点位 `extra` JSON 的字节上限（round-9 P2）：`extra` 是 `jsonb`，写路径
+/// 原先只按请求体大小（16 MiB）兜底，一个点位就能塞进数 MB 的结构化数据，
+/// 且每次 update/tweak 都会把它整份复制进 `history.content`。
+const MARKER_EXTRA_MAX_BYTES: usize = 16 * 1024;
+
+/// 点位标题上限（round-10 N-14）：`marker_title` 是 `VARCHAR(255)`，超长会以
+/// PG `22001` 失败并回成通用「请求失败」。按**字符数**（PG varchar 的计数口径）
+/// 校验，超限给业务文案。
+const MARKER_TITLE_MAX_CHARS: usize = 255;
+
+/// 取 `ActiveModel` 里**本次要写入**的文本值（用于落库前的大小校验）。
+///
+/// 只认 `Set`：`Unchanged` 是库里的存量值（可能是上限引入之前、或 Java 侧
+/// 写入的超限行）——若也校验它，那些行连「只改 hiddenFlag / position」的
+/// tweak 都会被拒，等于无法再维护（round-10 N-14）。
+fn active_text(value: &sea_orm::ActiveValue<Option<String>>) -> Option<&String> {
+    match value {
+        sea_orm::ActiveValue::Set(Some(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// 取 `ActiveModel` 里本次要写入的 JSON 值（同样只认 `Set`，理由同上）。
+fn active_extra(
+    value: &sea_orm::ActiveValue<Option<serde_json::Value>>,
+) -> Option<&serde_json::Value> {
+    match value {
+        sea_orm::ActiveValue::Set(Some(json)) => Some(json),
+        _ => None,
+    }
+}
+
+/// 校验点位标题（`marker_title` 为 `VARCHAR(255)`，按字符数）。
+fn ensure_marker_title(title: Option<&String>) -> Result<()> {
+    if let Some(title) = title
+        && title.chars().count() > MARKER_TITLE_MAX_CHARS
+    {
+        return Err(DomainError::Business(format!(
+            "title 超过长度上限（{MARKER_TITLE_MAX_CHARS} 字符），请精简后再试"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// 校验点位文本字段大小；超限按业务错误拒绝（而不是让 DB 报 22001）。
+fn ensure_marker_text_sizes<Extra: serde::Serialize>(
+    content: Option<&String>,
+    picture: Option<&String>,
+    video_path: Option<&String>,
+    extra: Option<&Extra>,
+) -> Result<()> {
+    if let Some(extra) = extra {
+        // 序列化长度等价于落库的字节量级（jsonb 会压缩键名但不改数量级）。
+        let bytes = serde_json::to_string(extra).map_or(usize::MAX, |text| text.len());
+        if bytes > MARKER_EXTRA_MAX_BYTES {
+            return Err(DomainError::Business(format!(
+                "extra 超过大小上限（{} KiB），请精简后再试",
+                MARKER_EXTRA_MAX_BYTES / 1024
+            ))
+            .into());
+        }
+    }
+    for (field, value) in [
+        ("content", content),
+        ("picture", picture),
+        ("videoPath", video_path),
+    ] {
+        if let Some(value) = value
+            && value.len() > MARKER_TEXT_FIELD_MAX_BYTES
+        {
+            return Err(DomainError::Business(format!(
+                "{field} 超过大小上限（{} KiB），请精简后再试",
+                MARKER_TEXT_FIELD_MAX_BYTES / 1024
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn do_update_single(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -889,6 +1030,14 @@ pub async fn do_update_single(
     {
         return Err(DomainError::Business("无权操作该点位".into()).into());
     }
+    // 文本字段大小上限（round-9 P2）：放进 history 之前先拒绝超大内容。
+    ensure_marker_text_sizes(
+        payload.content.as_ref(),
+        payload.picture.as_ref(),
+        payload.video_path.as_ref(),
+        payload.extra.as_ref(),
+    )?;
+    ensure_marker_title(payload.marker_title.as_ref())?;
     let old_extra = m.extra.clone();
     let old_version = m.version;
     // 乐观锁（Java @Version）：携带版本时先比对当前库内版本，冲突同文案报错；
@@ -1168,7 +1317,7 @@ pub async fn do_get_list_by_info(
             arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
         }
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
@@ -1213,7 +1362,7 @@ pub async fn do_get_list_by_id(
     for it in items {
         arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
@@ -1308,7 +1457,7 @@ pub async fn do_get_page(
     for it in items {
         arr.push(model_to_vo(it, &item_map, Some(&linkage_map)));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(MarkerListResponse {
         total: total as usize,
         size: Some(win.size),
@@ -1409,4 +1558,42 @@ pub async fn do_delete(
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
     Ok(CommonResponse::new(Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// round-10 N-14：tweak 的文本/标题上限必须覆盖 Title，且只对本次写入的
+    /// 字段（`Set`）校验——存量超限行仍可只改 hiddenFlag / position。
+    #[test]
+    fn active_text_validates_only_newly_set_values() {
+        let set = sea_orm::ActiveValue::Set(Some("x".repeat(MARKER_TEXT_FIELD_MAX_BYTES + 1)));
+        assert!(active_text(&set).is_some(), "Set values are candidates");
+        let unchanged = sea_orm::ActiveValue::Unchanged(Some("x".repeat(10)));
+        assert!(
+            active_text(&unchanged).is_none(),
+            "legacy Unchanged rows are skipped"
+        );
+    }
+
+    #[test]
+    fn marker_title_is_capped_by_characters() {
+        let ok = "字".repeat(MARKER_TITLE_MAX_CHARS);
+        assert!(ensure_marker_title(Some(&ok)).is_ok());
+        let too_long = "字".repeat(MARKER_TITLE_MAX_CHARS + 1);
+        assert!(ensure_marker_title(Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn marker_text_sizes_reject_oversize_fields() {
+        let big = "a".repeat(MARKER_TEXT_FIELD_MAX_BYTES + 1);
+        assert!(
+            ensure_marker_text_sizes(Some(&big), None, None, None::<&serde_json::Value>).is_err()
+        );
+        let ok = "a".repeat(MARKER_TEXT_FIELD_MAX_BYTES);
+        assert!(
+            ensure_marker_text_sizes(Some(&ok), None, None, None::<&serde_json::Value>).is_ok()
+        );
+    }
 }

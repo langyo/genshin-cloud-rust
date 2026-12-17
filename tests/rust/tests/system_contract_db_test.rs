@@ -34,6 +34,7 @@ use tokio::sync::Mutex;
 use _database::DatabaseConnectionMap;
 use _database::models::system::{sys_action_log, sys_user, sys_user_archive};
 use _database::models::{
+    area::area as area_model,
     common::{history as history_model, notice as notice_model},
     item::item as item_model,
 };
@@ -539,7 +540,9 @@ async fn history_list_time_filters_are_milliseconds() {
             content: Set(format!(r#"{{"i":{i}}}"#)),
             md5: Set(None),
             t_id: Set(900_000 + i),
-            history_type: Set(Some(_utils::types::HistoryOperationType::Position)),
+            // 物品类历史：本用例只验证毫秒区间语义，点位类历史还会过「生效可见性」
+            //（round-9 P1-02），那会需要真实 marker 行。
+            history_type: Set(Some(_utils::types::HistoryOperationType::Item)),
             ipv4: Set(None),
             edit_type: Set(_utils::types::HistoryEditType::Added),
         };
@@ -921,14 +924,41 @@ async fn item_add_accepts_null_fields_like_java() {
     setup_env();
     let db = &map.pg_conn;
     recreate_table(db, sys_user::Entity, "sys_user").await;
+    // area.parent_id 是自引用 FK，根分类用 -1 哨兵（生产 schema 不声明该约束），
+    // 因此同样走无外键变体，否则插入根地区会被 FK 拒绝。
+    recreate_table_without_fks(db, area_model::Entity, "area").await;
     // item 的 sea-orm DDL 带 creator/updater/area 三个 FK（生产 schema 并不声明
     // 这些约束，且 area.parent_id 自引用无法直接建表）——走无外键变体。
     recreate_table_without_fks(db, item_model::Entity, "item").await;
-
     let uid = seed_user(db, SystemUserRole::MapManager)
         .await
         .expect("seed user");
     let auth = auth(uid, SystemUserRole::MapManager);
+    // 新增要求 area 必须存在（round-9 P2：库层无外键后，查不到就静默放行会写出
+    // 不可达的孤儿物品），这里播种用例引用的全部地区（1、2、3）。
+    for area_id in [1i64, 2, 3] {
+        area_model::Entity::insert(area_model::ActiveModel {
+            version: Set(1),
+            id: Set(area_id),
+            create_time: Set(chrono::Utc::now().naive_utc()),
+            update_time: Set(None),
+            creator_id: Set(Some(uid)),
+            updater_id: Set(Some(uid)),
+            del_flag: Set(false),
+            name: Set(format!("mkadd_area_{area_id}")),
+            code: Set(Some(format!("C:MKT{area_id}"))),
+            content: Set(Some(String::new())),
+            icon_id: Set(0),
+            parent_id: Set(-1),
+            is_final: Set(true),
+            hidden_flag: Set(_utils::types::HiddenFlag::Visible),
+            sort_index: Set(0),
+            special_flag: Set(0),
+        })
+        .exec(db)
+        .await
+        .expect("seed area");
+    }
 
     let parse_add = |body: serde_json::Value| -> _utils::models::item::ItemAddRequest {
         serde_json::from_value(body).expect("item add body must parse")

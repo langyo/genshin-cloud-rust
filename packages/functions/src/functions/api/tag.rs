@@ -71,13 +71,21 @@ pub async fn do_add(
         creator_id: Set(Some(auth.info.id)),
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
-        tag: Set(tag_name),
+        tag: Set(tag_name.clone()),
         icon_id: Set(payload.icon_id),
         hidden_flag: Set(Some(0)),
         sort_index: Set(Some(0)),
     };
 
-    let res = tag_model::Entity::insert(am).exec(pg).await?;
+    // 唯一索引兜底（round-9 P2）：并发同名插入只有一方成功，落败方按「已存在」
+    // 的业务文案返回，而不是把 23505 暴露成通用 500。
+    let res = match tag_model::Entity::insert(am).exec(pg).await {
+        Ok(res) => res,
+        Err(error) if super::is_unique_violation(&error) => {
+            return Err(DomainError::Business(format!("标签 [{tag_name}] 已存在")).into());
+        },
+        Err(error) => return Err(error.into()),
+    };
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",
@@ -374,8 +382,12 @@ pub async fn do_update_type(
             .await?;
     }
 
-    // 重建关联
-    for type_id in payload.type_id_list {
+    // 重建关联（去重：`uq_tag_type_link_live(tag_name,type_id)` 生效后重复 id
+    // 会撞 23505 变成通用 500，与 item 侧同口径处理）。
+    let mut type_id_list = payload.type_id_list;
+    type_id_list.sort_unstable();
+    type_id_list.dedup();
+    for type_id in type_id_list {
         ttl_model::Entity::insert(ttl_model::ActiveModel {
             version: Set(1),
             id: NotSet,
@@ -421,7 +433,9 @@ pub async fn do_create_by_name(
     }
 
     let now = Utc::now().naive_utc();
-    tag_model::Entity::insert(tag_model::ActiveModel {
+    // 唯一索引兜底（round-9 P2）：`uq_tag_tag_live` 让并发创建同名标签只有一方
+    // 成功；落败方按「已存在」语义返回 false，而不是把 23505 暴露成通用 500。
+    let inserted = tag_model::Entity::insert(tag_model::ActiveModel {
         version: Set(1),
         id: NotSet,
         // 审计字段：新增时 create/update 两组全部设置
@@ -436,7 +450,13 @@ pub async fn do_create_by_name(
         sort_index: Set(Some(0)),
     })
     .exec(pg)
-    .await?;
+    .await;
+    if let Err(error) = inserted {
+        if super::is_unique_violation(&error) {
+            return Ok(CommonResponse::new(Ok(false)));
+        }
+        return Err(error.into());
+    }
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
         "IconBinaryPurged",

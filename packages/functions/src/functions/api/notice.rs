@@ -24,28 +24,54 @@ use _utils::{
     text::escape_like,
 };
 
-/// 解析有效期字段：接受毫秒数字或 ISO/普通时间字符串，解析失败回退 `now`。
-/// `None` 或 JSON `null` 表示前端传空（保持原值/NULL），不回退 `now`。
+/// 解析有效期字段：接受毫秒数字或 ISO / 普通时间字符串。
+///
+/// `None` 或 JSON `null` 表示前端传空（保持原值 / NULL）。**解析失败一律报错**
+///（round-9 P2）：旧实现回退成 `now`，于是任何无法识别的形态（带时区偏移的
+/// 普通时间串、对象、布尔…）都会被静默写成「当前时刻」——公告瞬间从有效区掉到
+/// 无效区（或反过来「立刻生效」），接口却返回成功，读侧可见性被写侧容错悄悄
+/// 改写且无从发现。宁可 400 也不猜。
 fn parse_valid_time(
+    field: &str,
     value: Option<&serde_json::Value>,
-    now: chrono::NaiveDateTime,
-) -> Option<chrono::NaiveDateTime> {
-    match value {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => Some(if let Some(ms) = v.as_f64() {
-            chrono::DateTime::from_timestamp_millis(ms as i64)
-                .map(|dt| dt.naive_utc())
-                .unwrap_or(now)
-        } else if let Some(s) = v.as_str() {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.naive_utc())
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
-                .unwrap_or(now)
-        } else {
-            now
-        }),
+) -> Result<Option<chrono::NaiveDateTime>> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    let parsed = if let Some(ms) = v.as_f64() {
+        chrono::DateTime::from_timestamp_millis(ms as i64).map(|dt| dt.naive_utc())
+    } else if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(None);
+        }
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.naive_utc())
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+            .ok()
+    } else if v.is_null() {
+        return Ok(None);
+    } else {
+        None
+    };
+    parsed.map(Some).ok_or_else(|| {
+        DomainError::Business(format!("{field} 格式不正确，请使用 ISO-8601 或毫秒时间戳")).into()
+    })
+}
+
+/// 有效期区间校验：起点不得晚于终点（两者都给出时）。旧实现不校验，写进去的
+/// 公告永远不在有效窗口内。
+fn ensure_valid_time_order(
+    start: Option<chrono::NaiveDateTime>,
+    end: Option<chrono::NaiveDateTime>,
+) -> Result<()> {
+    if let (Some(start), Some(end)) = (start, end)
+        && start > end
+    {
+        return Err(DomainError::Business("有效期开始时间不能晚于结束时间".into()).into());
     }
+    Ok(())
 }
 
 pub async fn do_update_notice(
@@ -83,7 +109,6 @@ pub async fn do_update_notice(
     // —— Rust 对齐为写当前操作者（update_time 由 update_safety 刷新）。
     am.updater_id = Set(Some(auth.info.id));
 
-    let now = Utc::now().naive_utc();
     // 部分更新语义（Java FieldStrategy.NOT_NULL）：请求缺省 / null 的字段不进
     // SET 子句，保持库中原值；频道已在上面按 Java 文案强制非空。
     am.channel = Set(ChannelWrapper(
@@ -108,8 +133,11 @@ pub async fn do_update_notice(
     }
     // validTimeStart / validTimeEnd 是 Java updateNotice 里唯二显式 `.set` 的列：
     // 传 null 清空，传值写值（NoticeService.java:180-188）。
-    am.valid_time_start = Set(parse_valid_time(payload.valid_time_start.as_ref(), now));
-    am.valid_time_end = Set(parse_valid_time(payload.valid_time_end.as_ref(), now));
+    let valid_time_start = parse_valid_time("validTimeStart", payload.valid_time_start.as_ref())?;
+    let valid_time_end = parse_valid_time("validTimeEnd", payload.valid_time_end.as_ref())?;
+    ensure_valid_time_order(valid_time_start, valid_time_end)?;
+    am.valid_time_start = Set(valid_time_start);
+    am.valid_time_end = Set(valid_time_end);
 
     notice_model::Entity::update_safety_strict(am, db).await?;
     super::super::ws::ws_broadcast("NoticeUpdated", serde_json::json!(payload.id));
@@ -366,7 +394,7 @@ pub async fn do_get_notice_list(
         items: arr,
         size: page_len,
     };
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, _auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(payload)).with_users(users))
 }
 
@@ -427,8 +455,14 @@ pub async fn do_add_notice(
             .sort_index
             .unwrap_or(0)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-        valid_time_start: Set(parse_valid_time(payload.valid_time_start.as_ref(), now)),
-        valid_time_end: Set(parse_valid_time(payload.valid_time_end.as_ref(), now)),
+        valid_time_start: Set(parse_valid_time(
+            "validTimeStart",
+            payload.valid_time_start.as_ref(),
+        )?),
+        valid_time_end: Set(parse_valid_time(
+            "validTimeEnd",
+            payload.valid_time_end.as_ref(),
+        )?),
     };
 
     let res = active.insert(&db.pg_conn).await?;

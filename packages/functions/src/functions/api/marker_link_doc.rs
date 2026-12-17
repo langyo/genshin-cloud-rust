@@ -79,6 +79,7 @@ async fn linkage_result(
         .join(",");
     let key = format!("{base_key}:{suffix}");
     let entries = get_result_cached(db, key.clone(), async {
+        let map_db = db;
         let db = &db.pg_conn;
         // 主键升序：无 ORDER BY 时行序取决于物理布局，同一份数据在不同进程 /
         // VACUUM 之后可能不同，blob 的 MD5 会无故漂移。
@@ -107,7 +108,7 @@ async fn linkage_result(
             serde_json::to_value(&map)?
         };
         let (compressed, md5_hex) = serialize_compress_md5(&data)?;
-        let page = get_or_compute(key.clone(), async {
+        let page = get_or_compute(map_db, key.clone(), async {
             Ok(CachedPage {
                 md5: md5_hex,
                 time: chrono::Utc::now().timestamp_millis(),

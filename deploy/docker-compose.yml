@@ -29,6 +29,17 @@ services:
       nofile:
         soft: 65536
         hard: 65536
+    # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/Redis/MinIO」。
+    # 只读根文件系统挡住落盘型攻击（日志目录与 /tmp 走 tmpfs）；丢弃全部
+    # capability（bind 80 由镜像的 CAP_NET_BIND_SERVICE 或非 root 用户满足，
+    # 需要 root 的能力一概不给）；禁止提权。
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
         gcs-redis:
             condition: service_healthy
@@ -38,6 +49,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    # 只读根文件系统下若还要用 LOG_DIR，把日志目录挂成可写卷后取消注释：
+    # volumes:
+    #   - ./logs:/var/log/genshin-cloud
     logging:
       driver: json-file
       options:
@@ -53,6 +67,13 @@ services:
     # 结果缓存另在应用侧限制单值体积（>2MiB 不写 Redis）。内存满时写失败由
     # REDIS_REQUIRED=true 的 fail-closed 路径显式暴露，而不是静默踢人下线。
     command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    # 容器加固（round-9 P3）：Redis 不需要任何 capability，也不需要写根文件系统
+    # （数据在具名卷里）。
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # 仅供本机运维检查，不暴露公网
     ports:
       - "127.0.0.1:16379:6379"

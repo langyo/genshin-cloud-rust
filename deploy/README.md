@@ -70,6 +70,17 @@ server {
     server_name map.example.com;
     # ... ssl 配置 ...
 
+    # /metrics 在应用侧已只放行部署网络来源（公网得到裸 404），这里再加一道
+    # 反代层 deny，避免公网请求进入应用（round-9 P3 纵深防御）。
+    location = /metrics {
+        allow 127.0.0.1;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 192.168.0.0/16;
+        deny all;
+        proxy_pass http://127.0.0.1:8101;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8101;
         proxy_http_version 1.1;
@@ -88,7 +99,9 @@ server {
 
 ## 四、健康检查
 
-- 容器 healthcheck：`GET /.well-known/jwks.json` 返回 200 即健康
+- 容器 healthcheck：`GET /.well-known/jwks.json` 返回 200 即健康；`deploy.sh`
+  用 `docker inspect` 的 `.State.Health.Status` 精确判定 `healthy`（早前用
+  `docker ps` 文本里 grep `healthy`，`unhealthy` 也会被匹配到）。
 - `GET /metrics`（Prometheus 文本）只接受**部署网络来源**：回环、RFC 1918 私网、
   `100.64/10` 与链路本地。公网请求得到裸 404（与 nginx 拦截同形）；开了
   `TRUST_PROXY_HEADERS=true` 时以代理头里的真实客户端地址判定，因此公网抓取需要
@@ -102,6 +115,15 @@ server {
     -u '<your-client-id>:<your-client-secret>' \
     -F grant_type=password -F username=<user> -F password=<pass>
   ```
+
+### 容器加固与 `LOG_DIR`
+
+compose 给两个容器都设了 `read_only: true`、`cap_drop: [ALL]` 与
+`no-new-privileges:true`：服务只需要监听端口并访问外部 PG / Redis / MinIO，
+不需要写根文件系统。副作用是**应用内的文件日志默认写不出来**——未设 `LOG_DIR`
+时应用只写 stderr（`docker logs` 可读），这已是默认行为；若要启用 `LOG_DIR`，
+先在 compose 里把该目录挂成可写卷（`docker-compose.yml` 里有注释示例），
+否则应用会告警并退化为只写 stderr，不会启动失败。
 
 ## 五、OAuth 客户端行（全新库必做）
 

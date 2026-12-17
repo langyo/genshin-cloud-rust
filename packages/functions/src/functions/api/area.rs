@@ -114,12 +114,18 @@ pub async fn do_add(
 
     // 缺省 / null 的可空字段按 Java「INSERT 省略 null 列 → 数据库默认值」落库：
     // icon_id / hidden_flag / sort_index / special_flag 默认均为 0。
-    if parent_id > 0
-        && let Some(parent) = area_model::Entity::find_safety_by_id(parent_id)
+    // 父级必须存在（round-10 复检 N-02）：库层没有外键，查不到就放行会写出
+    // 父级悬空的孤儿地区，前端按 parent 组装树时整枝丢失。
+    if parent_id > 0 {
+        match area_model::Entity::find_safety_by_id(parent_id)
             .one(db)
             .await?
-    {
-        super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+        {
+            Some(parent) => {
+                super::ensure_hidden_flag_allowed(&auth, parent.hidden_flag as i32)?;
+            },
+            None => return Err(DomainError::Business("父级地区不存在".into()).into()),
+        }
     }
 
     let icon_id = resolve_icon_id(
@@ -236,6 +242,28 @@ pub async fn do_update(
         .ok_or_else(|| DomainError::Business(ERR_AREA_NOT_FOUND.into()))?;
     super::ensure_hidden_flag_allowed(&auth, item.hidden_flag as i32)?;
 
+    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
+    // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
+    // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Ok(CommonResponse::new(Ok(false)));
+    }
+
+    // 父级必须存在（round-10 复检 N-02）：`creates_parent_cycle` 对「父级
+    // 不存在」返回 false（它只查得到的关系），不先挡就会写出孤儿地区。
+    // 父级未变时跳过：存量「父级已被软删」的孤儿地区仍能改其他字段（N-17）。
+    if parent_id > 0
+        && parent_id != item.parent_id
+        && area_model::Entity::find_safety_by_id(parent_id)
+            .one(db)
+            .await?
+            .is_none()
+    {
+        return Err(DomainError::Business("父级地区不存在".into()).into());
+    }
+
     // 父子环防护：Java 只挡自指，这里额外挡「把地区挂到自己的后代下」。
     // 读路径 list_descendants 有 seen 去重不会死循环，但写路径放过去就会在
     // 库里留下环，之后任何「沿 parent 上溯」的逻辑都得靠防环兜底。
@@ -253,15 +281,6 @@ pub async fn do_update(
         return Err(
             DomainError::Business("不能把地区移动到自己的子地区下，会造成父子环".into()).into(),
         );
-    }
-
-    // 乐观锁（Java AreaService.updateArea:199-201 + @Version）：
-    // 携带 version 时按客户端版本做条件更新，不等时返回 data:false 且不写库；
-    // 未携带 version 时沿用库内当前版本并走严格校验（避免并发丢更新）。
-    if let Some(v) = payload.version
-        && v != item.version
-    {
-        return Ok(CommonResponse::new(Ok(false)));
     }
 
     // Java `updateArea` 是 `@Transactional`：新旧父级的末端标志、本地区行（含
@@ -469,7 +488,7 @@ pub async fn do_list(
         user_ids.extend(it.updater_id);
         ret.push(area_to_vo(it));
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(AreaListResponse(ret))).with_users(users))
 }
 
@@ -494,7 +513,7 @@ pub async fn do_get(
     let mut user_ids: HashSet<i64> = HashSet::new();
     user_ids.extend(item.creator_id);
     user_ids.extend(item.updater_id);
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, auth.info.role_id).await?;
     let vo = area_to_vo(&item);
     Ok(CommonResponse::new(Ok(vo)).with_users(users))
 }

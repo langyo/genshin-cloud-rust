@@ -46,6 +46,41 @@ def load_dotenv() -> None:
             os.environ[k] = v
 
 
+def is_loopback(host: str) -> bool:
+    """True when ``host`` resolves to loopback (mirrors seed_oauth_client.py)."""
+    import ipaddress
+    import socket
+
+    host = host.strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(
+        ipaddress.ip_address(info[4][0].split("%")[0]).is_loopback for info in infos
+    )
+
+
+def confirm_wipe(host: str, database: str, schema: str) -> bool:
+    """Ask before deleting every row of the demo tables on a remote database."""
+    if os.environ.get("SEED_DEMO_YES", "").strip().lower() == "true":
+        return True
+    if not sys.stdin.isatty():
+        return False
+    print(
+        f"About to DELETE all rows of 16 business tables in {host}/{database} schema {schema!r}.",
+        file=sys.stderr,
+    )
+    answer = input("Type 'yes' to continue: ").strip().lower()
+    return answer == "yes"
+
+
 def main() -> int:
     load_dotenv()
     host = os.environ.get("DB_HOST", "127.0.0.1")
@@ -56,6 +91,17 @@ def main() -> int:
     # The schema this seed is expected to write (same default as the backend).
     expected_schema = os.environ.get("DB_SCHEMA", "genshin_map")
 
+    # 非回环库必须显式放行（round-9 P2）：这个脚本会 DELETE 16 张业务表全部行，
+    # 而「schema 名 == DB_SCHEMA」的守卫对共享库/生产库形同虚设——它们本来就叫
+    # genshin_map。与 seed_oauth_client.py 同一套 loopback 纪律。
+    if not is_loopback(host) and os.environ.get("SEED_DEMO_ALLOW_REMOTE", "").strip().lower() != "true":
+        print(
+            f"Refusing to wipe demo tables on non-loopback DB host {host!r}: "
+            "this script is for local / CI databases (set SEED_DEMO_ALLOW_REMOTE=true to override)",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         conn = psycopg2.connect(
             host=host, port=port, user=user, password=password, dbname=database
@@ -63,7 +109,8 @@ def main() -> int:
     except Exception as e:
         print(f"DB connect failed ({host}:{port}/{database}): {e}", file=sys.stderr)
         return 1
-    conn.autocommit = True
+    # 先不开 autocommit：DELETE 与后续插入同事务，失败整体回滚（见下）。
+    conn.autocommit = False
     cur = conn.cursor()
 
     # The statements below are fixed literals, so the schema has to come from
@@ -81,10 +128,21 @@ def main() -> int:
         )
         return 1
 
+    # 清库前确认（round-9 P2）：非 loopback 库即使给出了 SEED_DEMO_ALLOW_REMOTE=true，
+    # 也要再确认一次（非交互环境可用 SEED_DEMO_YES=true 跳过）。
+    if not is_loopback(host) and not confirm_wipe(host, database, resolved_schema):
+        print(
+            "Refusing to wipe a remote database without confirmation "
+            "(set SEED_DEMO_YES=true for non-interactive runs).",
+            file=sys.stderr,
+        )
+        return 1
+
     # Wipe the demo-scoped business tables (not sys_user etc.), children
     # before parents so the foreign keys hold (marker_linkage and
     # marker_item_link reference marker, icon_type_link references icon). One
-    # simple-query call: PostgreSQL runs them in order.
+    # simple-query call: PostgreSQL runs them in order. 整段 DELETE 与后续插入
+    # （autocommit 已在连接后设为 False：DELETE 与后续插入同事务，失败整体回滚。）
     cur.execute(
         "DELETE FROM marker_punctuate; "
         "DELETE FROM marker_linkage; "
@@ -303,6 +361,8 @@ def main() -> int:
     )
     area_count, type_count, item_count, marker_count = cur.fetchone()
 
+    # 整个脚本在一个事务里：成功才提交，任何异常回滚（conn.close 前必须 commit）。
+    conn.commit()
     conn.close()
     print(
         f"Demo data seeded: {area_count} areas, {type_count} item types, "

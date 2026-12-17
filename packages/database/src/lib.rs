@@ -94,14 +94,76 @@ pub async fn init_db_conn() -> anyhow::Result<Arc<DatabaseConnectionMap>> {
 /// anything else falls back to the default with a warning so a hostile
 /// env value can never smuggle SQL through the connection `search_path`.
 pub fn default_schema() -> String {
-    match std::env::var("DB_SCHEMA") {
+    let schema = match std::env::var("DB_SCHEMA") {
         Ok(s) if is_valid_schema_name(&s) => s,
         Ok(s) => {
             warn!("DB_SCHEMA '{s}' is not a valid SQL identifier, falling back to 'genshin_map'");
             "genshin_map".into()
         },
         Err(_) => "genshin_map".into(),
+    };
+    assert_safe_test_schema(&schema);
+    schema
+}
+
+/// 测试库门禁（round-9 P2，round-10 N-07 收口）：`*_db` 测试会
+/// `DROP TABLE … CASCADE` 再重建表，而它们只认 `GCS_TEST_DB` 这个开关（任意值
+/// 都算开）——于是 `DB_SCHEMA=public`、或把库指向共享 schema 时，测试会直接删
+/// 真实表。这里在解析 schema 的统一入口加三道保护，仅在 `GCS_TEST_DB` 已设置
+///（即测试进程）时生效：
+///
+/// - 拒绝 `public`（PG 默认 schema，几乎不可能是专用测试库）；
+/// - **要求 schema 前缀是 `gcs_test` 或 `migchain`**（round-10 N-07）：只挡
+///   `public` 是不够的——`DB_SCHEMA` 缺省回退 `genshin_map`，而那是线上共享
+///   schema 的名字，本地回环库上跑测试会照删不误。前缀约定把「测试库」变成
+///   一个显式声明，而不是靠运气；
+/// - 拒绝非回环 `DB_HOST`，除非显式设置 `GCS_TEST_ALLOW_REMOTE=true`。
+///
+/// 正常生产进程不会设置 `GCS_TEST_DB`，因此不受影响。
+fn assert_safe_test_schema(schema: &str) {
+    if std::env::var("GCS_TEST_DB").is_err() {
+        return;
     }
+    let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let allow_remote = std::env::var("GCS_TEST_ALLOW_REMOTE")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if let Err(message) = check_test_database_target(schema, &host, allow_remote) {
+        panic!("{message}");
+    }
+}
+
+/// [`assert_safe_test_schema`] 的纯判定部分（可单测）：返回 `Err(文案)` 表示
+/// 目标库不安全。三条规则见 [`assert_safe_test_schema`] 的文档。
+fn check_test_database_target(schema: &str, host: &str, allow_remote: bool) -> Result<(), String> {
+    if schema == "public" {
+        return Err(
+            "refusing to run DB tests against the `public` schema: tests DROP and recreate tables; set DB_SCHEMA to a dedicated test schema".into(),
+        );
+    }
+    // 前缀白名单：CI 与本地约定好的专用 schema 前缀。`migchain` 给迁移链测试
+    // 用（它需要建一个临时 schema 跑 up/down），`gcs_test` 给其余 `*_db` 测试。
+    if !(schema.starts_with("gcs_test") || schema.starts_with("migchain")) {
+        return Err(format!(
+            "refusing to run DB tests against schema {schema:?}: the schema name must start with `gcs_test` or `migchain` so a mis-set DB_SCHEMA cannot DROP a real schema"
+        ));
+    }
+    if !(is_loopback_host(host) || allow_remote) {
+        return Err(format!(
+            "refusing to run DB tests against non-loopback DB_HOST {host:?}: tests DROP and recreate tables (set GCS_TEST_ALLOW_REMOTE=true to override)"
+        ));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn is_valid_schema_name(name: &str) -> bool {
@@ -465,6 +527,24 @@ async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// round-10 N-07 / N-24：测试库门禁的三条规则。
+    #[test]
+    fn test_database_guard_rejects_public_shared_and_remote_targets() {
+        assert!(check_test_database_target("gcs_test_local", "127.0.0.1", false).is_ok());
+        assert!(check_test_database_target("migchain_1_2", "localhost", false).is_ok());
+        assert!(check_test_database_target("gcs_test_ci", "10.1.2.3", true).is_ok());
+
+        assert!(check_test_database_target("public", "127.0.0.1", false).is_err());
+        assert!(
+            check_test_database_target("genshin_map", "127.0.0.1", false).is_err(),
+            "the production schema name must never pass the test guard"
+        );
+        assert!(
+            check_test_database_target("gcs_test_local", "10.1.2.3", false).is_err(),
+            "non-loopback hosts need an explicit opt-in"
+        );
+    }
 
     #[test]
     fn encode_url_component_encodes_reserved_and_keeps_unreserved() {

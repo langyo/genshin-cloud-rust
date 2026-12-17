@@ -199,12 +199,15 @@ The server reads process environment variables directly; `just dev`,
 | `SKIP_ACCESS_POLICY` | 否 / No | `false` | 开启后跳过 IP/UA 访问策略校验（开发期）。取值规则同 `REDIS_REQUIRED`。/ When on, skips the IP/User-Agent access-policy checks (dev only). Same value rule as `REDIS_REQUIRED`. |
 | `WS_UPGRADE_RATE_LIMIT_PER_MINUTE` | 否 / No | `120` | Socket.IO 升级请求的每 IP 速率上限（次/分钟；`0` / 非法值回退默认）。升级请求在 101 之前先限速再鉴权，失败以裸状态码拒绝、不占文件描述符。/ Per-IP rate limit on Socket.IO upgrade requests per minute (`0` / invalid values fall back to the default). Upgrades are rate-limited and authenticated before the 101; a rejected request never holds a file descriptor. |
 | `ARCHIVE_READ_RATE_LIMIT_PER_MINUTE` | 否 / No | `600` | 档案类（`*_doc`）端点的每 IP 读速率上限（次/分钟，进程内固定窗口；`0` / 非法值回退默认）。多实例部署时每个实例各有一份额度。/ Per-IP read limit for the `*_doc` archive endpoints (in-process fixed window; `0` / invalid values fall back to the default). Each replica keeps its own budget. |
+| `WRITE_RATE_LIMIT_PER_MINUTE` | 否 / No | `600` | 写域（marker / marker_link / item / item_type / area / icon / icon_type / tag / tag_type）的每 IP 速率上限（次/分钟，进程内固定窗口；`0` / 非法值回退默认）。每次写都会把整份快照写进 `history` 并失效档案缓存，限流用于挡住脚本化紧循环。/ Per-IP rate limit for the content-editing writes (in-process fixed window; `0` / invalid values fall back to the default). Each write snapshots into `history` and invalidates the archive caches. |
+| `CACHE_CLEAR_RATE_LIMIT_PER_MINUTE` | 否 / No | `30` | `/api/cache/*` 与 `/api/app/trigger/update` 的每 IP 速率上限（次/分钟，进程内固定窗口；`0` / 非法值回退默认）。这些端点会让全部档案缓存打冷并触发全表重算，限流用于挡住脚本化紧循环。/ Per-IP rate limit for the cache-refresh endpoints (`0` / invalid values fall back to the default). These endpoints cold-flush every archive cache and force full-table recomputation. |
 | `TRUST_PROXY_HEADERS` | 否 / No | 未设置 / unset | 开启后信任反代的 `X-Real-IP` / `X-Forwarded-For`（nginx 反代后必须，否则访问策略与审计日志拿到反代地址）；取值非法时忽略并试下一个头，都不可用则回退连接地址。仅 `1` / `true` / `yes` / `on`（大小写不敏感）开启，其余值（含 `false` / `0` / 空串）一律不信任。/ When on, trust `X-Real-IP` / `X-Forwarded-For` from the reverse proxy (required behind nginx; otherwise access policy and audit logs see the proxy address); a malformed value is ignored and the next header is tried, falling back to the connection address. Only `1` / `true` / `yes` / `on` (case-insensitive) turn it on; every other value (including `false` / `0` / empty) keeps it off. |
 | `INIT_ADMIN_USERNAME` / `INIT_ADMIN_PASSWORD` | 否 / No | `admin` / `admin123` | 仅 `cargo run --bin init_db` 首次播种开发者管理员时使用。/ Only used by `cargo run --bin init_db` when seeding the dev admin account. |
 | `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | 仅本地 / CI / `just dev` + e2e only | 空 / empty | `/oauth/token` 要求 OAuth **客户端**凭据（对照 `oauth_client_details` 表校验，Java Spring OAuth2 契约）。这两个值由 `scripts/init_db.py`（`just dev`）与 `scripts/seed_oauth_client.py` 用来播种匹配的客户端行，并由 `tests/python`、`scripts/e2e` 作为 Basic 头发送；服务端本身不读取它们，只看数据库行。须与前端 `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致；全新库没有客户端行时登录一律 401。/ OAuth **client** credentials for `/oauth/token` (verified against `oauth_client_details`, Java Spring OAuth2 contract). Consumed by the seeding scripts and the test harnesses — never by the server, which only reads the database row. Must match the frontend's `VITE_API_AUTH_*`; on a fresh database without a client row every login answers 401 (see `deploy/README.md`). |
 | `E2E_VUE_FRONTEND` | 仅 `just dev` / `just dev` only | 无 / none | 本地 map_register_v3 前端项目绝对路径。/ Absolute path to the local map_register_v3 frontend project. |
 | `E2E_USERNAME` / `E2E_PASSWORD` | 否 / No | 空 / empty | e2e 已鉴权断言使用的真实账号；未设置时对应测试**显式跳过**。/ A real backend account for authenticated e2e assertions; without it those tests SKIP explicitly. |
-| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 未设置时真库集成测试跳过；**设置后连不上 Postgres 直接失败**（fail-closed，不再静默算通过）。/ DB-backed integration tests skip when unset; **once set, Postgres connection failures panic** (fail-closed, never silently counted as passed). |
+| `GCS_TEST_DB` | 否（仅测试）/ No (tests only) | 未设置 / unset | 未设置时真库集成测试跳过；**设置后连不上 Postgres 直接失败**（fail-closed，不再静默算通过）。开启时还启用**测试库门禁**：`DB_SCHEMA` 必须以 `gcs_test` / `migchain` 开头（防误删线上 `genshin_map` / `public` 表），且 `DB_HOST` 必须是回环地址（非回环需显式 `GCS_TEST_ALLOW_REMOTE=true`）。/ DB-backed integration tests skip when unset; **once set, Postgres connection failures panic** (fail-closed). When set, a test-schema guard also requires `DB_SCHEMA` to start with `gcs_test` or `migchain` and `DB_HOST` to be loopback (set `GCS_TEST_ALLOW_REMOTE=true` to override). |
+| `GCS_TEST_ALLOW_REMOTE` | 否（仅测试）/ No (tests only) | 未设置 / unset | 仅 `GCS_TEST_DB` 开启时生效：设为 `true` 才允许 `DB_HOST` 指向非回环地址（默认拒绝，防误连共享库）。/ Only honoured when `GCS_TEST_DB` is set: `true` lets DB tests target a non-loopback host (off by default). |
 | `GCS_TEST_REDIS` | 否（仅测试）/ No (tests only) | 未设置 / unset | 设置后 Redis 缺失、不可达或 `PING` 失败直接失败（fail-closed）；未设置时降级并打印提示。/ When set, a missing/unreachable Redis or failed `PING` panics (fail-closed); when unset the test degrades with a notice. |
 
 ### 真库集成测试 / Real-DB Integration Tests
@@ -214,10 +217,11 @@ The server reads process environment variables directly; `just dev`,
   job 不提供 MinIO，不跑 `res_db`。
 - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式设置
   `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，在同一个库里按字母序一次调用
-  运行十一个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
+  运行十二个测试二进制：`user_db`、`api_db`、`redis_cache_db`、
   `write_integrity_db`、`write_validation`、`oauth_client_db`、
   `system_contract_db`、`tag_domain`、`score_parity_test`、
-  `marker_create_validation`、`login_policy_db`。
+  `marker_create_validation`、`login_policy_db`、`migration_chain_test`。
+  其 `DB_SCHEMA` 显式设为 `gcs_test_ci`（满足测试库门禁的前缀约定）。
 - **在同一个 schema 里重复运行前**先重建 schema 并清空独占的 Redis：套件会留下
   行、序列状态和带 epoch 的结果缓存，第二轮可能假失败（CI 每次都是全新库）。
 - **本地并行跑多个工作区时**：每个 runner 必须使用**独占的 `DB_SCHEMA`**
@@ -233,11 +237,16 @@ The server reads process environment variables directly; `just dev`,
   missing); run it locally against `tests/docker/docker-compose.e2e.yml`. The
   CI `DB integration` job provisions no MinIO and excludes `res_db`.
 - The CI `DB integration` job sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and runs eleven test
-  binaries in one invocation, alphabetically, against the same database:
-  `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
+  explicit `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` and `DB_SCHEMA=gcs_test_ci`
+  and runs twelve test binaries in one invocation, alphabetically, against the
+  same database: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`,
   `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`,
-  `score_parity_test`, `marker_create_validation`, and `login_policy_db`.
+  `score_parity_test`, `marker_create_validation`, `login_policy_db`, and
+  `migration_chain_test`.
+- **Test-schema guard**: with `GCS_TEST_DB` set, `DB_SCHEMA` must start with
+  `gcs_test` or `migchain` (the suites drop and recreate tables), and `DB_HOST`
+  must be loopback unless `GCS_TEST_ALLOW_REMOTE=true` is set. Locally use e.g.
+  `DB_SCHEMA=gcs_test_local`; never point DB tests at `genshin_map` or `public`.
 - **Before re-running in the same schema**, recreate the schema and flush the
   exclusive Redis: the suites leave rows, sequence state and epoch-keyed result
   caches behind, and a second round can fail spuriously (CI starts from a fresh

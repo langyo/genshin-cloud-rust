@@ -112,7 +112,8 @@ test-e2e:
 #   just bench -- --sample-size 10 --measurement-time 2    # quick mode
 # Pure CPU benches always run; the DB group self-skips like the *_db tests.
 # To enable it, start the e2e Postgres (tests/docker) and run with
-#   GCS_TEST_DB=1 just bench
+#   GCS_TEST_DB=1 DB_SCHEMA=gcs_test_local just bench
+# (a test-looking DB_SCHEMA is required: the test-schema guard asserts on it).
 bench *ARGS:
     cargo bench --workspace {{ARGS}}
 

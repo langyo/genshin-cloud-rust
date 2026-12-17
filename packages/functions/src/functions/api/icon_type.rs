@@ -102,6 +102,18 @@ pub async fn do_update(
         return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
     }
 
+    // 父级必须存在（round-10 复检 N-02）：`creates_parent_cycle` 对不存在的
+    // 父级返回 false，不先挡就会把分类挂到悬空 parent 上。
+    if let Some(new_parent_id) = payload.base.parent_id
+        && new_parent_id > 0
+        && icon_type_model::Entity::find_safety_by_id(new_parent_id)
+            .one(pg)
+            .await?
+            .is_none()
+    {
+        return Err(DomainError::Business("父级类型不存在".into()).into());
+    }
+
     // 父子环防护：Java 只挡自指，这里额外挡「挂到自己的后代下」。
     if let Some(new_parent_id) = payload.base.parent_id
         && super::creates_parent_cycle(
@@ -224,7 +236,7 @@ pub async fn do_list(
             is_final: it.is_final,
         });
     }
-    let users = super::sys_user_map(db, &user_ids).await?;
+    let users = super::sys_user_map(db, &user_ids, _auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(IconTypeListResponse {
         total,
         size: win.size,
@@ -320,6 +332,16 @@ pub async fn do_add(
     // 时 `Objects.equals(null, null)` 成立，报自环错误——不会静默建出一个根分类。
     check_id_parent(None, payload.parent_id)?;
     let parent_id = payload.parent_id.unwrap_or(-1);
+    // 父级必须存在（round-10 复检 N-02）：库层无外键，查不到就放行会写出
+    // 父级悬空的孤儿分类，读路径按 parent 组装树时整枝丢失。
+    if parent_id > 0
+        && icon_type_model::Entity::find_safety_by_id(parent_id)
+            .one(pg)
+            .await?
+            .is_none()
+    {
+        return Err(DomainError::Business("父级类型不存在".into()).into());
+    }
     let active = icon_type_model::ActiveModel {
         version: Set(1),
         id: NotSet,

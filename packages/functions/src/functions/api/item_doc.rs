@@ -74,6 +74,7 @@ fn entry_flag(key: &str) -> i32 {
 /// Compute (and cache) the full item page set.
 async fn item_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
     get_result_cached(db, "item:result".into(), async {
+        let map_db = db;
         let db = &db.pg_conn;
         // Query all non-deleted items (once per TTL window)
         let items = item_model::Entity::find_safety().all(db).await?;
@@ -108,7 +109,7 @@ async fn item_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
         let mut entries = Vec::with_capacity(groups.len());
         for (flag, group_items) in &groups {
             let key = format!("item:{flag}");
-            let page = get_or_compute(key.clone(), async {
+            let page = get_or_compute(map_db, key.clone(), async {
                 let vos: Vec<_> = group_items
                     .iter()
                     .map(|m| {
@@ -203,7 +204,7 @@ impl AreaFlagMaps {
     }
 }
 
-pub(crate) async fn area_flag_maps(db: &sea_orm::DatabaseConnection) -> Result<AreaFlagMaps> {
+pub(crate) async fn area_flag_maps<C: sea_orm::ConnectionTrait>(db: &C) -> Result<AreaFlagMaps> {
     use _database::models::area::area as area_model;
     let rows: Vec<(i64, i64, i32, bool)> = area_model::Entity::find_safety()
         .select_only()

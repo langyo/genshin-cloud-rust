@@ -34,6 +34,13 @@ just ci            # fmt-check + clippy + check + test（CI 等價）
 just fmt           # cargo fmt + Markdown 格式化
 ```
 
+`just fmt` / `just ci` 裡的 Markdown 與 Cargo.toml 排版來自 celestia-devtools 的
+共享 recipe（`just fetch` 暫存到 gitignored 的 `.just/`）。**未暫存時**這兩個
+recipe 不存在，`just fmt-check` 會報 `justfile does not contain recipe
+`fmt-markdown``——此時用 `cargo fmt --all -- --check` 與 `cargo fmt --all`
+代替，它們就是 CI 真正強制的部分；乾淨複製上 `fmt-check` 不可用是已知限制
+（不阻塞，CI 的 hygiene job 會先 `celestia-devtools init` 再檢查）。
+
 ## `.env` 檔案
 
 在倉庫根目錄建立 `.env`（供 `just dev`、`scripts/*.py` 與 `docker compose`
@@ -122,8 +129,14 @@ schema 裏的表）**和獨佔的 Redis 實例**（BinaryMD5 結果快取在硬�
 1 號庫，見 `packages/database/src/lib.rs`，鍵形如 `binmd5:result:{epoch}:…`）。
 Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`。
 
-CI 的 `DB integration` job 在同一個庫裏按字母序一次呼叫執行十一個真庫二進位目標
-（`api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
+**測試庫門禁**：設定 `GCS_TEST_DB` 後，`DB_SCHEMA` 必須以 `gcs_test` 或
+`migchain` 開頭（測試會刪並重建所設定 schema 裏的表，缺省會回退 `genshin_map`
+——那正是線上共享 schema 的名字），且 `DB_HOST` 必須是回環位址（非回環需顯式
+`GCS_TEST_ALLOW_REMOTE=true`）。本地請顯式設 `DB_SCHEMA=gcs_test_local`。
+
+CI 的 `DB integration` job 在同一個庫裏（`DB_SCHEMA=gcs_test_ci`）按字母序一次
+呼叫執行十二個真庫二進位目標（`api_db`、`login_policy_db`、
+`marker_create_validation`、`migration_chain_test`、`oauth_client_db`、
 `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
 `user_db`、`write_integrity_db`、`write_validation`）。在這個順序下要守住兩條規則：用自增
 id 播種、且前序套件用過顯式 id 時，自己把序列對齊到 `max(id) + 1`（`write_validation`
@@ -145,7 +158,8 @@ schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、顯式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   執行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
   `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
-  `score_parity_test`、`marker_create_validation`、`login_policy_db` 十一個二進位目標，
+  `score_parity_test`、`marker_create_validation`、`login_policy_db`、
+  `migration_chain_test` 十二個二進位目標，
   不含 `res_db`）、  `Python e2e` 回歸與 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 觸發策略起僅手動
   `workflow_dispatch` 執行，按 PR 號以 `celestia-devtools` 校驗提交主題。
@@ -155,7 +169,8 @@ schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結
 - **`hygiene.yml`**：`actionlint`（workflow 語法）、`shellcheck`（shell 腳本）
   與 `justfile drift`（共享配方漂移檢測）。
 - **`coverage.yml`**：`cargo-llvm-cov` 覆蓋率報告（僅供參考，不做閾值門禁）。
-- **`bench.yml`**：Criterion 基準測試（配 Postgres 與 `GCS_TEST_DB=1`，資訊性）。
+- **`bench.yml`**：Criterion 基準測試（配 Postgres、`GCS_TEST_DB=1` 與
+  `DB_SCHEMA=gcs_test_bench`，資訊性；缺 `DB_SCHEMA` 會觸發測試庫門禁斷言）。
 - **`ci-cache.yml`**：`CI Cache Policy` 檢查（`master` push 或手動觸發）。
 - **`docker.yml`**：`Build image`（PR 上驗證構建；官方倉 `kongying-tavern`
   的 `master` push 與 `v*` tag 構建並推送 GHCR 生產映像檔）。

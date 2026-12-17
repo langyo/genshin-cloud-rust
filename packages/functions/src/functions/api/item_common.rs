@@ -180,10 +180,26 @@ pub async fn do_add(
         return Ok(CommonResponse::new(Ok(false)));
     }
 
+    // 已存在的「公共物品」标记不再重复插入（round-10 N-16）：批量 INSERT 是
+    // 单语句原子的——只要其中一行撞 `uq_item_area_public_live(item_id)`，同批
+    // 其余新物品也会被回滚，而旧实现直接回 `Ok(true)`，等于把「部分新标公共」
+    // 静默丢掉。这里先过滤掉已有活行，再逐行插入；个别并发撞 23505 视为
+    // 「已存在」跳过，其余行照常落库。
+    let wanted: Vec<i64> = first_by_name.into_values().collect();
+    let existing: std::collections::HashSet<i64> = iap_model::Entity::find_safety()
+        .filter(iap_model::Column::ItemId.is_in(wanted.clone()))
+        .all(pg)
+        .await?
+        .into_iter()
+        .map(|row| row.item_id)
+        .collect();
     let now = Utc::now().naive_utc();
-    let mut models = Vec::with_capacity(first_by_name.len());
-    for item_id in first_by_name.into_values() {
-        models.push(iap_model::ActiveModel {
+    let mut inserted_any = false;
+    for item_id in wanted {
+        if existing.contains(&item_id) {
+            continue;
+        }
+        let model = iap_model::ActiveModel {
             version: Set(1),
             id: sea_orm::ActiveValue::NotSet,
             // 审计字段：新增时 create/update 两组全部设置
@@ -193,10 +209,17 @@ pub async fn do_add(
             updater_id: Set(Some(auth.info.id)),
             del_flag: Set(false),
             item_id: Set(item_id),
-        });
+        };
+        match iap_model::Entity::insert(model).exec(pg).await {
+            Ok(_) => inserted_any = true,
+            // 并发窗口里被别人先插了：该行按「已存在」跳过，不影响其余行。
+            Err(error) if super::is_unique_violation(&error) => {},
+            Err(error) => return Err(error.into()),
+        }
     }
-    iap_model::Entity::insert_many(models).exec(pg).await?;
-    super::binary_doc::invalidate_item_doc_cache(db).await;
+    if inserted_any {
+        super::binary_doc::invalidate_item_doc_cache(db).await;
+    }
     Ok(CommonResponse::new(Ok(true)))
 }
 

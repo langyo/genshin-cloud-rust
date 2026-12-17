@@ -60,9 +60,10 @@ jobs:
         run: cargo test --workspace --tests --no-fail-fast
 
   # DB-backed integration tests. Provisions Postgres + Redis services and runs
-  # the eleven binaries listed below (user_db, api_db, redis_cache_db,
+  # the twelve binaries listed below (user_db, api_db, redis_cache_db,
   # write_integrity_db, write_validation, oauth_client_db, system_contract_db,
-  # tag_domain, score_parity_test, marker_create_validation, login_policy_db)
+  # tag_domain, score_parity_test, marker_create_validation, login_policy_db,
+  # migration_chain_test)
   # with GCS_TEST_DB=1
   # and GCS_TEST_REDIS=1 (both fail closed:
   # Postgres or Redis connection failures panic instead of silently skipping).
@@ -108,6 +109,10 @@ jobs:
     env:
       GCS_TEST_DB: "1"
       GCS_TEST_REDIS: "1"
+      # 专用测试 schema（round-10 N-07）：`*_db` 测试会 DROP/CREATE 表，而默认
+      # 回退的 `genshin_map` 正是线上共享 schema 的名字。门禁要求 schema 以
+      # `gcs_test` / `migchain` 开头，这里显式声明，避免「CI 配错库名就删真实表」。
+      DB_SCHEMA: gcs_test_ci
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
@@ -245,6 +250,10 @@ jobs:
         run: python scripts/seed_oauth_client.py
 
       - name: Seed demo data
+        # 非交互环境跳过「清库确认」：CI 的库是一次性容器，DB_HOST 是回环地址，
+        # 脚本的 loopback 守卫已经保证了它不会指向外部库。
+        env:
+          SEED_DEMO_YES: "true"
         run: python scripts/seed_demo.py
 
       - name: Start server
@@ -283,8 +292,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Trufflehog Secrets Scan
+      # 两道扫描（round-9 P2）：`--only-verified` 只报「已被外部服务验证为活」
+      # 的凭据，PEM 私钥、内网地址、未验证的 token 一律不报——而 AGENTS.md §8
+      # 要求的是「任何真实凭据都不得入库」。这里保留 verified 作为活凭据门禁，
+      # 再补一遍全树 `filesystem` 扫描（含 unknown 结果）覆盖非可验证形态。
+      - name: Trufflehog Secrets Scan (verified)
         uses: trufflesecurity/trufflehog@c85580b712841eda4c53bc28fc6ace6100e8c16c # v3.99.4
         with:
           path: .
           extra_args: --only-verified
+
+      - name: Trufflehog Secrets Scan (whole tree, unverified included)
+        run: |
+          docker run --rm -v "$PWD:/p" trufflesecurity/trufflehog:3.99.4 \
+            filesystem /p --results=verified,unknown --no-update || status=$?
+          # 只有「发现结果」才算失败（退出码 183）；其余非零码视为环境性问题。
+          if [ "${status:-0}" = "183" ]; then exit 1; fi
+          exit 0

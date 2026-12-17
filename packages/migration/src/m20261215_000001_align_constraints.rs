@@ -111,6 +111,41 @@ pub const EXPECTED_UNIQUE_INDEXES: &[(&str, &str, &str)] = &[
         "sys_user_archive",
         r#"("user_id", "slot_index") WHERE "del_flag" = false"#,
     ),
+    // 业务键唯一索引由 m20261216_000002 创建，列在这里让 `init_db --check`
+    // 也把它们当作期望状态校验（round-9 P2）。
+    (
+        "uq_tag_tag_live",
+        "tag",
+        r#"("tag") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_item_type_link_live",
+        "item_type_link",
+        r#"("item_id", "type_id") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_item_area_public_live",
+        "item_area_public",
+        r#"("item_id") WHERE "del_flag" = false"#,
+    ),
+    (
+        "uq_tag_type_link_live",
+        "tag_type_link",
+        r#"("tag_name", "type_id") WHERE "del_flag" = false"#,
+    ),
+];
+
+/// 由 `m20261216_000002_business_key_uniques` **独占创建**的唯一索引名。
+///
+/// 这些业务键在存量库里可能存在重复行，000002 会在建索引前先做幂等去重；若
+/// 让本迁移也去建（`EXPECTED_UNIQUE_INDEXES` 是「期望存在的全集」，包含它们），
+/// 迁移顺序 000001 → 000002 会让唯一冲突先在 000001 炸掉，000002 的去重
+/// 永远轮不到（round-10 复检 N-08）。本迁移因此只建自己那 6 条。
+pub const DEFERRED_UNIQUE_INDEXES: &[&str] = &[
+    "uq_tag_tag_live",
+    "uq_item_type_link_live",
+    "uq_item_area_public_live",
+    "uq_tag_type_link_live",
 ];
 
 fn create_unique_index_sql(schema: &str, name: &str, table: &str, definition: &str) -> String {
@@ -132,6 +167,11 @@ impl MigrationTrait for Migration {
             .await?;
         }
         for (name, table, definition) in EXPECTED_UNIQUE_INDEXES {
+            // 业务键索引交给 000002：它先幂等去重再建，顺序不能颠倒
+            // （见 DEFERRED_UNIQUE_INDEXES 的说明）。
+            if DEFERRED_UNIQUE_INDEXES.contains(name) {
+                continue;
+            }
             conn.execute_unprepared(&create_unique_index_sql(&schema, name, table, definition))
                 .await?;
         }
@@ -142,6 +182,11 @@ impl MigrationTrait for Migration {
         let conn = manager.get_connection();
         let schema = _database::default_schema();
         for (name, _, _) in EXPECTED_UNIQUE_INDEXES {
+            // 业务键索引由 000002 建、也由 000002 的 down 删；这里跳过以保持
+            // 「谁建谁删」对称（000002 的 down 会先于本迁移执行）。
+            if DEFERRED_UNIQUE_INDEXES.contains(name) {
+                continue;
+            }
             conn.execute_unprepared(&format!(r#"DROP INDEX IF EXISTS "{schema}"."{name}""#))
                 .await?;
         }
@@ -153,7 +198,33 @@ impl MigrationTrait for Migration {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPECTED_UNIQUE_INDEXES, INFERRED_FOREIGN_KEYS, create_unique_index_sql};
+    use super::{
+        DEFERRED_UNIQUE_INDEXES, EXPECTED_UNIQUE_INDEXES, INFERRED_FOREIGN_KEYS,
+        create_unique_index_sql,
+    };
+
+    /// round-10 复检 N-08：本迁移不能抢建 000002 的业务键索引，否则存量脏库
+    /// 的迁移链会在 000001 就因唯一冲突失败，000002 的去重根本轮不到执行。
+    #[test]
+    fn business_key_indexes_are_left_to_the_dedupe_migration() {
+        let all: Vec<&str> = EXPECTED_UNIQUE_INDEXES.iter().map(|(n, _, _)| *n).collect();
+        for deferred in DEFERRED_UNIQUE_INDEXES {
+            assert!(
+                all.contains(deferred),
+                "{deferred} must stay in EXPECTED_UNIQUE_INDEXES (init_db --check relies on it)"
+            );
+        }
+        // 本迁移自己建的 6 条与延后的 4 条必须不重叠。
+        let built_here = all
+            .iter()
+            .filter(|name| !DEFERRED_UNIQUE_INDEXES.contains(name))
+            .count();
+        assert_eq!(
+            built_here, 6,
+            "align_constraints builds its own six indexes"
+        );
+        assert_eq!(DEFERRED_UNIQUE_INDEXES.len(), 4);
+    }
 
     #[test]
     fn unique_index_sql_places_predicate_after_column_list() {
@@ -165,7 +236,8 @@ mod tests {
             // Parenthesized column list must close before WHERE.
             assert!(sql.contains(") WHERE "), "bad predicate placement: {sql}");
         }
-        assert_eq!(EXPECTED_UNIQUE_INDEXES.len(), 6);
+        // 6 条来自 m20261215_000001，4 条业务键来自 m20261216_000002。
+        assert_eq!(EXPECTED_UNIQUE_INDEXES.len(), 10);
         assert_eq!(INFERRED_FOREIGN_KEYS.len(), 62);
     }
 }

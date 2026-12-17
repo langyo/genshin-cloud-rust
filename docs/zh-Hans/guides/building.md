@@ -34,6 +34,14 @@ just ci            # fmt-check + clippy + check + test（CI 等价）
 just fmt           # cargo fmt + Markdown 格式化
 ```
 
+`just fmt` / `just ci` 里的 Markdown 与 Cargo.toml 排版来自 celestia-devtools 的
+共享 recipe（`just fetch` 暂存到 gitignored 的 `.just/`）。**未暂存时**这两个
+recipe 不存在，`just fmt-check` 会报 `justfile does not contain recipe
+\`fmt-markdown\``——此时用 `cargo fmt --all -- --check` 与 `cargo fmt --all`
+代替，它们就是 CI 真正强制的部分；本仓库的 `fmt-check` 在未暂存 `.just/` 的
+干净克隆上不可用是已知限制（不阻塞，CI 的 hygiene job 会先 `celestia-devtools
+init` 再检查）。
+
 ## `.env` 文件
 
 在仓库根目录创建 `.env`（供 `just dev`、`scripts/*.py` 与 `docker compose`
@@ -122,8 +130,14 @@ schema 里的表）**和独占的 Redis 实例**（BinaryMD5 结果缓存在硬�
 1 号库，见 `packages/database/src/lib.rs`，键形如 `binmd5:result:{epoch}:…`）。
 Windows 上请保持 `DB_HOST` / `REDIS_HOST` 为 `127.0.0.1` 而非 `localhost`。
 
-CI 的 `DB integration` job 在同一个库里按字母序一次调用运行十一个真库二进制
-（`api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
+**测试库门禁**：设置 `GCS_TEST_DB` 后，`DB_SCHEMA` 必须以 `gcs_test` 或
+`migchain` 开头（测试会取消并重建所配置 schema 里的表，缺省会回退 `genshin_map`
+——那正是线上共享 schema 的名字），且 `DB_HOST` 必须是回环地址（非回环需显式
+`GCS_TEST_ALLOW_REMOTE=true`）。本地请显式设 `DB_SCHEMA=gcs_test_local`。
+
+CI 的 `DB integration` job 在同一个库里（`DB_SCHEMA=gcs_test_ci`）按字母序一次
+调用运行十二个真库二进制（`api_db`、`login_policy_db`、
+`marker_create_validation`、`migration_chain_test`、`oauth_client_db`、
 `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
 `user_db`、`write_integrity_db`、`write_validation`）。在这个顺序下要守住两条规则：用自增
 id 播种、且前序套件用过显式 id 时，自己把序列对齐到 `max(id) + 1`（`write_validation`
@@ -145,8 +159,8 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
   `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、显式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
   运行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
   `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
-  `score_parity_test`、`marker_create_validation`、`login_policy_db` 十一个二进制，不含
-  `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
+  `score_parity_test`、`marker_create_validation`、`login_policy_db`、
+  `migration_chain_test` 十二个二进制，不含 `res_db`）、  `Python e2e` 回归与 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 触发策略起仅手动
   `workflow_dispatch` 运行，按 PR 号以 `celestia-devtools` 校验提交主题。
 - **`pr-title-check.yml`**：自 2026-11-06 触发策略起仅手动
@@ -155,7 +169,8 @@ id 播种这两张表且不推进序列）；不要依赖别的二进制恰好�
 - **`hygiene.yml`**：`actionlint`（workflow 语法）、`shellcheck`（shell 脚本）
   与 `justfile drift`（共享配方漂移检测）。
 - **`coverage.yml`**：`cargo-llvm-cov` 覆盖率报告（仅供参考，不做阈值门禁）。
-- **`bench.yml`**：Criterion 基准测试（配 Postgres 与 `GCS_TEST_DB=1`，信息性）。
+- **`bench.yml`**：Criterion 基准测试（配 Postgres、`GCS_TEST_DB=1` 与
+  `DB_SCHEMA=gcs_test_bench`，信息性；缺 `DB_SCHEMA` 会触发测试库门禁断言）。
 - **`ci-cache.yml`**：`CI Cache Policy` 检查（`master` push 或手动触发）。
 - **`docker.yml`**：`Build image`（PR 上验证构建；官方仓 `kongying-tavern`
   的 `master` push 与 `v*` tag 构建并推送 GHCR 生产镜像）。

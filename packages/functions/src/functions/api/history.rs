@@ -82,6 +82,54 @@ fn history_content_visible(content: &str, allowed: &[i32]) -> bool {
     }
 }
 
+/// 一条历史行是否对调用者可见：内容里的 hiddenFlag 过滤（原有口径）+ 点位类
+/// 历史的生效可见性（round-9 P1-02）。
+///
+/// 历史表的 `type` 用 `HistoryOperationType`（1=Marker … 4=Item 等，
+/// 见 `packages/utils/src/models/history.rs`）。只有点位类历史的 `t_id` 指向
+/// marker 表，其余类型（物品/标签/图标/地区）继续沿用内容 flag 判定。
+fn history_row_visible(
+    it: &history_model::Model,
+    allowed: &[i32],
+    marker_visible: &std::collections::HashSet<i64>,
+) -> bool {
+    if !history_content_visible(&it.content, allowed) {
+        return false;
+    }
+    match it.history_type {
+        Some(ty) if is_marker_history_type(ty) => marker_visible.contains(&it.t_id),
+        _ => true,
+    }
+}
+
+/// 只取「可能被内容 flag 判为可见」的行做第二道判定：生效可见性要对候选点位
+/// 做一次全量计算（覆盖规则不可下推到 SQL），仅当存在这类行时才付出成本。
+fn has_potentially_visible_marker_rows(items: &[history_model::Model], allowed: &[i32]) -> bool {
+    items.iter().any(|it| {
+        matches!(it.history_type, Some(ty) if is_marker_history_type(ty))
+            && history_content_visible(&it.content, allowed)
+    })
+}
+
+/// 只在存在「点位类且内容 flag 可见」的候选行时才计算生效可见集合；否则返回
+/// 空集直接跳过整轮候选扫描（多数历史查询是物品/标签/图标类）。
+async fn marker_visible_for<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    rows: &[history_model::Model],
+    allowed: &[i32],
+) -> Result<std::collections::HashSet<i64>> {
+    if !has_potentially_visible_marker_rows(rows, allowed) {
+        return Ok(std::collections::HashSet::new());
+    }
+    super::marker::effectively_visible_marker_ids(db, allowed).await
+}
+
+/// 历史行的 `type` 是否为「点位」类：`HistoryOperationType::Position = 4`
+/// 的 `t_id` 指向 `marker` 表（1=Area / 2=Icon / 3=Item / 5=IconTag 都不是）。
+fn is_marker_history_type(ty: _utils::types::HistoryOperationType) -> bool {
+    ty == _utils::types::HistoryOperationType::Position
+}
+
 /// 可见性过滤在内存里做时「整集取出再分页」的行数上限（round-8 P3-03）。
 /// 结果集不超过它时 `total` 与页内容完全一致；超过则退回按未过滤偏移取页、
 /// `total` 保持 Java 口径。500 行 × content 均值 0.4KB（极值 10KB）约 0.2～5MB，
@@ -152,6 +200,12 @@ pub async fn do_get_list(
     // 可见性：历史快照按内容里的 hiddenFlag 过滤，禁止隐藏/测试服点位/物品的
     // 历史快照通过 history 端点泄漏给低权限角色（Java 无此过滤，Rust 加固）。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    // 点位类历史（type 4 = Position）还要过「生效可见性」：快照里的 hiddenFlag 是
+    // 点位**原始** flag，而 JSON 端点与 marker_doc 用的是被 item/area 覆盖
+    // 后的生效 flag。只按原始 flag 过滤会让「原始 0、生效 1/2」的点位经
+    // history 把标题/坐标/正文泄漏给低权角色（round-9 P1-02）。
+    // 具体集合在拿到候选行后再算（见 `marker_visible_for`）：没有点位类历史行
+    // 时不必做整轮生效可见性计算。
 
     // 分页（Java HistorySearchDto 继承 PageSearchDto：current=0、size=10）：
     // 未传分页参数即取第 1 页 10 条 —— 同时避免无参请求把 40 万行以上的
@@ -167,9 +221,10 @@ pub async fn do_get_list(
     let win = payload.page.resolve();
     let (items, total): (Vec<history_model::Model>, u64) = if matched <= HISTORY_SMALL_RESULT_CAP {
         let rows = query.clone().all(&db.pg_conn).await?;
+        let marker_visible = marker_visible_for(&db.pg_conn, &rows, &allowed).await?;
         let mut visible: Vec<history_model::Model> = rows
             .into_iter()
-            .filter(|it| history_content_visible(&it.content, &allowed))
+            .filter(|it| history_row_visible(it, &allowed, &marker_visible))
             .collect();
         let total = visible.len() as u64;
         let start = usize::try_from(win.offset).unwrap_or(usize::MAX);
@@ -186,7 +241,8 @@ pub async fn do_get_list(
             .offset(win.offset)
             .all(&db.pg_conn)
             .await?;
-        items.retain(|it| history_content_visible(&it.content, &allowed));
+        let marker_visible = marker_visible_for(&db.pg_conn, &items, &allowed).await?;
+        items.retain(|it| history_row_visible(it, &allowed, &marker_visible));
         (items, matched)
     };
     // Java HistoryController：对当前页记录各调一次 appendUser（creatorId、
@@ -212,7 +268,7 @@ pub async fn do_get_list(
         });
     }
 
-    let users = super::sys_user_map(&db.pg_conn, &user_ids).await?;
+    let users = super::sys_user_map(&db.pg_conn, &user_ids, auth.info.role_id).await?;
     Ok(CommonResponse::new(Ok(HistoryListResponse {
         total: total as i64,
         size: win.size,

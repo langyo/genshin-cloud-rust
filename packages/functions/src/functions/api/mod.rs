@@ -33,6 +33,18 @@ use sea_orm::prelude::*;
 use _database::models::system::sys_user as sys_user_model;
 use _utils::{errors::DomainError, jwt::AuthInfo};
 
+/// 是否为唯一约束冲突（PG 23505，或错误文本里带 `duplicate key value
+/// violates unique constraint`）。
+///
+/// 并发「先查后插」的落败方靠它转成业务语义（round-9 P2：业务键已加部分唯一
+/// 索引），而不是把 23505 当成通用内部错误回 `请求失败`。
+pub(super) fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
+    let text = error.to_string();
+    text.contains("23505")
+        || text.contains("duplicate key value violates unique constraint")
+        || text.contains("UNIQUE constraint failed")
+}
+
 /// 写路径的隐藏内容等级授权（与 marker / marker_link 域同口径）：调用者只能
 /// 创建、修改、删除自己可见等级（`allowed_hidden_flags(role)`）内的对象。
 pub(super) fn ensure_hidden_flag_allowed(auth: &AuthInfo, flag: i32) -> Result<()> {
@@ -154,6 +166,19 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
     }
 }
 
+/// 调用者能否看到他人的联系方式（`qq` / `phone` / `remark`）。
+///
+/// round-9 P2（C1-P2-01）：Visitor 与 MapUser 只能拿到 `username` /
+/// `nickname` / `logo`——这三个字段是前端展示作者名所需的全部。JSON 信封的
+/// `sys_user_map` 与二进制档案 `marker_doc/list_markers` 共用本判定，两处口径
+/// 不能各写一份（否则又会出现「一个端点裁了、另一个没裁」）。
+pub(crate) fn user_contacts_visible(role: _utils::types::SystemUserRole) -> bool {
+    !matches!(
+        role,
+        _utils::types::SystemUserRole::Visitor | _utils::types::SystemUserRole::MapUser
+    )
+}
+
 /// 按用户 id 批量查询，构建前端 `Record<string, SysUserSmallVo>` 契约的
 /// `users` map，用于 `CommonResponse.users`（Java `UserAppenderService.getUserMap`）。
 ///
@@ -163,9 +188,15 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
 ///
 /// 查询**不过滤软删**：Java `SysUserMapper.selectUserWithDelete` 取的就是
 /// 含软删用户的行 —— 记录的创建者/编辑者被删后，昵称仍要能被前端解析。
+///
+/// **字段按调用者角色裁剪**（round-9 P2）：`phone` / `qq` 是个人身份信息，
+/// 而访客（匿名 client_credentials）与普通用户通过任意读接口都能拿到点位/
+/// 物品的创建者列表。低权角色只回 `username` / `nickname` / `logo` 三个与
+/// 前端展示相关的字段，`qq` / `phone` / `remark` 仅对 MapManager 及以上返回。
 pub(crate) async fn sys_user_map(
     db: &sea_orm::DatabaseConnection,
     user_ids: &HashSet<i64>,
+    role: _utils::types::SystemUserRole,
 ) -> Result<serde_json::Value> {
     if user_ids.is_empty() {
         return Ok(serde_json::json!({}));
@@ -179,15 +210,22 @@ pub(crate) async fn sys_user_map(
             .all(db)
             .await?;
         for u in rows {
+            // 低权角色读不到联系方式（见函数文档）。
+            let contact_visible = user_contacts_visible(role);
+            let (qq, phone, remark) = if contact_visible {
+                (u.qq, u.phone, u.remark)
+            } else {
+                (None, None, None)
+            };
             users.insert(
                 u.id.to_string(),
                 serde_json::to_value(_utils::models::SysUserSmallVo {
                     username: Some(u.username),
                     nickname: u.nickname,
-                    qq: u.qq,
-                    phone: u.phone,
+                    qq,
+                    phone,
                     logo: u.logo,
-                    remark: u.remark,
+                    remark,
                 })?,
             );
         }
@@ -291,4 +329,22 @@ where
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::user_contacts_visible;
+    use _utils::types::SystemUserRole;
+
+    /// round-10 N-01：联系方式可见性只给 Manager 及以上；JSON 信封与二进制档案
+    /// 共用这一个判定。
+    #[test]
+    fn contacts_are_hidden_from_visitor_and_map_user() {
+        assert!(!user_contacts_visible(SystemUserRole::Visitor));
+        assert!(!user_contacts_visible(SystemUserRole::MapUser));
+        assert!(user_contacts_visible(SystemUserRole::MapPunctuate));
+        assert!(user_contacts_visible(SystemUserRole::MapBeta));
+        assert!(user_contacts_visible(SystemUserRole::MapManager));
+        assert!(user_contacts_visible(SystemUserRole::Admin));
+    }
 }
