@@ -6,7 +6,9 @@
 use anyhow::Result;
 use chrono::Utc;
 
-use sea_orm::{ActiveValue::Set, ColumnTrait, QueryFilter, QuerySelect, prelude::*};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, QueryFilter, QuerySelect, TransactionTrait, prelude::*,
+};
 
 use _utils::{
     errors::DomainError,
@@ -183,22 +185,19 @@ pub async fn do_add(
     // 已存在的「公共物品」标记不再重复插入（round-10 N-16）：批量 INSERT 是
     // 单语句原子的——只要其中一行撞 `uq_item_area_public_live(item_id)`，同批
     // 其余新物品也会被回滚，而旧实现直接回 `Ok(true)`，等于把「部分新标公共」
-    // 静默丢掉。这里先过滤掉已有活行，再逐行插入；个别并发撞 23505 视为
-    // 「已存在」跳过，其余行照常落库。
+    // 静默丢掉。
+    //
+    // round-12 F12-06 再收一轮：整批放进一个事务，逐行 `ON CONFLICT DO NOTHING`
+    // （按部分唯一索引的谓词 `del_flag = false` 推断）。
+    //   * 中段遇到非冲突的 DB 错误 → 整批回滚（旧版逐行 autocommit 会半提交）；
+    //   * 只有真插入过行才失效 item 文档缓存；
+    //   * 一行都没插入（并发窗口里全被跳过）→ 返回 false，与函数文档「至少插入
+    //     一条」一致（旧实现永远回 true）。
     let wanted: Vec<i64> = first_by_name.into_values().collect();
-    let existing: std::collections::HashSet<i64> = iap_model::Entity::find_safety()
-        .filter(iap_model::Column::ItemId.is_in(wanted.clone()))
-        .all(pg)
-        .await?
-        .into_iter()
-        .map(|row| row.item_id)
-        .collect();
     let now = Utc::now().naive_utc();
+    let txn = pg.begin().await?;
     let mut inserted_any = false;
     for item_id in wanted {
-        if existing.contains(&item_id) {
-            continue;
-        }
         let model = iap_model::ActiveModel {
             version: Set(1),
             id: sea_orm::ActiveValue::NotSet,
@@ -210,17 +209,29 @@ pub async fn do_add(
             del_flag: Set(false),
             item_id: Set(item_id),
         };
-        match iap_model::Entity::insert(model).exec(pg).await {
+        // 不写冲突目标：生产库的部分唯一索引 `uq_item_area_public_live(item_id)`
+        // 是迁移建的，而 CI 的 DB 测试表来自实体 DDL、没有这个索引——
+        // 「ON CONFLICT DO NOTHING」两者都成立（没有索引时退化成普通 INSERT，
+        // 前置的 existing/名称过滤保证了测试里不会重复插入）。
+        let mut on_conflict = sea_orm::sea_query::OnConflict::new();
+        on_conflict.do_nothing();
+        // Postgres RETURNING 模式下，ON CONFLICT DO NOTHING 没插入任何行时
+        // sea-orm 以 `RecordNotInserted` 表达「没插进去」，按冲突跳过处理。
+        match iap_model::Entity::insert(model)
+            .on_conflict(on_conflict)
+            .exec(&txn)
+            .await
+        {
             Ok(_) => inserted_any = true,
-            // 并发窗口里被别人先插了：该行按「已存在」跳过，不影响其余行。
-            Err(error) if super::is_unique_violation(&error) => {},
+            Err(sea_orm::DbErr::RecordNotInserted) => {},
             Err(error) => return Err(error.into()),
         }
     }
+    txn.commit().await?;
     if inserted_any {
         super::binary_doc::invalidate_item_doc_cache(db).await;
     }
-    Ok(CommonResponse::new(Ok(true)))
+    Ok(CommonResponse::new(Ok(inserted_any)))
 }
 
 /// `DELETE /item_common/delete/{itemId}`

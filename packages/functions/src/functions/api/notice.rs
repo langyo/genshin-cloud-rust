@@ -428,6 +428,11 @@ pub async fn do_add_notice(
     // null / 空列表都在插入前报「公告频道不能为空」。
     let channel = require_notice_channel(&payload.channel)?;
     let now = Utc::now().naive_utc();
+    // round-12 F12-04：有效期的顺序校验此前只在 update 里调用；add 同样要拦
+    // 「开始 > 结束」的公告（否则新增的公告永远不在有效窗口内）。
+    let valid_time_start = parse_valid_time("validTimeStart", payload.valid_time_start.as_ref())?;
+    let valid_time_end = parse_valid_time("validTimeEnd", payload.valid_time_end.as_ref())?;
+    ensure_valid_time_order(valid_time_start, valid_time_end)?;
     let active = notice_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -455,14 +460,8 @@ pub async fn do_add_notice(
             .sort_index
             .unwrap_or(0)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-        valid_time_start: Set(parse_valid_time(
-            "validTimeStart",
-            payload.valid_time_start.as_ref(),
-        )?),
-        valid_time_end: Set(parse_valid_time(
-            "validTimeEnd",
-            payload.valid_time_end.as_ref(),
-        )?),
+        valid_time_start: Set(valid_time_start),
+        valid_time_end: Set(valid_time_end),
     };
 
     let res = active.insert(&db.pg_conn).await?;

@@ -44,7 +44,7 @@ use _utils::{
     models::{
         HistoryListRequest, IconListRequest, IconTypeListRequest, ItemTypeListRequest, Pagination,
     },
-    types::{HiddenFlag, SystemUserRole},
+    types::{HiddenFlag, HistoryOperationType, SystemUserRole},
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -617,7 +617,9 @@ fn history_row(id: i64, hidden_flag: Option<i64>) -> history_model::Model {
         },
         md5: None,
         t_id: id,
-        history_type: None,
+        // round-12 F12-02：`history.type` 为 NULL 的存量行现在按点位类
+        // fail-closed 处理；这些夹具要表达的是「物品类历史」，显式给 Item。
+        history_type: Some(HistoryOperationType::Item),
         ipv4: None,
         edit_type: Default::default(),
     }

@@ -195,18 +195,39 @@ pub(super) async fn write_limit_layer(
     req: Request,
     next: Next,
 ) -> Response {
-    if is_read_only_write_domain_path(req.uri().path()) {
-        return next.run(req).await;
+    // round-12 F12-05：按 **axum 的路由模板**（`MatchedPath`，如
+    // `/api/tag/{tagName}`）而不是原始 URI 判定读写。否则 `PUT /api/tag/get`
+    // 这类「tag 名恰为 get」的写请求会命中 `ends_with("/get")` 被误当读请求
+    // 放行。模板里的占位符不会含字面 `get`；读路由的模板仍是
+    // `/api/marker/get/page` 这类固定段。取不到模板（未匹配/单测直调）时
+    // 按「写」处理（保守）。
+    let read_only = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|matched| is_read_only_write_domain_path(matched.as_str()));
+    if read_only {
+        // 写域里的读接口不再共享 `write` 桶（round-10 N-13），但也不能完全
+        // 无限流（round-11 R11-03）：给它们单独一个 `write_domain_read` 桶，
+        // 额度与 `*_doc` 读档共用同一个调参口（ARCHIVE_READ_RATE_LIMIT_PER_MINUTE）。
+        return ip_rate_limit_layer(
+            "write_domain_read",
+            doc_read_rate_limit(),
+            proxy_ip,
+            req,
+            next,
+        )
+        .await;
     }
     ip_rate_limit_layer("write", write_rate_limit(), proxy_ip, req, next).await
 }
 
-/// 写域子路由里的只读接口判定（round-10 N-05 / N-13）：这些域的全部读路由都
-/// 挂在 `/get/` 下（`/api/marker/get/page`、`/api/item/get/list` …），据此把读
-/// 请求排除在 `write` 桶之外。不带 `/get/` 的新读路由会被当作写计入——保守
-/// 方向（宁可多限，不漏限真实写）。
-fn is_read_only_write_domain_path(path: &str) -> bool {
-    path.contains("/get/") || path.ends_with("/get")
+/// 写域子路由里的只读接口判定（round-10 N-05 / N-13，round-12 F12-05 收紧）：
+/// 这些域的全部读路由都挂在 `/get/` 下（`/api/marker/get/page`、
+/// `/api/item/get/list` …），据此把读请求从 `write` 桶里排除。传入的必须是
+/// axum 的路由**模板**（`MatchedPath`）而不是实际路径——路由参数（tag 名）可能
+/// 恰好是 `get`。不带 `/get/` 的新读路由会被当作写计入——保守方向。
+fn is_read_only_write_domain_path(template: &str) -> bool {
+    template.contains("/get/") || template.ends_with("/get")
 }
 
 /// 把一个写域子路由包上写限流层（`route_layer` 只作用于已匹配的路由）。
@@ -253,30 +274,38 @@ mod tests {
     use super::is_read_only_write_domain_path;
 
     /// 写域里的读接口在 `/get/` 下，不计入写额度；写路径必须计入。
+    /// 传入的是 axum 的路由模板（`MatchedPath`）。
     #[test]
     fn read_paths_in_write_domains_are_exempt_from_the_write_bucket() {
-        for path in [
+        for template in [
             "/api/marker/get/page",
             "/api/item/get/list",
             "/api/area/get/list",
             "/api/item_common/get/list",
             "/api/notice/get/list",
-            "/api/tag/get/single/x",
+            "/api/tag/get/single/{name}",
+            "/api/tag/get/list",
             "/api/marker_link/get/graph",
             "/api/item_type/get/list_all",
+            "/api/icon/get/single/{iconId}",
+            "/api/area/get/{area_id}",
         ] {
-            assert!(is_read_only_write_domain_path(path), "{path}");
+            assert!(is_read_only_write_domain_path(template), "{template}");
         }
-        for path in [
+        for template in [
             "/api/marker/single",
             "/api/marker/tweak",
-            "/api/marker/123",
+            "/api/marker/{id}",
             "/api/item/add",
             "/api/area/update",
             "/api/score/generate",
             "/api/notice/add",
+            // round-12 F12-05：tag 名恰为 `get` 的路由模板是 `/{tagName}`，
+            // 不带字面 `get`；按模板判定才不会把 `PUT /api/tag/get` 误当读。
+            "/api/tag/{tagName}",
+            "/api/tag/{tagName}/{iconId}",
         ] {
-            assert!(!is_read_only_write_domain_path(path), "{path}");
+            assert!(!is_read_only_write_domain_path(template), "{template}");
         }
     }
 }

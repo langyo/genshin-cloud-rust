@@ -680,18 +680,17 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
 
     let access_prefix = format!("jwt:access:{user_id}:*");
     let refresh_prefix = format!("jwt:refresh:{user_id}:*");
+    // round-12 F12-07：命令级失败（SCAN 被拒 / DEL 管道失败）与「连不上 Redis」
+    // 同样对待（round-10 N-15）：`REDIS_REQUIRED` 开启时最后上抛，否则降级并记
+    // ERROR。失败**不提前 return**——降级分支下还要继续清第二个 prefix，否则
+    // access 失败会连带跳过 refresh 前缀。
+    let mut failure: Option<String> = None;
     for prefix in [access_prefix, refresh_prefix] {
-        // 命令级失败（SCAN 被拒 / DEL 管道失败）与「连不上 Redis」同样对待
-        //（round-10 N-15）：`REDIS_REQUIRED` 开启时上抛，否则降级并记 ERROR，
-        // 而不是不管开关一律 `?`——否则「关闭时降级」的承诺只覆盖建连失败。
         let keys = match scan_keys(&mut redis_conn, &prefix).await {
             Ok(keys) => keys,
             Err(error) => {
-                return revoke_unavailable(
-                    user_id,
-                    redis_required,
-                    &format!("SCAN {prefix} failed: {error}"),
-                );
+                failure = Some(format!("SCAN {prefix} failed: {error}"));
+                continue;
             },
         };
         if keys.is_empty() {
@@ -702,8 +701,11 @@ pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i6
             pipe.cmd("DEL").arg(k);
         }
         if let Err(error) = pipe.query_async::<()>(&mut redis_conn).await {
-            return revoke_unavailable(user_id, redis_required, &format!("DEL failed: {error}"));
+            failure = Some(format!("DEL failed: {error}"));
         }
+    }
+    if let Some(reason) = failure {
+        return revoke_unavailable(user_id, redis_required, &reason);
     }
     Ok(())
 }
