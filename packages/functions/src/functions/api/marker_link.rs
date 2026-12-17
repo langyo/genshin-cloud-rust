@@ -108,11 +108,12 @@ pub(super) async fn path_marker_coords(
     Ok(coords)
 }
 
-/// 写路径可见性对称（#134 同款，补 marker_link 域）：批量加载涉及的
-/// marker（只取 id + hidden_flag，分块 1000，与本文件既有查询习惯一致），
-/// 任何一个**存在且可见集合之外**的 marker 都拒绝整个操作。不存在的 id
-/// 跳过（与 marker.rs do_tweak 的缺失跳过语义一致——存在性校验不是本
-/// 助手的职责）。
+/// 写路径可见性对称（#134 同款，补 marker_link 域；round-12 F12-01 对齐读侧）：
+/// 只考虑**未软删**的点位（软删行当作不存在——旧实现用 `Entity::find()` 连软删
+/// 行都算，软删的 Beta 点位会让涉及它的连线操作被拒），且要求它落在
+/// `effectively_visible_marker_ids` 里（原始 flag ∈ allowed **且**存在未删
+/// 可见物品关联，与读侧 `finish_vos` / JSON 端点 / marker_doc 同一口径）。
+/// 任何一个「存在但不可见」的 marker 都拒绝整个操作。不存在的 id 跳过。
 async fn assert_markers_visible(
     db: &sea_orm::DatabaseConnection,
     auth: &AuthInfo,
@@ -123,23 +124,25 @@ async fn assert_markers_visible(
     }
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
     let id_vec: Vec<i64> = ids.iter().copied().collect();
+    let mut live_ids: HashSet<i64> = HashSet::new();
     for chunk in id_vec.chunks(1000) {
-        for (_id, hidden_flag) in marker_model::Entity::find()
+        let found: Vec<(i64,)> = marker_model::Entity::find_safety()
             .filter(marker_model::Column::Id.is_in(chunk))
             .select_only()
             .column(marker_model::Column::Id)
-            .column(marker_model::Column::HiddenFlag)
-            .into_tuple::<(i64, _utils::types::HiddenFlag)>()
+            .into_tuple()
             .all(db)
-            .await?
-        {
-            // 写路径可见性对称：不可见点位对调用者如同不存在
-            if !allowed.contains(&(hidden_flag as i32)) {
-                // 权限拒绝按 Business 而非 Forbidden：真实 403 会触发前端登出，这里的
-                // 越权语义应展示文案而非强制下线。
-                return Err(DomainError::Business("无权操作该点位".into()).into());
-            }
-        }
+            .await?;
+        live_ids.extend(found.into_iter().map(|(id,)| id));
+    }
+    if live_ids.is_empty() {
+        return Ok(());
+    }
+    let visible = super::marker::effectively_visible_marker_ids(db, &allowed).await?;
+    if live_ids.iter().any(|id| !visible.contains(id)) {
+        // 权限拒绝按 Business 而非 Forbidden：真实 403 会触发前端登出，这里的
+        // 越权语义应展示文案而非强制下线。
+        return Err(DomainError::Business("无权操作该点位".into()).into());
     }
     Ok(())
 }

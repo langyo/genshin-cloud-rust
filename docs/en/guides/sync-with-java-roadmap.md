@@ -758,12 +758,12 @@ the endpoint, what Java does (class + method), what Rust does, and why.
     notice;
   - `res_db` needs MinIO; CI's `DB integration` job does not run it;
   - CI's `DB integration` job now sets `GCS_TEST_DB=1 GCS_TEST_REDIS=1` with
-    explicit `DB_HOST` / `REDIS_HOST`, and runs eleven binaries in one
-    invocation, alphabetically (`user_db`, `api_db`, `redis_cache_db`,
-    `write_integrity_db`, `write_validation`, `oauth_client_db`,
+    explicit `DB_HOST` / `REDIS_HOST` and `DB_SCHEMA=gcs_test_ci`, and runs
+    twelve binaries in one invocation, alphabetically (`user_db`, `api_db`,
+    `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`,
     `system_contract_db`, plus `tag_domain`, `score_parity_test` and
-    `marker_create_validation` added by the second wave, and
-    `login_policy_db` added after it);
+    `marker_create_validation` added by the second wave, `login_policy_db`
+    added after it, and `migration_chain_test` added with the test-schema gate);
   - running several workspaces locally in parallel: every runner needs an
     exclusive `DB_SCHEMA` (the tests drop and recreate the tables of the
     configured schema) **and an exclusive Redis instance** — the backend
@@ -1349,11 +1349,11 @@ values written to them change.
 
 ### Running and testing
 
-- **The CI `DB integration` job now runs eleven binaries** (one invocation,
+- **The CI `DB integration` job now runs twelve binaries** (one invocation,
   alphabetical, same database): `api_db`, `login_policy_db`,
-  `marker_create_validation`, `oauth_client_db`, `redis_cache_db`,
-  `score_parity_test`, `system_contract_db`, `tag_domain`, `user_db`,
-  `write_integrity_db`, `write_validation`.
+  `marker_create_validation`, `migration_chain_test`, `oauth_client_db`,
+  `redis_cache_db`, `score_parity_test`, `system_contract_db`, `tag_domain`,
+  `user_db`, `write_integrity_db`, `write_validation`.
 - **Two rules for running in that shared order**: ① before seeding through an
   auto-increment id, align the sequence to `max(id) + 1` — `api_db` seeds
   `sys_user` / `marker` with explicit ids and never advances the sequence, so

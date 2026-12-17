@@ -561,11 +561,12 @@ Java `Codes.SUCCESS` 的固定文案「成功」；錯誤信封沿用各自的�
     失敗；未設定時降級並列印提示；
   - `res_db` 需要 MinIO；CI 的 `DB integration` job 不跑它；
   - CI 的 `DB integration` job 現在帶 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 並
-    顯式設定 `DB_HOST` / `REDIS_HOST`，一次呼叫按字母序跑十一個二進位目標
-    （`user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-    `write_validation`、`oauth_client_db`、`system_contract_db`，以及第二波
-    加入的 `tag_domain`、`score_parity_test`、`marker_create_validation`，
-    和其後的 `login_policy_db`）；
+    顯式設定 `DB_HOST` / `REDIS_HOST` 與 `DB_SCHEMA=gcs_test_ci`，一次呼叫按
+    字母序跑十二個二進位目標（`user_db`、`api_db`、`redis_cache_db`、
+    `write_integrity_db`、`write_validation`、`oauth_client_db`、
+    `system_contract_db`，以及第二波加入的 `tag_domain`、`score_parity_test`、
+    `marker_create_validation`，其後的 `login_policy_db`，以及隨測試庫門禁加入的
+    `migration_chain_test`）；
   - 本地並行跑多個工作區時，每個 runner 必須用獨佔的 `DB_SCHEMA`（這些
     測試會刪並重建所設定 schema 裏的表）**和獨佔的 Redis 實例**：後端把
     檔案結果快取在 Redis 的 1 號庫（庫號在 `packages/database/src/lib.rs`
@@ -1006,11 +1007,11 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 
 ### 執行與測試
 
-- **CI `DB integration` job 現在跑十一個二進位目標**（一次呼叫、按字母序、同一個
+- **CI `DB integration` job 現在跑十二個二進位目標**（一次呼叫、按字母序、同一個
   庫）：`api_db`、`login_policy_db`、`marker_create_validation`、
-  `oauth_client_db`、`redis_cache_db`、`score_parity_test`、
-  `system_contract_db`、`tag_domain`、`user_db`、`write_integrity_db`、
-  `write_validation`。
+  `migration_chain_test`、`oauth_client_db`、`redis_cache_db`、
+  `score_parity_test`、`system_contract_db`、`tag_domain`、`user_db`、
+  `write_integrity_db`、`write_validation`。
 - **同庫順序執行時的兩條規則**：① 以自增 id 播種前先把序列對齊到 `max(id) + 1`
   ——`api_db` 用顯式 id 播種 `sys_user` / `marker` 且不推進序列，緊隨其後的自增
   插入會撞主鍵（`write_validation` 與 `marker_create_validation` 都這樣做）；

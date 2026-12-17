@@ -98,6 +98,10 @@ fn history_row_visible(
     }
     match it.history_type {
         Some(ty) if is_marker_history_type(ty) => marker_visible.contains(&it.t_id),
+        // round-12 F12-02：`history.type` 在库里可空（`Option<HistoryOperationType>`）。
+        // NULL 行无法判定 `t_id` 指向哪张表，按点到点历史 fail-closed 处理——
+        // 否则只凭内容里的 hiddenFlag 就能绕过生效可见性。
+        None => marker_visible.contains(&it.t_id),
         _ => true,
     }
 }
@@ -106,7 +110,8 @@ fn history_row_visible(
 /// 做一次全量计算（覆盖规则不可下推到 SQL），仅当存在这类行时才付出成本。
 fn has_potentially_visible_marker_rows(items: &[history_model::Model], allowed: &[i32]) -> bool {
     items.iter().any(|it| {
-        matches!(it.history_type, Some(ty) if is_marker_history_type(ty))
+        (it.history_type.is_none()
+            || matches!(it.history_type, Some(ty) if is_marker_history_type(ty)))
             && history_content_visible(&it.content, allowed)
     })
 }
@@ -279,7 +284,7 @@ pub async fn do_get_list(
 
 #[cfg(test)]
 mod tests {
-    use super::history_content_visible;
+    use super::{history_content_visible, history_model, history_row_visible};
 
     #[test]
     fn hidden_history_content_is_filtered_by_role_visibility() {
@@ -309,5 +314,39 @@ mod tests {
         assert!(history_content_visible("{}", &map_user));
         assert!(history_content_visible("not-json", &map_user));
         assert!(history_content_visible(r#"{"hiddenFlag":99}"#, &manager).eq(&false));
+    }
+
+    /// round-12 F12-02：`history.type` 可空（存量旧数据）。NULL 行无法判定
+    /// `t_id` 指向哪张表，按点位类 fail-closed 处理：内容 flag 过了也还要
+    /// 在生效可见点位集合里，否则会绕过 round-9 P1-02 的生效可见性。
+    #[test]
+    fn null_history_type_is_fail_closed_like_a_position_history() {
+        let row = history_model::Model {
+            version: 1,
+            id: 1,
+            create_time: chrono::NaiveDateTime::parse_from_str(
+                "2026-01-01 00:00:00",
+                "%Y-%m-%d %H:%M:%S",
+            )
+            .expect("valid timestamp"),
+            update_time: None,
+            creator_id: None,
+            updater_id: None,
+            del_flag: false,
+            content: r#"{"markerTitle":"x","hiddenFlag":0}"#.to_string(),
+            md5: None,
+            t_id: 42,
+            history_type: None,
+            ipv4: None,
+            edit_type: Default::default(),
+        };
+        let allowed = [0, 3];
+        let visible = std::collections::HashSet::from([42i64]);
+        assert!(history_row_visible(&row, &allowed, &visible));
+        let empty = std::collections::HashSet::new();
+        assert!(
+            !history_row_visible(&row, &allowed, &empty),
+            "NULL history.type must not bypass effective visibility"
+        );
     }
 }

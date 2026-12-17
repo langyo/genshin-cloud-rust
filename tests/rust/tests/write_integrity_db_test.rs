@@ -699,11 +699,23 @@ async fn write_integrity_round_trip() {
     }
 
     // ── (c) do_link: link → remove → re-link (delete + restore) ────────────
-    recreate_link_tables(db)
+    // round-12 F12-01：marker_link 写路径现在跟读侧同一个「生效可见」口径——
+    // 除了 hidden_flag 门槛，点位还必须挂在一条未删的可见 item 关联上。
+    // 这里重建 area/item/marker/mil 四张表，并给每个点位挂上有效关联。
+    recreate_area_cascade_tables(db)
         .await
         .expect("recreate link tables");
-    for id in [2001, 2002, 2003] {
+    let link_area = seed_area(db, "link-area", "LINK-AREA", -1, true)
+        .await
+        .expect("seed link area");
+    let link_item = seed_item_for_area(db, "link-item", link_area)
+        .await
+        .expect("seed link item");
+    for id in [2001, 2002, 2003, 2004, 2005] {
         seed_marker(db, id).await.expect("seed marker");
+        seed_mil(db, id, link_item)
+            .await
+            .expect("seed marker item link for visibility");
     }
     marker_link_fns::do_link(map, stub_auth(), vec![edge(2001, 2002)])
         .await

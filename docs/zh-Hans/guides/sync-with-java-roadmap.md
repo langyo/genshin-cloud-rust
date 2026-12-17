@@ -598,11 +598,12 @@ Java `Codes.SUCCESS` 的固定文案「成功」；错误信封沿用各自的�
     失败；未设置时降级并打印提示；
   - `res_db` 需要 MinIO；CI 的 `DB integration` job 不跑它；
   - CI 的 `DB integration` job 现在带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并
-    显式设置 `DB_HOST` / `REDIS_HOST`，一次调用按字母序跑十一个二进制
-    （`user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
-    `write_validation`、`oauth_client_db`、`system_contract_db`，以及第二波
-    加入的 `tag_domain`、`score_parity_test`、`marker_create_validation`，
-    和其后的 `login_policy_db`）；
+    显式设置 `DB_HOST` / `REDIS_HOST` 与 `DB_SCHEMA=gcs_test_ci`，一次调用按
+    字母序跑十二个二进制（`user_db`、`api_db`、`redis_cache_db`、
+    `write_integrity_db`、`write_validation`、`oauth_client_db`、
+    `system_contract_db`，以及第二波加入的 `tag_domain`、`score_parity_test`、
+    `marker_create_validation`，其后的 `login_policy_db`，以及随测试库门禁加入的
+    `migration_chain_test`）；
   - 本地并行跑多个工作区时，每个 runner 必须用独占的 `DB_SCHEMA`（这些
     测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
     档案结果缓存在 Redis 的 1 号库（库号在 `packages/database/src/lib.rs`
@@ -1037,10 +1038,10 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 
 ### 运行与测试
 
-- **CI `DB integration` job 现在跑十一个二进制**（一次调用、按字母序、同一个库）：
-  `api_db`、`login_policy_db`、`marker_create_validation`、`oauth_client_db`、
-  `redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
-  `user_db`、`write_integrity_db`、`write_validation`。
+- **CI `DB integration` job 现在跑十二个二进制**（一次调用、按字母序、同一个库）：
+  `api_db`、`login_policy_db`、`marker_create_validation`、`migration_chain_test`、
+  `oauth_client_db`、`redis_cache_db`、`score_parity_test`、`system_contract_db`、
+  `tag_domain`、`user_db`、`write_integrity_db`、`write_validation`。
 - **同库顺序运行时的两条规则**：① 以自增 id 播种前先把序列对齐到 `max(id) + 1`
   ——`api_db` 用显式 id 播种 `sys_user` / `marker` 且不推进序列，紧随其后的自增
   插入会撞主键（`write_validation` 与 `marker_create_validation` 都这样做）；
