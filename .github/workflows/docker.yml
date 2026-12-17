@@ -69,3 +69,39 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # 可选：把同一组 tag 复制到团队自建的 registry（Gitea 容器仓库），供拉 ghcr.io
+      # 不稳的国内机器使用。只在四个 GITEA_* secrets 都配置时运行；值一律来自
+      # secrets，绝不写进仓库。imagetools create 直接在 registry 之间复制 manifest 与
+      # blob，不把镜像拉到 runner 本地再推。
+      - name: Mirror image to the self-hosted registry
+        if: >-
+          github.event_name != 'pull_request'
+          && secrets.GITEA_REGISTRY != ''
+          && secrets.GITEA_IMAGE != ''
+          && secrets.GITEA_REGISTRY_USER != ''
+          && secrets.GITEA_REGISTRY_TOKEN != ''
+        env:
+          GITEA_REGISTRY: ${{ secrets.GITEA_REGISTRY }}
+          GITEA_IMAGE: ${{ secrets.GITEA_IMAGE }}
+          GITEA_REGISTRY_USER: ${{ secrets.GITEA_REGISTRY_USER }}
+          GITEA_REGISTRY_TOKEN: ${{ secrets.GITEA_REGISTRY_TOKEN }}
+          GITEA_REGISTRY_INSECURE: ${{ vars.GITEA_REGISTRY_INSECURE }}
+          GHCR_IMAGE: ghcr.io/kongying-tavern/genshin-cloud-rust
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITEA_REGISTRY_INSECURE,,}" == "true" ]]; then
+            # 明文 HTTP 的 registry：runner 的 dockerd 需要登记为 insecure。
+            sudo touch /etc/docker/daemon.json
+            sudo jq --arg reg "$GITEA_REGISTRY" '. + {"insecure-registries": ((."insecure-registries" // []) + [$reg])}' \
+              /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json >/dev/null
+            sudo systemctl restart docker
+          fi
+          echo "$GITEA_REGISTRY_TOKEN" | docker login "$GITEA_REGISTRY" -u "$GITEA_REGISTRY_USER" --password-stdin
+          # GHCR 侧已在上方登录；tag 形如 ghcr.io/<name>:<tag>，取冒号后的部分。
+          while IFS= read -r ref; do
+            tag="${ref##*:}"
+            docker buildx imagetools create --tag "${GITEA_IMAGE}:${tag}" "${GHCR_IMAGE}:${tag}"
+            echo "mirrored ${GITEA_IMAGE}:${tag}"
+          done <<< "$GHCR_TAGS"
