@@ -102,7 +102,8 @@ handler 用它把並發衝突暴露給客戶端，按 id 刪除仍保持容忍�
 `TRUST_PROXY_HEADERS` 開啟後依序從 `X-Real-IP`、`X-Forwarded-For` 取客戶端位址；
 不是 IP 位址的值被忽略並試下一個候選，都不可用則回退連線位址。
 
-圖片位址改寫（`ICON_PROXY_BASE`）位於 `functions/src/functions/api/mod.rs`，只在
+圖片位址改寫（`ICON_PROXY_BASE`；觸發 host 來自 `ICON_PROXY_HOSTS`，預設為舊開發期
+MinIO 圖床）位於 `functions/src/functions/api/mod.rs`，只在
 建構回應時施加——圖標列表 / 單個 VO、`icon_doc` 與 `tag_doc` 檔案、標籤單個 / 列表
 VO、上傳返回的 `fileUrl`——從不改寫庫裏的值，並且冪等：已經是 `/cdn/img-proxy`
 形態的位址先解回來源再包裹，重複提交代理位址不會再嵌套一層。

@@ -122,13 +122,16 @@ epoch-based invalidation; see
 admin `cache` domain (`routes/api/cache/`) exposes DELETE endpoints that
 flush these caches.
 
-- **MinIO** (`minio_conn`) — S3-compatible object storage. On startup the
-
-`images` bucket is created (if missing) with a public `s3:GetObject` policy
-for serving uploaded icons and assets. The `bz2doc` bucket is provisioned
-for future BinaryMD5 archive storage (currently the `*_doc` endpoints
-generate GZIP-compressed blobs on-the-fly from PostgreSQL rather than
-reading from MinIO).
+- **MinIO** (`minio_conn`) — S3-compatible object storage (any compatible
+  store works, e.g. RustFS). On startup the `images` and `bz2doc` buckets are
+  created if missing with a public `s3:GetObject` policy; a bucket that already
+  exists gets the policy only when it has none, and an existing policy is never
+  overwritten (a warning is logged when it does not grant anonymous reads) — so
+  buckets restored ahead of the first start are covered too. The `images`
+  bucket serves uploaded icons and assets; `bz2doc` is provisioned for future
+  BinaryMD5 archive storage (currently the `*_doc` endpoints generate
+  GZIP-compressed blobs on-the-fly from PostgreSQL rather than reading from
+  MinIO).
 
 The default local endpoints are `127.0.0.1:5432` (Postgres) and
 `127.0.0.1:6379` (Redis; the archive result cache always uses Redis
@@ -151,7 +154,8 @@ With `TRUST_PROXY_HEADERS` on, the client address is read from `X-Real-IP`
 and then `X-Forwarded-For`; a value that is not an IP address is ignored and
 the next candidate is tried, falling back to the connection address.
 
-Image URL rewriting (`ICON_PROXY_BASE`) lives in
+Image URL rewriting (`ICON_PROXY_BASE`; trigger hosts come from
+`ICON_PROXY_HOSTS`, defaulting to the legacy dev MinIO host) lives in
 `functions/src/functions/api/mod.rs`. It is applied when a response is built
 — icon list / single VOs, the `icon_doc` and `tag_doc` archives, the tag
 single / list VOs and the uploaded `fileUrl` — never to stored values, and

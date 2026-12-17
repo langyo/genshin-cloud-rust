@@ -1193,9 +1193,12 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   the 2026-10 second-wave entry above is superseded by this one):
   - Unset / blank / slashes-only = off. Output shape
     `{ICON_PROXY_BASE}/cdn/img-proxy?u=<source URL>`. The trigger is an
-    address containing the host of the dev MinIO image store (no CORS headers,
-    so browser-side fetch is blocked); the host of a rewritten address must be
-    on the `/cdn/img-proxy` allowlist (pinned by a router unit test).
+    address containing any host listed in `ICON_PROXY_HOSTS` (comma-separated;
+    defaults to the dev MinIO image store, whose missing CORS headers block
+    browser-side fetch; setting the variable replaces the default, so list both
+    the new and the legacy host when moving to another object store such as
+    RustFS); every trigger host is also on the `/cdn/img-proxy` allowlist
+    (pinned by a router unit test).
   - **Idempotent**: an address already in proxy form is unwrapped to its
     source first and rewrapped with the current base, so it never gains a
     second layer. After the admin frontend resubmits an uploaded `fileUrl` as
@@ -1230,6 +1233,18 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   restart. A failed create is now followed by a second existence check, and
   an existing bucket counts as ready (the anonymous read policy that follows
   is an idempotent PUT).
+
+- **Anonymous read policy on pre-existing buckets**: the policy used to be
+  attached only right after `create_bucket`, so a bucket that already existed
+  at the first start — e.g. restored with `mc mirror` when moving to another
+  S3-compatible store — never got it and every public image URL answered 403.
+  Every start now reads the bucket policy of an existing bucket: with no policy
+  at all the anonymous-read policy is applied; a policy that already grants
+  anonymous `s3:GetObject` on the whole bucket — or any other policy, e.g. an
+  operator's IP allowlist or CDN-only rule — is **left untouched** (a warning is
+  logged when it does not grant anonymous reads). Policy failures never disable
+  MinIO for an existing bucket (uploads keep working), only a freshly created
+  bucket still fails closed.
 
 ### Pagination and list filters
 

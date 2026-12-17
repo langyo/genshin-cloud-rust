@@ -32,7 +32,6 @@ docker compose restart gcs-backend
 > `deploy.sh` 在服务健康后会把本次部署的 tag 写回 `.env` 的 `IMAGE_TAG`（已有则替换，
 > 没有则追加）。后续任何 `docker compose up -d`（或容器被重建）都固定在该版本，
 > 不会静默回退到 `:latest`；换版本仍用 `./deploy.sh <tag>`。
->
 > `docker-compose.yml` 为 `gcs-backend` 设置了 `ulimits.nofile = 65536`（容器默认
 > soft limit 只有 1024，低于全局 WebSocket 连接上限 2048）。首次升级到含此项的
 > compose 后需**重建**容器才生效：`./deploy.sh <tag> --force`，然后用

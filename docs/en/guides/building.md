@@ -130,8 +130,14 @@ docker-compose -f dev.compose.yml up -d
 | Redis | `test-redis` | `6379` | no auth |
 | MinIO | `test-minio` | `9000` (S3), `9001` (console) | `genshin_cloud` / `genshin_cloud` |
 
-On startup the backend auto-creates the `images` and `bz2doc` MinIO buckets
-with a public `s3:GetObject` policy if they do not yet exist.
+On startup the backend provisions the `images` and `bz2doc` MinIO buckets: a
+missing bucket is created with a public `s3:GetObject` policy, and a bucket that
+already exists gets that policy applied only when it has none at all. An
+existing policy is never overwritten (a warning is logged when it does not
+grant anonymous reads), and policy problems on an existing bucket never
+disable uploads. Buckets that exist before the first start — e.g. restored with
+`mc mirror` from another object store — therefore get the policy as well. Any
+S3-compatible store (MinIO, RustFS, …) works; point `MINIO_BASE_URL` at it.
 
 ## Real-DB integration tests
 
