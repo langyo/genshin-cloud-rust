@@ -55,10 +55,8 @@ pub(super) fn ensure_hidden_flag_allowed(auth: &AuthInfo, flag: i32) -> Result<(
     }
 }
 
-/// 图片直链代理改写的触发 host：开发期 MinIO 图床（无 CORS 头，浏览器端
-/// fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。触发判定为**子串
-/// 匹配**——改写只在本后端生成，触发 host 与 `/cdn/img-proxy` 白名单
-/// （`packages/router/src/routes/cdn.rs`）保持同一 host 集合。
+/// `ICON_PROXY_HOSTS` 未设置时的默认图床 host：开发期 MinIO（无 CORS 头，
+/// 浏览器端 fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。
 pub const IMAGE_PROXY_TRIGGER_HOST: &str = "ddns.minemc.top";
 /// 本后端图片代理路由的 path + query 前缀（改写输出的固定形态）。
 const IMAGE_PROXY_ROUTE: &str = "/cdn/img-proxy?u=";
@@ -75,23 +73,58 @@ fn image_proxy_base() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口）。
+/// 图片直链代理改写的触发 host 列表：`ICON_PROXY_HOSTS`（逗号分隔）。
+///
+/// 设置后**替换**默认列表 [`IMAGE_PROXY_TRIGGER_HOST`]——迁移到新图床（如
+/// RustFS）时把新 host 与旧 host 一并列出，库里历史直链才会继续被改写。
+/// 条目去空白、转小写，空条目丢弃；未设置 / 全空回退默认列表。改写只在
+/// 本后端生成，`/cdn/img-proxy` 白名单（`packages/router/src/routes/cdn.rs`）
+/// 读同一变量，host 集合不会漂移。触发判定为**子串匹配**。
+pub fn parse_image_proxy_hosts(raw: Option<&str>) -> Vec<String> {
+    let hosts: Vec<String> = raw
+        .map(|raw| {
+            raw.split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if hosts.is_empty() {
+        vec![IMAGE_PROXY_TRIGGER_HOST.to_string()]
+    } else {
+        hosts
+    }
+}
+
+/// 读取 `ICON_PROXY_HOSTS`（语义见 [`parse_image_proxy_hosts`]）。
+pub fn image_proxy_trigger_hosts() -> Vec<String> {
+    parse_image_proxy_hosts(std::env::var("ICON_PROXY_HOSTS").ok().as_deref())
+}
+
+/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口；
+/// 触发 host 来自 `ICON_PROXY_HOSTS`）。
 ///
 /// 语义（Rust 独有功能，无 Java 基线，要求**幂等**）：
 /// - 未设置 `ICON_PROXY_BASE`：原样返回；
-/// - 源站地址（含触发 host 子串）→ 包裹为本后端代理地址
+/// - 源站地址（含任一触发 host 子串）→ 包裹为本后端代理地址
 ///   `{ICON_PROXY_BASE}/cdn/img-proxy?u=<pct-encoded>`；
 /// - 已经是本代理形态的地址（含历史缺陷产生的多层包裹）→ 解到最内层
 ///   源站地址后按当前 base 重新包裹，即收敛为**恰好一层**；
 /// - 其余地址原样返回。`rewrite(rewrite(x)) == rewrite(x)` 对所有输入成立。
 pub fn rewrite_image_url(url: &str) -> String {
     let base = image_proxy_base();
-    rewrite_image_url_with_base(url, base.as_deref())
+    let hosts = image_proxy_trigger_hosts();
+    rewrite_image_url_with_hosts(url, base.as_deref(), &hosts)
 }
 
-/// [`rewrite_image_url`] 的纯函数形式（base 由调用方显式传入，便于单测）。
+/// [`rewrite_image_url`] 的纯函数形式（base 与触发 host 列表由调用方显式
+/// 传入，便于单测；生产入口读 `ICON_PROXY_BASE` / `ICON_PROXY_HOSTS`）。
 /// base 同样做规范化（去首尾空白与尾斜杠），与环境变量入口语义一致。
-pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> String {
+pub fn rewrite_image_url_with_hosts(
+    url: &str,
+    proxy_base: Option<&str>,
+    trigger_hosts: &[String],
+) -> String {
     let base = proxy_base
         .map(str::trim)
         .map(|s| s.trim_end_matches('/'))
@@ -99,10 +132,10 @@ pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> Strin
     let Some(base) = base else {
         return url.to_string();
     };
-    // 不含触发 host 的地址直接放行。本代理包裹层内层是 pct-encoded 的源站
-    // URL（host 子串在编码后原样保留），因此该判定同时覆盖「源站直链」与
-    // 「本代理地址」两类输入。
-    if !url.contains(IMAGE_PROXY_TRIGGER_HOST) {
+    // 不含任何触发 host 的地址直接放行。本代理包裹层内层是 pct-encoded 的
+    // 源站 URL（host 子串在编码后原样保留），因此该判定同时覆盖「源站直链」
+    // 与「本代理地址」两类输入。
+    if !trigger_hosts.iter().any(|host| url.contains(host.as_str())) {
         return url.to_string();
     }
     let mut current = url.to_string();
@@ -148,13 +181,14 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
     let Some(base) = image_proxy_base() else {
         return v;
     };
+    let hosts = image_proxy_trigger_hosts();
     match v {
         Some(serde_json::Value::Object(map)) => Some(serde_json::Value::Object(
             map.into_iter()
                 .map(|(k, val)| {
                     let val = match val {
                         serde_json::Value::String(s) => serde_json::Value::String(
-                            rewrite_image_url_with_base(&s, Some(base.as_str())),
+                            rewrite_image_url_with_hosts(&s, Some(base.as_str()), &hosts),
                         ),
                         other => other,
                     };

@@ -102,7 +102,8 @@ handler 用它把并发冲突暴露给客户端，删除按 id 仍保持容忍�
 `TRUST_PROXY_HEADERS` 开启后依次从 `X-Real-IP`、`X-Forwarded-For` 取客户端地址；
 不是 IP 地址的值被忽略并试下一个候选，都不可用则回退连接地址。
 
-图片地址改写（`ICON_PROXY_BASE`）位于 `functions/src/functions/api/mod.rs`，只在
+图片地址改写（`ICON_PROXY_BASE`；触发 host 来自 `ICON_PROXY_HOSTS`，默认为旧开发期
+MinIO 图床）位于 `functions/src/functions/api/mod.rs`，只在
 构建响应时施加——图标列表 / 单个 VO、`icon_doc` 与 `tag_doc` 档案、标签单个 / 列表
 VO、上传返回的 `fileUrl`——从不改写库里的值，并且幂等：已经是 `/cdn/img-proxy`
 形态的地址先解回源站再包裹，重复提交代理地址不会再嵌套一层。
