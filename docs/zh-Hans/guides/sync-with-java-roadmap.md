@@ -1122,7 +1122,7 @@ CDN 重定向、SQL 日志、single-flight）。本波清理剩下的 P3，并�
 
 - **时间戳一律以整数出线**（P3-02）。Java 侧 `createTime` / `updateTime` 等是
   `Timestamp`，fastjson2 写成毫秒 `Long`（`1686500671185`）；Rust 侧同一数值是
-  `f64`，此前被 serde_json 写成 `1686500671185.0`。现在全部 VO 的毫秒时间字段
+  `f64`，此前被 `serde_json` 写成 `1686500671185.0`。现在全部 VO 的毫秒时间字段
   （`*_time`、`time`、`lastLoginTime`、`validTimeStart` / `End` 等 38 处，含
   `ScoreSample.time`）按整数序列化；带小数或超出 i64 的值保持浮点形态。
   反序列化不变（请求侧仍按 Jackson 口径接受数字与数字字符串）。
@@ -1190,6 +1190,7 @@ Visitor / MapUser 隐去 `qq` / `phone` / `remark`；公告有效期解析失败
 （`GCS_TEST_DB` 下拒绝 `public`，要求 `DB_SCHEMA` 以 `gcs_test` / `migchain` 开头，
 并拒绝非回环 `DB_HOST`，除非 `GCS_TEST_ALLOW_REMOTE=true`）；`tag` / `item_type_link` /
 `item_area_public` / `tag_type_link` 加部分唯一索引。
+
 ## 跟进事项
 
 - 上述差距项排入迭代 backlog（见根目录 `PLAN.md`），
