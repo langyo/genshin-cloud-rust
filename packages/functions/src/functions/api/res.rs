@@ -169,9 +169,11 @@ async fn stat_build_send(
     match tokio::time::timeout(MINIO_CALL_TIMEOUT, stat.build().send()).await {
         Ok(Ok(_)) => Ok(true),
         Ok(Err(e)) => match classify_s3_error(&e) {
-            S3ErrorKind::NotFound | S3ErrorKind::PreconditionFailed => Ok(false),
+            // 只有「不存在」算未命中；HEAD 上的 412 不是未命中，按失败上抛，
+            // 由随后的条件写（If-None-Match）给出准确文案。
+            S3ErrorKind::NotFound => Ok(false),
             S3ErrorKind::BucketMissing => Err(DomainError::Business(bucket_missing.into()).into()),
-            S3ErrorKind::Other => {
+            S3ErrorKind::PreconditionFailed | S3ErrorKind::Other => {
                 tracing::error!("res stat failed: {e}");
                 Err(DomainError::Business("读取文件失败".into()).into())
             },

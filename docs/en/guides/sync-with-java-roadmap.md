@@ -1238,10 +1238,13 @@ The punctuate leaderboard loses its phantom counts; the systematic drop of
   attached only right after `create_bucket`, so a bucket that already existed
   at the first start — e.g. restored with `mc mirror` when moving to another
   S3-compatible store — never got it and every public image URL answered 403.
-  Every start now reads the bucket policy: one that already grants anonymous
-  `s3:GetObject` on the whole bucket is left untouched (operator additions
-  survive), anything else is replaced with a warning. `GetBucketPolicy` is
-  optional for the credentials — an unreadable policy degrades to a plain PUT.
+  Every start now reads the bucket policy of an existing bucket: with no policy
+  at all the anonymous-read policy is applied; a policy that already grants
+  anonymous `s3:GetObject` on the whole bucket — or any other policy, e.g. an
+  operator's IP allowlist or CDN-only rule — is **left untouched** (a warning is
+  logged when it does not grant anonymous reads). Policy failures never disable
+  MinIO for an existing bucket (uploads keep working), only a freshly created
+  bucket still fails closed.
 
 ### Pagination and list filters
 

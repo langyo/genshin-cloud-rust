@@ -77,28 +77,67 @@ fn image_proxy_base() -> Option<String> {
 ///
 /// 设置后**替换**默认列表 [`IMAGE_PROXY_TRIGGER_HOST`]——迁移到新图床（如
 /// RustFS）时把新 host 与旧 host 一并列出，库里历史直链才会继续被改写。
-/// 条目去空白、转小写，空条目丢弃；未设置 / 全空回退默认列表。改写只在
-/// 本后端生成，`/cdn/img-proxy` 白名单（`packages/router/src/routes/cdn.rs`）
-/// 读同一变量，host 集合不会漂移。触发判定为**子串匹配**。
+/// 条目归一化为**裸 host**（去空白、小写、去 scheme / 端口）：`https://img.example.com:9000/x`
+/// 与 `img.example.com:9000` 都归一为 `img.example.com`——改写按子串匹配不受
+/// 影响，而 `/cdn/img-proxy` 白名单比对的是解析后的 host（无端口），不归一化
+/// 的话带端口的条目会被改写却永远 403。解析不出 host 的条目丢弃；全部丢弃 /
+/// 未设置 / 空白回退默认列表。改写只在本后端生成，白名单
+/// （`packages/router/src/routes/cdn.rs`）读同一变量，host 集合不会漂移。
 pub fn parse_image_proxy_hosts(raw: Option<&str>) -> Vec<String> {
-    let hosts: Vec<String> = raw
-        .map(|raw| {
-            raw.split(',')
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let (mut hosts, _) = normalize_proxy_hosts(raw);
     if hosts.is_empty() {
-        vec![IMAGE_PROXY_TRIGGER_HOST.to_string()]
-    } else {
-        hosts
+        hosts = vec![IMAGE_PROXY_TRIGGER_HOST.to_string()];
     }
+    hosts
 }
 
-/// 读取 `ICON_PROXY_HOSTS`（语义见 [`parse_image_proxy_hosts`]）。
+/// 条目归一化（语义见 [`parse_image_proxy_hosts`]），返回 `(hosts, 丢弃条目数)`。
+fn normalize_proxy_hosts(raw: Option<&str>) -> (Vec<String>, usize) {
+    let mut hosts = Vec::new();
+    let mut dropped = 0;
+    for entry in raw.into_iter().flat_map(|r| r.split(',')) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match normalize_proxy_host(entry) {
+            Some(host) => hosts.push(host),
+            None => dropped += 1,
+        }
+    }
+    (hosts, dropped)
+}
+
+/// 单个条目 → 裸 host：先按 URL 解析（带 scheme 的写法），失败再补 `http://`
+/// 重试（裸 host 或 `host:port`——`host:9000` 直接解析会被当成 scheme）。
+fn normalize_proxy_host(entry: &str) -> Option<String> {
+    let via_url = |candidate: &str| {
+        reqwest::Url::parse(candidate)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    via_url(entry)
+        .or_else(|| via_url(&format!("http://{entry}")))
+        .filter(|host| !host.is_empty())
+}
+
+/// 读取 `ICON_PROXY_HOSTS`（语义见 [`parse_image_proxy_hosts`]）；有条目解析不出
+/// host 时记一条 warn，便于运维发现配置写错。
 pub fn image_proxy_trigger_hosts() -> Vec<String> {
-    parse_image_proxy_hosts(std::env::var("ICON_PROXY_HOSTS").ok().as_deref())
+    let Some(raw) = std::env::var("ICON_PROXY_HOSTS").ok() else {
+        return parse_image_proxy_hosts(None);
+    };
+    let (mut hosts, dropped) = normalize_proxy_hosts(Some(&raw));
+    if dropped > 0 {
+        tracing::warn!(
+            "ICON_PROXY_HOSTS dropped {dropped} entry(ies) that do not resolve to a host; \
+             write bare hostnames such as img.example.com"
+        );
+    }
+    if hosts.is_empty() {
+        hosts = vec![IMAGE_PROXY_TRIGGER_HOST.to_string()];
+    }
+    hosts
 }
 
 /// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口；

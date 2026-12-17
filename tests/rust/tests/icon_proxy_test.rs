@@ -75,11 +75,23 @@ fn rewrite(url: &str, base: Option<&str>) -> String {
     rewrite_image_url_with_hosts(url, base, &default_hosts())
 }
 
-/// 共享环境变量锁：所有读/写 `ICON_PROXY_BASE` 的测试串行执行。
-/// 忽略毒化（某断言失败后其余 env 测试仍可继续执行）。
+/// 共享环境变量锁：所有读/写 `ICON_PROXY_BASE` / `ICON_PROXY_HOSTS` 的测试
+/// 串行执行。忽略毒化（某断言失败后其余 env 测试仍可继续执行）。
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 环境变量写入的 RAII 守卫：Drop 时清掉两个变量——断言失败 panic 也不会把
+/// 设置残留给后面的测试。
+struct EnvGuard;
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("ICON_PROXY_BASE");
+            std::env::remove_var("ICON_PROXY_HOSTS");
+        }
+    }
 }
 
 /// 未设置 base：源站地址、代理形态地址、垃圾输入全部原样返回。
@@ -197,6 +209,7 @@ fn malformed_proxy_shapes_do_not_panic() {
 #[test]
 fn url_variants_values_are_rewritten_like_main_url() {
     let _guard = env_lock();
+    let _env = EnvGuard;
     unsafe { std::env::set_var("ICON_PROXY_BASE", BASE) };
 
     let source = source();
@@ -231,21 +244,18 @@ fn url_variants_values_are_rewritten_like_main_url() {
         Some(serde_json::json!([source]))
     );
     assert_eq!(rewrite_image_url_value(None), None);
-
-    unsafe { std::env::remove_var("ICON_PROXY_BASE") };
 }
 
 /// base 未设置时 `urlVariants` 直通（读路径在任何环境配置下都不丢数据）。
 #[test]
 fn url_variants_pass_through_without_base() {
     let _guard = env_lock();
+    let _env = EnvGuard;
     unsafe { std::env::remove_var("ICON_PROXY_BASE") };
 
     let raw = serde_json::json!({ "2x": source(), "num": 1 });
     assert_eq!(rewrite_image_url_value(Some(raw.clone())), Some(raw));
     assert_eq!(rewrite_image_url_value(None), None);
-
-    unsafe { std::env::remove_var("ICON_PROXY_BASE") };
 }
 
 /// 环境变量入口：设置了 `ICON_PROXY_BASE` 时与显式 base 的行为一致；
@@ -253,6 +263,7 @@ fn url_variants_pass_through_without_base() {
 #[test]
 fn env_entry_matches_explicit_base() {
     let _guard = env_lock();
+    let _env = EnvGuard;
 
     let source = source();
     unsafe { std::env::set_var("ICON_PROXY_BASE", BASE) };
@@ -288,6 +299,24 @@ fn proxy_hosts_parsing_defaults_and_normalizes() {
         parse_image_proxy_hosts(Some(" Img.Example.com , ddns.minemc.top, ")),
         vec!["img.example.com".to_string(), "ddns.minemc.top".to_string()]
     );
+    // 带 scheme / 端口 / 路径的写法归一为裸 host（自建 RustFS 常带 :9000）：
+    // 改写按子串匹配仍命中，白名单比对的是无端口的 host，两边才能对上。
+    assert_eq!(
+        parse_image_proxy_hosts(Some(
+            "https://img.example.com:9000/x, rustfs.example.com:9000, Img2.Example.com"
+        )),
+        vec![
+            "img.example.com".to_string(),
+            "rustfs.example.com".to_string(),
+            "img2.example.com".to_string(),
+        ]
+    );
+    // 解析不出 host 的条目丢弃；全部丢弃回退默认列表。
+    assert_eq!(
+        parse_image_proxy_hosts(Some("img.example.com, , not a host")),
+        vec!["img.example.com".to_string()]
+    );
+    assert_eq!(parse_image_proxy_hosts(Some("not a host, ,,")), default);
 }
 
 /// 显式触发 host 列表：列表内 host 的地址被包裹，列表外（含被替换掉的默认
@@ -328,6 +357,7 @@ fn configured_trigger_hosts_drive_the_rewrite() {
 #[test]
 fn env_hosts_entry_rewrite_matches_explicit() {
     let _guard = env_lock();
+    let _env = EnvGuard;
     unsafe {
         std::env::set_var("ICON_PROXY_BASE", BASE);
         std::env::set_var("ICON_PROXY_HOSTS", "img.example.com");
@@ -342,8 +372,4 @@ fn env_hosts_entry_rewrite_matches_explicit() {
         out,
         serde_json::json!({ "2x": wrapped(src, BASE), "1x": legacy })
     );
-    unsafe {
-        std::env::remove_var("ICON_PROXY_HOSTS");
-        std::env::remove_var("ICON_PROXY_BASE");
-    }
 }

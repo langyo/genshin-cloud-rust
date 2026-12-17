@@ -396,7 +396,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
 /// `pool_idle_timeout`、没有任何请求/连接超时，对端 accepts-but-hangs 时
 /// 启动期建桶会被无限挂起，击穿「MinIO 可跳过」的优雅设计。所有
 /// `send()` 都经由 [`minio_send`] 包一层超时；请求路径（res 上传/探测）
-/// 各自用同一常量包裹。
+/// 在 functions 层按同一时长各自包裹。
 const MINIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn minio_send<T, E>(fut: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String>
@@ -414,11 +414,11 @@ where
 /// any failure (missing env vars, unreachable host, auth error) so the backend
 /// can still start for e2e testing without a running MinIO instance.
 ///
-/// 桶的供给分两步：不存在则建桶并直接挂匿名读策略；已存在的桶走
-/// [`ensure_anonymous_read_policy`]（先读后补，幂等）。后一步是迁移场景
-/// 的关键——按对象存储的迁移指南先 `mc mirror` 把对象搬到位时，桶在首次
-/// 启动前就已建好，旧逻辑「只在建桶时挂策略」会让这类桶一直缺匿名读，
-/// 图片直链一律 403。
+/// 桶的供给分两步：不存在则建桶并直接挂匿名读策略（失败即跳过 MinIO，
+/// 与旧行为一致）；已存在的桶走 [`ensure_anonymous_read_policy`]——只补缺
+/// 不覆盖，且任何失败只告警不禁用 MinIO。后一步是迁移场景的关键：按对象
+/// 存储的迁移指南先 `mc mirror` 把对象搬到位时，桶在首次启动前就已建好，
+/// 旧逻辑「只在建桶时挂策略」会让这类桶一直缺匿名读，图片直链一律 403。
 async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
     use minio::s3::types::S3Api;
 
@@ -505,10 +505,10 @@ async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
                 warn!("MinIO put_bucket_policy '{bucket}' failed: {e}");
                 return None;
             }
-        } else if let Err(e) = ensure_anonymous_read_policy(&client, bucket).await {
-            // 已存在的桶（含迁移前就建好的）：缺匿名读就补挂。
-            warn!("MinIO put_bucket_policy '{bucket}' failed: {e}");
-            return None;
+        } else {
+            // 已存在的桶（含迁移前就建好的）：只补缺、不覆盖；策略层面的任何
+            // 失败都只告警——旧逻辑从不触碰已存在桶，上传不能因此回归。
+            ensure_anonymous_read_policy(&client, bucket).await;
         }
     }
     info!("MinIO is ready");
@@ -537,8 +537,10 @@ fn anonymous_read_policy(bucket: &str) -> serde_json::Value {
 /// （`"*"` / `{"AWS": "*"}` / `{"AWS": ["*"]}`）+ Action 含
 /// `s3:GetObject` 或 `s3:*` + Resource 含 `arn:aws:s3:::<bucket>/*`，且
 /// **无 Condition**（带条件的放行只对满足条件的请求生效，不是对任意匿名
-/// 访客）。满足即视为已就绪，运维在策略里追加的其他语句不会被覆盖；
-/// `Sid` 有无、字段顺序、字符串/数组形态都不影响。
+/// 访客）。满足即视为已就绪；已有策略从不被覆盖，本判定只决定「要不要
+/// 补挂 / 要不要告警」，所以不评估显式 `Deny`（Allow + Deny 并存时读会被
+/// 拒，但那已是运维写进策略的意图，至多少一条告警）。`Sid` 有无、字段
+/// 顺序、字符串/数组形态都不影响。
 fn policy_grants_anonymous_get(policy: &serde_json::Value, bucket: &str) -> bool {
     /// 策略字段按「字符串或字符串数组」两种形态展开（S3 两者都允许）。
     fn as_strings(value: Option<&serde_json::Value>) -> Vec<&str> {
@@ -589,50 +591,55 @@ async fn put_anonymous_read_policy(
     }
 }
 
-/// 确保已存在的桶上挂着匿名读策略（幂等）。
-///
-/// 先读现有策略：读不到——无策略（`NoSuchBucketPolicy`）、凭据没有
-/// `s3:GetBucketPolicy`、网络抖动——都按「需要挂」处理，退化为直接 PUT
-/// （权限口径与旧实现一致，只要求 `s3:PutBucketPolicy`）；读到且已满足
-/// [`policy_grants_anonymous_get`] 则什么都不做；读到但不满足（只放行某个
-/// 前缀、带 Condition、Deny……）则覆盖为 [`anonymous_read_policy`] 并告警。
-async fn ensure_anonymous_read_policy(
+/// 读现有桶策略：`Ok(None)` = 无策略（含 crate 对 `NoSuchBucketPolicy` 的
+/// `{}` 响应体映射），`Ok(Some(policy))` = 非空策略，`Err` = 读不到（凭据没有
+/// `s3:GetBucketPolicy`、网络、非法 body）。
+async fn read_bucket_policy(
     client: &minio::s3::MinioClient,
     bucket: &str,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     use minio::s3::types::S3Api;
 
-    let current = match client.get_bucket_policy(bucket) {
-        Ok(builder) => match minio_send(builder.build().send()).await {
-            Ok(resp) => match resp.config() {
-                Ok(text) => Some(serde_json::from_str(text).unwrap_or(serde_json::Value::Null)),
-                Err(e) => {
-                    info!("MinIO bucket '{bucket}' policy body unreadable, reapplying: {e}");
-                    None
-                },
-            },
-            Err(e) => {
-                info!("MinIO bucket '{bucket}' has no readable policy yet, applying: {e}");
-                None
-            },
+    let builder = client
+        .get_bucket_policy(bucket)
+        .map_err(|e| format!("build request: {e}"))?;
+    let resp = minio_send(builder.build().send()).await?;
+    let text = resp.config().map_err(|e| format!("read body: {e}"))?;
+    let policy: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON policy body: {e}"))?;
+    Ok(match &policy {
+        serde_json::Value::Object(fields) if !fields.is_empty() => Some(policy),
+        _ => None,
+    })
+}
+
+/// 确保已存在的桶上挂着匿名读策略——**只补缺，不覆盖**。
+///
+/// - 无策略 → 挂上 [`anonymous_read_policy`]（迁移场景：`mc mirror` 先建好的桶）；
+/// - 已授予匿名读（[`policy_grants_anonymous_get`]）→ 不动，静默；
+/// - 现有策略不授予匿名读（只放行某个前缀、带 Condition、CDN 专用……）→
+///   **不覆盖**，`warn!` 提示：那是运维有意设置的访问限制，换成全桶匿名读
+///   是安全回归；
+/// - 读取失败 → 不盲写（可能覆盖掉看不见的策略），`warn!` 提示。
+///
+/// 任何失败都只告警、不禁用 MinIO：旧逻辑从不触碰已存在桶，上传不应因策略
+/// 权限回归；图片直链若因此 403，告警里写明桶名与原因。
+async fn ensure_anonymous_read_policy(client: &minio::s3::MinioClient, bucket: &str) {
+    match read_bucket_policy(client, bucket).await {
+        Ok(Some(policy)) if policy_grants_anonymous_get(&policy, bucket) => {},
+        Ok(Some(_)) => warn!(
+            "MinIO bucket {bucket} policy does not grant anonymous object reads; it is left untouched to respect the operator configuration (public image URLs may answer 403); adjust or remove it to let the backend apply the anonymous-read policy"
+        ),
+        Ok(None) => {
+            info!("MinIO bucket {bucket} has no policy; applying the anonymous-read policy");
+            if let Err(e) = put_anonymous_read_policy(client, bucket).await {
+                warn!("MinIO put_bucket_policy {bucket} failed, leaving the bucket as is: {e}");
+            }
         },
         Err(e) => {
-            info!("MinIO get_bucket_policy '{bucket}' builder failed, applying anyway: {e}");
-            None
+            warn!("MinIO bucket {bucket} policy unreadable, leaving it as is: {e}")
         },
-    };
-    if current
-        .as_ref()
-        .is_some_and(|p| policy_grants_anonymous_get(p, bucket))
-    {
-        return Ok(());
     }
-    if current.is_some() {
-        warn!(
-            "MinIO bucket '{bucket}' policy does not grant anonymous object reads; replacing it with the anonymous-read policy"
-        );
-    }
-    put_anonymous_read_policy(client, bucket).await
 }
 
 #[cfg(test)]
@@ -675,7 +682,7 @@ mod tests {
             }]
         });
         assert!(super::policy_grants_anonymous_get(&flat, "images"));
-        // Statement 为单对象而非数组；AWS 主体为 \"*\" 字符串；Action 为 s3:*。
+        // Statement 为单对象而非数组；AWS 主体为 "*" 字符串；Action 为 s3:*。
         let single = serde_json::json!({
             "Statement": {
                 "Effect": "Allow",
@@ -704,7 +711,7 @@ mod tests {
     }
 
     /// 不满足匿名读的策略：只放行某个前缀、带 Condition、Deny、缺字段、非 JSON
-    /// ——这些都要被覆盖，否则对象键落在前缀外 / 非白名单来源的图片直链 403。
+    /// ——都视为「未就绪」（会告警，但已有策略从不被覆盖）。
     #[test]
     fn policy_grants_anonymous_get_rejects_insufficient_policies() {
         let prefix_only = serde_json::json!({"Statement": [{
@@ -744,6 +751,22 @@ mod tests {
         ] {
             assert!(!super::policy_grants_anonymous_get(&bad, "images"));
         }
+    }
+
+    /// crate 对 `NoSuchBucketPolicy` 返回 `{}` 响应体；`null` / 空对象同样视为
+    /// 无策略。钉住「JSON 形态 → 是否非空」的判定，网络路径由集成测试覆盖。
+    #[test]
+    fn empty_policy_object_counts_as_no_policy() {
+        fn non_empty(policy: &serde_json::Value) -> bool {
+            matches!(policy, serde_json::Value::Object(f) if !f.is_empty())
+        }
+        for body in ["{}", "{ }", "null"] {
+            let policy: serde_json::Value = serde_json::from_str(body).expect("valid JSON");
+            assert!(!non_empty(&policy), "{body} must read as no policy");
+        }
+        let policy: serde_json::Value =
+            serde_json::from_str(r#"{"Statement":[]}"#).expect("valid JSON");
+        assert!(non_empty(&policy));
     }
 
     /// round-10 N-07 / N-24：测试库门禁的三条规则。

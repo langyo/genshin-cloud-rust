@@ -124,9 +124,9 @@ flush these caches.
 
 - **MinIO** (`minio_conn`) — S3-compatible object storage (any compatible
   store works, e.g. RustFS). On startup the `images` and `bz2doc` buckets are
-  created if missing, and every bucket is made to carry a public
-  `s3:GetObject` policy: an existing policy that already grants anonymous
-  reads is left untouched, anything else is replaced with a warning — so
+  created if missing with a public `s3:GetObject` policy; a bucket that already
+  exists gets the policy only when it has none, and an existing policy is never
+  overwritten (a warning is logged when it does not grant anonymous reads) — so
   buckets restored ahead of the first start are covered too. The `images`
   bucket serves uploaded icons and assets; `bz2doc` is provisioned for future
   BinaryMD5 archive storage (currently the `*_doc` endpoints generate
