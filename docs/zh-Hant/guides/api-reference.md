@@ -456,7 +456,31 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 
 公開端點（對齊 Java 網關 `pass-filter`）：`/oauth/token`、`/.well-known/jwks.json`、
 `/system/invitation/info`、`/system/invitation/consume`、`/system/user/register/qq`、
-`/health`、`/metrics`。
+`/health`、`/metrics`，以及 DSP 啟用時的 `/dsp/verify`（見下節）。
+
+### DSP（資料防護）
+
+DSP 把「直接爬 CDN 資源」變成「先取得一份有時效的憑證」，移植自 Java
+`site.yuanshen.genshin.core.dsp`，協議逐位元組一致，可與 Java 校驗段 / 同一個邊緣
+並存。`DSP_SIGNING_SECRET_KEY` 非空即啟用，全部 `DSP_*` 在啟動期校驗，任一不合法
+直接拒絕啟動；留空即關閉（不下發、`/dsp/verify` 回 404）。
+
+- **簽發**：`POST /oauth/token` 成功（password 登入 / refresh 重新整理）且響應的
+  `userRoles` 命中 `DSP_ISSUE_ALLOWED_ROLES` 時，追加兩條獨立的 `Set-Cookie`：
+  `<prefix>Payload=uid=<uid>&exp=<exp>` 與 `<prefix>Sign=<hex>`，其中
+  `Sign = HMAC-SHA256(DSP_SIGNING_SECRET_KEY, <Payload 原文>)` 的小寫 hex；
+  `Max-Age` 與憑證壽命（`DSP_SIGNING_EXPIRY_SECONDS`）同值。簽發失敗只記 warn，
+  登入照常成功；簽發成功寫一條 `DSP_ISSUE` 操作日誌（extraData：`sign` / `exp` /
+  `traceTag`）。
+- **校驗**：`POST /dsp/verify`，免鑑權（安全邊界是第二段 HMAC）。請求體
+  `{"payload":"uid=1&exp=…","timestamp":"1760000100","signature":"<64 位小寫 hex>","kid":0}`，
+  待簽串為 `payload + "\n" + timestamp 原文`，密鑰為 `kid mod 槽位數` 對應的
+  `DSP_EDGE_TOKENS` 條目。判定順序：欄位齊全 → `kid ∈ [0, 2^53-1]` → 時間窗
+  （`DSP_EDGE_CALLBACK_WINDOW_SECONDS`）→ 簽名形態 → 第二段簽名（常數時間比較）→
+  載荷結構（`uid ≤ 2^53-1`、`exp < 10^11`）→ 過期容差
+  （`DSP_EDGE_TICKET_TOLERANCE_SECONDS`）→ 業務判定。200 空體放行；任一不通過
+  403 + `{"message":"<拒因>"}`；兩者都帶 `Cache-Control: no-store`。Content-Type
+  不是 `application/json`、請求體不是合法 JSON 同樣 403。
 
 ### 受保護端點的拒絕口徑（對齊 Java 網關）
 
