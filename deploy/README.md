@@ -7,7 +7,7 @@
 - 打 tag（`git tag v1.2.3 && git push --tags`）→ 额外推送 `1.2.3` / `1.2` / `1` / `latest`
 - PR 只构建不推送
 - 镜像内含 `_router`（服务进程）与 `_migration`（schema 迁移 CLI，默认 `status` 只读）
-- 发布后可自动部署到目标机器：见第七节
+- 发布 GitHub Release（推 `v*` tag）后可自动部署到目标机器：见第七节
 
 ## 二、部署（目标服务器）
 
@@ -233,12 +233,12 @@ COMMIT;
 
 ## 七、自动化部署触发（与 genshin-cloud-env 配合）
 
-镜像发布后可以自动部署到目标机器，目标机器只做 `docker pull` + `compose up`，
+发布 GitHub Release（打 `v*` tag）后可以自动部署到目标机器，目标机器只做 `docker pull` + `compose up`，
 不编译。部署编排在 [kongying-tavern/genshin-cloud-env](https://github.com/kongying-tavern/genshin-cloud-env)
 （`services/api-rust`，与 Java 栈共用 PostgreSQL / Redis / MinIO）：
 
 ```
-master 合并 / 打 tag
+打 tag / 发布 GitHub Release
    └─ .github/workflows/docker.yml  Build image → GHCR（latest + sha-xxxx / X.Y.Z）
          └─ deploy.yml（workflow_call；仓库变量 DEPLOY_AUTO=true 时串联）
                └─ SSH → 目标机器：cd genshin-cloud-env && git pull --ff-only
@@ -257,7 +257,7 @@ master 合并 / 打 tag
 | `DEPLOY_SSH_KNOWN_HOSTS` | 可选；缺省首次连接 accept-new（TOFU），正式环境请配置 |
 | `DEPLOY_ENV_DIR` | genshin-cloud-env 在目标机器上的路径 |
 
-- 仓库变量：`DEPLOY_AUTO=true` 开启 master 推送自动串联；`DEPLOY_ALLOW_FORK=true` 允许 fork
+- 仓库变量：`DEPLOY_AUTO=true` 开启 tag 推送（Release）自动串联；master 推送只发镜像不上线；`DEPLOY_ALLOW_FORK=true` 允许 fork
   执行部署（默认只允许官方仓库，fork 上 build 本就跳过）。
 - 目标机器前提：Linux + Docker + Compose v2、能访问 `ghcr.io`（防火墙后需给守护进程
   配代理；镜像是公开包，无需登录）、`.env` 已按 genshin-cloud-env 的 `.env.example` 填好。

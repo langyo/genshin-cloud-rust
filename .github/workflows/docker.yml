@@ -77,10 +77,12 @@ jobs:
   deploy:
     name: Trigger deploy
     needs: build
-    # 自动串联只在官方仓库、且仓库变量 DEPLOY_AUTO=true 时开启；手动部署与回滚
-    # 走 deploy.yml 的 workflow_dispatch。fork 上 build 被跳过，本 job 随之跳过。
+    # 部署跟着 GitHub Release 走：只有推 `v*` tag（发布 Release 即产生）才自动部署，
+    # master 推送只发镜像、不上线。仓库变量 DEPLOY_AUTO=true 时才串联；手动部署与
+    # 回滚走 deploy.yml 的 workflow_dispatch。fork 上 build 被跳过，本 job 随之跳过。
     if: >-
       github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
       && github.repository == 'kongying-tavern/genshin-cloud-rust'
       && vars.DEPLOY_AUTO == 'true'
     uses: ./.github/workflows/deploy.yml
