@@ -207,9 +207,12 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 復核後，以下差異是**有意保留**的 Rust 行為，不是待修缺陷；前端側需按 PLAN.md
 的口徑登記豁免：
 
-- **access token 有效期 15 天**（`EXPIRED_APPEND_DURATION`）：Java
-  `JwtAccessToken` 固定 30 分鐘（`expires_in: 1800`）。`expires_in` 與 JWT `exp`
-  因此與 Java 不同；前端不得依賴 30 分鐘這一具體數值。
+- **access token 有效期 30 分鐘**（`EXPIRED_APPEND_DURATION`），自 2026-12-24
+  起與 Java `JwtAccessToken`（`expires_in: 1800`）同節律。此前的 15 天放寬按
+  維護者結論撤回：DSP 票據壽命必須 ≥ access token 有效期，而設計意圖是票據
+  隨令牌刷新而刷新，所以 token 必須保持 30 分鐘節律（15 天的 token 要麼讓
+  用戶卡在邊緣 403 而前端收不到 401 不會刷新，要麼把票據壽命放大到 15 天）。
+  前端沿用 Java 時代的 30 分鐘刷新邏輯，無需改動。
 - **refresh 輪換吊銷舊 access token**：Redis 可達時刷新以 `GETDEL` 原子輪換，
   舊 refresh 立即作廢、配對的舊 access 同時吊銷。Java 刷新後舊 access 仍有效
   （對齊場景 `auth.protected.valid-token` 上 Java 200 / Rust 401）。前端必須在

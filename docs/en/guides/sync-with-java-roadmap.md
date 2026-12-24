@@ -306,10 +306,14 @@ observation snapshots, 151/151 green on each backend) left the differences
 below. They are **deliberate** Rust behaviour, not open defects, and need a
 waiver on the frontend side (per the PLAN.md rule):
 
-- **Access tokens live 15 days** (`EXPIRED_APPEND_DURATION`); Java's
-  `JwtAccessToken` pins 30 minutes (`expires_in: 1800`). `expires_in` and the
-  JWT `exp` therefore differ; the frontend must not depend on the 30-minute
-  figure.
+- **Access tokens live 30 minutes** (`EXPIRED_APPEND_DURATION`), aligned with
+  Java's `JwtAccessToken` (`expires_in: 1800`) since 2026-12-24. The earlier
+  15-day relaxation was withdrawn per the maintainers' decision: a DSP ticket
+  must outlive the access token, and the design intent is that the ticket is
+  refreshed together with the token, so the token has to keep the 30-minute
+  cadence (a 15-day token would either strand users at the edge with a 403
+  the frontend never refreshes on, or force the ticket lifetime to 15 days).
+  The frontend keeps the Java-era 30-minute refresh logic unchanged.
 - **Refresh rotates and revokes the old access token**: with Redis reachable a
   refresh claims the old refresh key atomically (`GETDEL`), so the old refresh
   is dead and its paired old access token is revoked. Java keeps the old access

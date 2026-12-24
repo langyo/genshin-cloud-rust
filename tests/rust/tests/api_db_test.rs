@@ -1426,11 +1426,10 @@ async fn area_and_item_doc_business_assertions() {
 
     // ── Assertion 10: oauth login issuance ──────────────────────────────────
     // JWT payload contract: access/refresh carry distinct jti + token_type
-    // claims, the response exposes the Java-contract userId/userRoles, and
-    // The session store holds the paired access / refresh entries. Each group uses
+    // claims, the response exposes the Java-contract userId/userRoles, and the
+    // session store holds the paired access / refresh entries. Each group uses
     // its own IP: the login rate limiter is global per IP (5 failures/min/IP,
     // in-process) and shared with the policy assertions above.
-    // assertions above.
     let ip_issue = "203.0.113.11:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_issue = seed_user(db, "oauth_issue", vec![], None, now)
         .await
@@ -1456,9 +1455,8 @@ async fn area_and_item_doc_business_assertions() {
         "response userRoles carries the role code"
     );
     assert_eq!(
-        issue.expires_in,
-        15_i64 * 24 * 3600,
-        "expires_in is the 15-day TTL in seconds"
+        issue.expires_in, 1800,
+        "expires_in is the 30-minute TTL in seconds (Java JwtAccessToken cadence)"
     );
     assert_ne!(issue.jti, uuid::Uuid::nil(), "jti is issued");
     // Java 契约：env / message 必为字符串（测试进程未设 APP_ENV → 默认 dev），
