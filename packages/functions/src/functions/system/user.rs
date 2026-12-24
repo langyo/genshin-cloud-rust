@@ -443,7 +443,7 @@ pub async fn do_update(
 
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 角色变更（仅 Admin 操作生效）后吊销该用户全部会话：被降权/换角的
-    // 用户不得继续持有旧角色权限（会话里缓存的 VO 快照最长 15 天）。
+    // 用户不得继续持有旧角色权限（会话里缓存的 VO 快照最长 30 分钟）。
     //
     // 失败语义（round-9 P2 / round-10 N-06/N-15）：`revoke_user_sessions` 在
     // PG 会话存储下把存储故障作为错误向上传播——先落库后吊销，接口因此会
@@ -560,7 +560,7 @@ pub async fn do_delete(db: &DatabaseConnectionMap, _auth: AuthInfo, work_id: i64
         .exec(&db.pg_conn)
         .await?;
     // 删除后吊销该用户全部会话：软删用户的 token 靠缓存 VO 仍能最长有效
-    // 15 天，必须立即失效。失败语义同上：存储故障向上传播（报错但库内已删）。
+    // 30 分钟，必须立即失效。失败语义同上：存储故障向上传播（报错但库内已删）。
     revoke_user_sessions(db, work_id).await?;
     Ok(())
 }

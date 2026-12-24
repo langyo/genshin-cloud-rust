@@ -417,20 +417,14 @@ async fn issue_token(
     let access_jti = Uuid::now_v7();
     let refresh_jti = Uuid::now_v7();
     let now = chrono::Utc::now();
-    let access_token = generate_token(
-        now,
-        item.id,
-        access_jti,
-        "access",
-        chrono::Duration::days(15),
-    )
-    .await?;
+    let access_token =
+        generate_token(now, item.id, access_jti, "access", EXPIRED_APPEND_DURATION).await?;
     let refresh_token = generate_token(
         now,
         item.id,
         refresh_jti,
         "refresh",
-        chrono::Duration::days(30),
+        REFRESH_APPEND_DURATION,
     )
     .await?;
 
@@ -1114,9 +1108,9 @@ pub async fn oauth_client_credentials(
     let refresh_jti = Uuid::now_v7();
     let now = chrono::Utc::now();
     let access_token =
-        generate_token(now, id, access_jti, "access", chrono::Duration::days(15)).await?;
+        generate_token(now, id, access_jti, "access", EXPIRED_APPEND_DURATION).await?;
     let _refresh_token =
-        generate_token(now, id, refresh_jti, "refresh", chrono::Duration::days(30)).await?;
+        generate_token(now, id, refresh_jti, "refresh", REFRESH_APPEND_DURATION).await?;
 
     // 对于匿名/客户端凭据，存储一个简单的标记。
     let payload = serde_json::json!({"anon": true});
@@ -1215,7 +1209,7 @@ pub async fn oauth_refresh(
         claims.sub,
         new_access_jti,
         "access",
-        chrono::Duration::days(15),
+        EXPIRED_APPEND_DURATION,
     )
     .await?;
     let refresh_token_new = generate_token(
@@ -1223,7 +1217,7 @@ pub async fn oauth_refresh(
         claims.sub,
         new_refresh_jti,
         "refresh",
-        chrono::Duration::days(30),
+        REFRESH_APPEND_DURATION,
     )
     .await?;
 
