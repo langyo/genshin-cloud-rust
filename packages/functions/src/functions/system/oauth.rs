@@ -2,7 +2,6 @@ use anyhow::{Result, anyhow};
 use once_cell::sync::Lazy;
 use std::net::SocketAddr;
 
-use redis::{AsyncTypedCommands, SetOptions};
 use sea_orm::{
     ActiveEnum,
     ActiveValue::{NotSet, Set},
@@ -28,6 +27,12 @@ use _utils::{
 /// 避免向客户端暴露 SQL / 连接等内部信息。
 fn internal_error(_err: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("Internal server error")
+}
+
+/// 会话存储无法判定存在性且实现 required：统一文案（进日志，经 `internal_error`
+/// 同款路径回给客户端的是通用文案）。带实现名，运维一眼能看出是 Redis 还是 PG。
+fn store_unavailable(store: &dyn _database::TokenStore) -> anyhow::Error {
+    anyhow!("Session store unavailable ({}: required)", store.kind())
 }
 
 /// Java `DeviceStatusEnum`（DeviceStatusEnum.java:10-14）三态在
@@ -432,20 +437,10 @@ async fn issue_token(
     let id = item.id;
     let vo: SysUserVO = item.clone().into();
 
-    // Store the session pair in Redis. With REDIS_REQUIRED=true a failed
-    // write must fail the login (a token that oauth_parse_token immediately
-    // rejects is worse than an explicit error); otherwise keep the documented
-    // best-effort degradation for e2e/dev without Redis.
-    let access_key = format!("jwt:access:{}:{}", id, access_jti);
-    let refresh_key = format!("jwt:refresh:{}:{}", id, refresh_jti);
-    store_session_pair(
-        db,
-        access_key,
-        serde_json::to_string(&vo)?,
-        refresh_key,
-        access_jti.to_string(),
-    )
-    .await?;
+    // 写入 access / refresh 两条会话。存储 required 时写入失败即登录失败
+    // （签发一个立刻就被 oauth_parse_token 拒绝的令牌比显式报错更糟）；
+    // 否则保持 e2e/dev 的尽力而为降级。
+    store_session_pair(db, id, access_jti, &serde_json::to_value(&vo)?, refresh_jti).await?;
 
     Ok(OauthLoginResponse {
         access_token,
@@ -554,38 +549,19 @@ pub async fn oauth_parse_token(
         .into());
     }
 
-    // S1：会话校验。Redis key 命中 → 放行；key 明确不存在 → 会话已被吊销
-    // （登出/踢出/改密/刷新轮换删除），必须拒绝；仅当 Redis 连接/命令失败
-    // （无法判定存在性）或未配置连接时降级 DB 校验。REDIS_REQUIRED=true 时
-    // 无论连接失败还是 db.redis_conn 为 None 一律 fail-closed，与
+    // S1：会话校验（经 `TokenStore` 端口，Redis / PG / 内存实现同语义）。
+    // 会话命中 → 以存储中缓存的 VO 为准；存储明确回答「不存在」→ 会话已被
+    // 吊销（登出/踢出/改密/刷新轮换删除），必须拒绝；仅当存储无法判定存在性
+    // （连接/命令失败或未配置）时降级 DB 校验。存储 `required()`（Redis 的
+    // `REDIS_REQUIRED=true`，PG 实现恒为 true）时无法判定一律 fail-closed，与
     // oauth_refresh_token 保持一致。
-    let redis_required = env_flag("REDIS_REQUIRED");
-    match &db.redis_conn {
-        Some(pool) => {
-            let key = format!("jwt:access:{}:{}", claims.sub, claims.jti);
-            match pool.connection().await {
-                Some(mut redis_conn) => match redis_conn.get::<String>(key).await {
-                    // 会话命中：以 Redis 中缓存的 VO 为准
-                    Ok(Some(item)) => return parse_cached_payload(&item, &claims),
-                    // 键明确不存在 = 吊销已生效（登出/踢出/改密/刷新轮换）
-                    Ok(None) => return Err(DomainError::Business("Token revoked".into()).into()),
-                    // Redis 命令失败/响应超时（连接中断等）→ 无法判定存在性
-                    Err(_) if redis_required => {
-                        return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-                    },
-                    Err(_) => {},
-                },
-                // Redis 连接失败 → 无法判定存在性
-                None if redis_required => {
-                    return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-                },
-                None => {},
-            }
-        },
-        None if redis_required => {
-            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-        },
-        None => {},
+    let store = db.token_store.as_ref();
+    let store_required = store.required();
+    match store.get_access(claims.sub, claims.jti).await {
+        Ok(Some(payload)) => return parse_cached_value(&payload, &claims),
+        Ok(None) => return Err(DomainError::Business("Token revoked".into()).into()),
+        Err(_) if store_required => return Err(store_unavailable(store)),
+        Err(_) => {},
     }
 
     // 匿名身份（sub=0）不需要也不能查库（库中无 id=0 用户），直接构造匿名 VO。
@@ -604,14 +580,16 @@ pub async fn oauth_parse_token(
     Ok((user.into(), claims))
 }
 
-/// 解析 Redis 中缓存的 access payload：`{"anon":true}`（client_credentials
+/// 解析会话存储里缓存的 access payload：`{"anon":true}`（client_credentials
 /// 发牌）→ 构造匿名 VO；否则按 `SysUserVO` 反序列化用户 VO。
-fn parse_cached_payload(item: &str, claims: &Claims) -> Result<(SysUserVO, Claims)> {
-    let value: serde_json::Value = serde_json::from_str(item)?;
+fn parse_cached_value(value: &serde_json::Value, claims: &Claims) -> Result<(SysUserVO, Claims)> {
     if value.get("anon").and_then(serde_json::Value::as_bool) == Some(true) {
         return Ok((anonymous_vo(), claims.clone()));
     }
-    Ok((serde_json::from_value::<SysUserVO>(value)?, claims.clone()))
+    Ok((
+        serde_json::from_value::<SysUserVO>(value.clone())?,
+        claims.clone(),
+    ))
 }
 
 /// 登录暴力破解限流：按 IP 固定窗口（每窗口最多 5 次口令尝试，成功登录
@@ -811,55 +789,38 @@ pub async fn refund_client_auth_attempt(
     }
 }
 
-/// 写入 access / refresh 两个会话键。`REDIS_REQUIRED=true` 时 Redis 缺失或
-/// 任一 SET 失败即返回错误（fail-closed，避免签发无法被解析的令牌）；否则
-/// 保持降级语义（e2e/dev 无 Redis 时静默跳过）。
+/// 写入 access / refresh 两条会话（TTL 与 JWT `exp` 同源）。存储 required
+/// （`REDIS_REQUIRED=true` / PG 实现）时任一写入失败即返回错误（fail-closed，
+/// 避免签发一个立刻就被拒绝的令牌）；否则保持降级语义（e2e/dev 无 Redis 时
+/// 静默跳过）。同一 jti 已存在（`Ok(false)`）在签发路径不可能发生（jti 每次新
+/// 生成），不当作错误。
 async fn store_session_pair(
     db: &DatabaseConnectionMap,
-    access_key: String,
-    access_value: String,
-    refresh_key: String,
-    refresh_value: String,
+    subject_id: i64,
+    access_jti: Uuid,
+    access_payload: &serde_json::Value,
+    refresh_jti: Uuid,
 ) -> Result<()> {
-    let required = env_flag("REDIS_REQUIRED");
-    let Some(pool) = db.redis_conn.as_ref() else {
-        if required {
-            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-        }
-        return Ok(());
-    };
-    let Some(mut redis_conn) = pool.connection().await else {
-        if required {
-            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-        }
-        return Ok(());
-    };
-    let access_res = redis_conn
-        .set_options(
-            access_key,
-            access_value,
-            SetOptions::default()
-                .conditional_set(redis::ExistenceCheck::NX)
-                .with_expiration(redis::SetExpiry::EX(
-                    EXPIRED_APPEND_DURATION.as_seconds_f32() as u64,
-                )),
-        )
-        .await;
-    let refresh_res = redis_conn
-        .set_options(
-            refresh_key,
-            refresh_value,
-            SetOptions::default()
-                .conditional_set(redis::ExistenceCheck::NX)
-                .with_expiration(redis::SetExpiry::EX(
-                    REFRESH_APPEND_DURATION.as_seconds_f32() as u64,
-                )),
-        )
-        .await;
-    if required && (access_res.is_err() || refresh_res.is_err()) {
-        return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
+    let store = db.token_store.clone();
+    let required = store.required();
+    let access_ttl =
+        std::time::Duration::from_secs(EXPIRED_APPEND_DURATION.num_seconds().max(1) as u64);
+    let refresh_ttl =
+        std::time::Duration::from_secs(REFRESH_APPEND_DURATION.num_seconds().max(1) as u64);
+    let written = async {
+        store
+            .put_access(subject_id, access_jti, access_payload, access_ttl)
+            .await?;
+        store
+            .put_refresh(subject_id, refresh_jti, access_jti, refresh_ttl)
+            .await
     }
-    Ok(())
+    .await;
+    match written {
+        Ok(_) => Ok(()),
+        Err(_) if required => Err(store_unavailable(store.as_ref())),
+        Err(_) => Ok(()),
+    }
 }
 
 /// 写登录审计日志（成功/失败统一入口）。失败路径（限流命中、用户不存在、
@@ -1253,10 +1214,8 @@ pub async fn oauth_client_credentials(
         generate_token(now, id, refresh_jti, "refresh", chrono::Duration::days(30)).await?;
 
     // 对于匿名/客户端凭据，存储一个简单的标记。
-    let payload = serde_json::to_string(&serde_json::json!({"anon": true}))?;
-    let access_key = format!("jwt:access:{}:{}", id, access_jti);
-    let refresh_key = format!("jwt:refresh:{}:{}", id, refresh_jti);
-    store_session_pair(db, access_key, payload, refresh_key, access_jti.to_string()).await?;
+    let payload = serde_json::json!({"anon": true});
+    store_session_pair(db, id, access_jti, &payload, refresh_jti).await?;
 
     Ok(OauthAnonymousResponse {
         access_token,
@@ -1319,50 +1278,29 @@ pub async fn oauth_refresh(
 
     // 降级策略（与 oauth_parse_token 一致，补齐与密码登录 issue_token 的
     // 对齐，M1）：
-    // - Redis 可达：原子 GETDEL 轮换（旧 refresh 立即作废，吊销旧 access）；
-    // - REDIS_REQUIRED=true 且 Redis 不可达：fail-closed，拒绝刷新；
-    // - REDIS_REQUIRED=false 且 Redis 不可达：降级为「只验 JWT 签名 +
-    //   token_type + 用户存在」，**不轮换**（旧 refresh token 仍有效），
-    //   直接签发新 token 对（issue_token 内部同样静默跳过 Redis 存储）。
-    let redis_required = env_flag("REDIS_REQUIRED");
-    let redis_conn = match &db.redis_conn {
-        Some(pool) => match pool.connection().await {
-            Some(conn) => Some(conn),
-            None if redis_required => {
-                return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-            },
-            None => None,
-        },
-        None if redis_required => {
-            return Err(anyhow!("Redis unavailable (REDIS_REQUIRED=true)"));
-        },
-        None => None,
+    // - 存储可达：原子认领轮换（旧 refresh 立即作废，吊销旧 access）；
+    // - 存储 required 且不可达：fail-closed，拒绝刷新；
+    // - 存储非 required 且不可达：降级为「只验 JWT 签名 + token_type + 用户
+    //   存在」，**不轮换**（旧 refresh token 仍有效），直接签发新 token 对
+    //   （issue_token 内部同样静默跳过存储）。
+    let store = db.token_store.clone();
+    let store_required = store.required();
+    let old_access_jti = match store.claim_refresh(claims.sub, claims.jti).await {
+        Ok(Some(jti)) => Some(jti),
+        // 认领成功返回 None = 凭证不存在或已被用过（轮换 / 吊销 / 登出）。
+        Ok(None) => None,
+        Err(_) if store_required => return Err(store_unavailable(store.as_ref())),
+        Err(_) => return issue_token(db, &user, device_accessible).await,
     };
-    let Some(mut redis_conn) = redis_conn else {
-        return issue_token(db, &user, device_accessible).await;
+    let Some(old_access_jti) = old_access_jti else {
+        return Err(DomainError::Business("Refresh token not found or already used".into()).into());
     };
 
-    // 原子 claim 旧 refresh key（GETDEL）：返回 None 说明 key 已不存在
-    // （已被轮换/吊销/登出），拒绝重放；同时取出配对 access_jti。
-    let refresh_key = format!("jwt:refresh:{}:{}", claims.sub, claims.jti);
-    let old_access_jti: Option<String> = redis_conn
-        .get_del(&refresh_key)
+    // 吊销旧 access token（其 jti 记录在 refresh 会话的配对字段中）。
+    store
+        .delete_access(claims.sub, old_access_jti)
         .await
         .map_err(internal_error)?;
-    if old_access_jti.is_none() {
-        return Err(DomainError::Business("Refresh token not found or already used".into()).into());
-    }
-
-    // 吊销旧 access token（其 jti 记录在 refresh key 的 value 中）
-    if let Some(old_access_jti) = old_access_jti.as_deref()
-        && !old_access_jti.is_empty()
-    {
-        let _deleted: usize = redis_conn
-            .del(format!("jwt:access:{}:{}", claims.sub, old_access_jti))
-            .await
-            .map_err(internal_error)?;
-    }
-
     // 生成新的 jti 和 token（旧 refresh 已作废：轮换后立即失效）
     let new_access_jti = Uuid::now_v7();
     let new_refresh_jti = Uuid::now_v7();
@@ -1385,36 +1323,15 @@ pub async fn oauth_refresh(
     .await?;
 
     // 写入新的 access/refresh 条目（payload 取 DB 最新用户信息，
-    // 不再依赖旧 access key 的缓存内容）
-    let access_key = format!("jwt:access:{}:{}", claims.sub, new_access_jti);
-    let refresh_key_new = format!("jwt:refresh:{}:{}", claims.sub, new_refresh_jti);
-
-    redis_conn
-        .set_options(
-            &access_key,
-            serde_json::to_string(&vo)?,
-            SetOptions::default()
-                .conditional_set(redis::ExistenceCheck::NX)
-                .with_expiration(redis::SetExpiry::EX(
-                    EXPIRED_APPEND_DURATION.as_seconds_f32() as u64,
-                )),
-        )
-        .await
-        .map_err(internal_error)?;
-
-    redis_conn
-        .set_options(
-            &refresh_key_new,
-            new_access_jti.to_string(),
-            SetOptions::default()
-                .conditional_set(redis::ExistenceCheck::NX)
-                .with_expiration(redis::SetExpiry::EX(
-                    REFRESH_APPEND_DURATION.as_seconds_f32() as u64,
-                )),
-        )
-        .await
-        .map_err(internal_error)?;
-
+    // 不再依赖旧 access 会话的缓存内容）
+    store_session_pair(
+        db,
+        claims.sub,
+        new_access_jti,
+        &serde_json::to_value(&vo)?,
+        new_refresh_jti,
+    )
+    .await?;
     Ok(OauthLoginResponse {
         access_token,
         refresh_token: refresh_token_new,
@@ -1656,12 +1573,14 @@ mod role_code_tests {
         // 里只有本用例签发令牌，不存在并发读写该变量的用例。
         // SAFETY: see above.
         unsafe { std::env::set_var("JWT_SECRET", "functions-unit-test-secret-0123456789abcdef") };
-        // Redis 缺省：`issue_token` 跳过会话键写入；`pg_conn` 是未连接的占位连接
-        // （`DatabaseConnection::default()`），签发路径不触碰它。
+        // 会话存储未配置（REDIS_REQUIRED 未开 → 降级）：`issue_token` 跳过会话
+        // 写入；`pg_conn` 是未连接的占位连接（`DatabaseConnection::default()`），
+        // 签发路径不触碰它。
         let db = DatabaseConnectionMap {
             pg_conn: sea_orm::DatabaseConnection::default(),
             redis_conn: None,
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         };
         let user = models::system::sys_user::Model {
             version: 1,

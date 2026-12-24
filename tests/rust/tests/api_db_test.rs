@@ -2943,6 +2943,7 @@ async fn area_writes_invalidate_binary_doc_cache() {
             pg_conn: db,
             redis_conn: Some(_database::RedisPool::Client(redis_client.clone())),
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         }
     };
 

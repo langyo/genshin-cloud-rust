@@ -206,7 +206,7 @@ Root-mounted, unauthenticated endpoints for probes and Prometheus scrapers:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Liveness/readiness probe: `SELECT 1` against Postgres and `PING` against Redis when configured. Unreachable DB → 503 `{"status":"unavailable","db":false,...}`; unreachable Redis → 200 `{"status":"degraded",...}` (503 `{"status":"unavailable",...}` when `REDIS_REQUIRED=true`); unconfigured Redis is reported as `"redis":null` (not participating). |
+| `GET /health` | Liveness/readiness probe: `SELECT 1` against Postgres, a ping against the session store (`SESSION_STORE`, reported as `"sessionStore":{"kind":...,"ok":...}`) and `PING` against Redis when configured. Unreachable DB → 503 `{"status":"unavailable","db":false,...}`; a session store that is `required` (`pg` always; `redis` under `REDIS_REQUIRED=true`) and unreachable → 503 `{"status":"unavailable",...}`; otherwise an unreachable session store or Redis → 200 `{"status":"degraded",...}`; unconfigured Redis is reported as `"redis":null` (not participating). |
 | `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): request counter `http_requests_total{method,status}` and latency histogram `http_request_duration_seconds{method}`. **Deployment-network sources only** (loopback / RFC 1918 / 100.64/10 / link-local, plus IPv6 loopback / fc00::/7 / fe80::/10); public sources get a bare 404, indistinguishable from nginx blocking the path. |
 
 HTTP access logs are emitted at info level with method, path, status and duration (target `genshin_cloud::access`).

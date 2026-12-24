@@ -20,6 +20,8 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 env_logger = { workspace = true }
+kirino = { workspace = true }
+lacrymira-pg = { workspace = true }
 log = { workspace = true }
 minio = { workspace = true }
 once_cell = { workspace = true }

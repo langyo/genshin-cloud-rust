@@ -110,17 +110,30 @@ call the raw `Entity::find()` / `Entity::update()` / `Entity::delete()`.
 ## Redis and MinIO integration points
 
 Both are provisioned in `database::init_db_conn()` and live on the same
-`DatabaseConnectionMap` as the Postgres connection:
+`DatabaseConnectionMap` as the Postgres connection, next to the session store
+(`token_store`, see below):
+
+- **Session store** (`token_store`, `SESSION_STORE`) — the server-side state of
+
+every access / refresh token (`jti`). Each authenticated request checks that
+the jti still exists; a missing entry means revoked (logout / kick-out /
+password change / refresh rotation), and a store that cannot answer is
+closed (reject) when the implementation is `required`. Three implementations
+behind one `TokenStore` port: `pg` (Kirino's PostgreSQL session and
+single-use-credential stores on the business pool — tables `rbac_sessions`,
+`kirino_subject_versions`, `oauth_refresh_tokens` created by the migrations;
+survives restarts, consistent across replicas, always fail-closed), `redis`
+(the historical `jwt:access:*` / `jwt:refresh:*` keys, governed by
+`REDIS_REQUIRED`) and `memory` (single-process reference, tests only).
 
 - **Redis** (`redis_conn`) — hot cache for the read-heavy front-end APIs.
 
-It stores the OAuth session entries (`jwt:access:*` / `jwt:refresh:*`, which
-power token lookup, kick-out, and revocation), backs the login rate limiter,
-and holds the BinaryMD5 second-level result cache (`binmd5:result:*` with
-epoch-based invalidation; see
+It backs the login rate limiter and holds the BinaryMD5 second-level result
+cache (`binmd5:result:*` with epoch-based invalidation; see
 [BinaryMD5 archive export](../designs/binarymd5-archive-export.md)). The
 admin `cache` domain (`routes/api/cache/`) exposes DELETE endpoints that
-flush these caches.
+flush these caches. With `SESSION_STORE=redis` it also holds the session
+entries described above.
 
 - **MinIO** (`minio_conn`) — S3-compatible object storage (any compatible
   store works, e.g. RustFS). On startup the `images` and `bz2doc` buckets are

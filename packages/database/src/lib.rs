@@ -4,6 +4,9 @@
 #![allow(clippy::module_inception)]
 
 pub mod models;
+pub mod token_store;
+
+pub use token_store::{SharedTokenStore, TokenStore};
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
@@ -14,8 +17,13 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Tra
 #[derive(Debug, Clone)]
 pub struct DatabaseConnectionMap {
     pub pg_conn: DatabaseConnection,
+    /// 限流计数 / BinaryMD5 档案缓存的跨副本共享层。会话状态**不**在这里——
+    /// 在 [`Self::token_store`]。
     pub redis_conn: Option<RedisPool>,
     pub minio_conn: Option<minio::s3::MinioClient>,
+    /// 鉴权会话的服务端状态（access / refresh jti），每次鉴权必查。
+    /// 由 `SESSION_STORE` 选实现，见 [`token_store`]。
+    pub token_store: SharedTokenStore,
 }
 
 /// Redis 连接池（round-7 R-1：连接复用 + 命令超时）。
@@ -385,11 +393,55 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
     // ── MinIO (optional — graceful degradation for e2e mode) ───────────────
     let minio_conn = build_minio_conn().await;
 
+    // ── 会话存储 ───────────────────────────────────────────────────────────
+    let token_store = build_token_store(&pg_conn, redis_conn.clone()).await?;
+
     Ok(DatabaseConnectionMap {
         pg_conn,
         redis_conn,
         minio_conn,
+        token_store,
     })
+}
+
+/// `SESSION_STORE` 的取值：`pg`（Kirino 的 PostgreSQL 会话存储）| `redis`（历史
+/// 键值实现）| `memory`（单进程参考实现）。未设置按 `redis`——与引入端口之前
+/// 的行为逐字一致，切换默认值留给后续 PR。
+pub fn session_store_kind_from_env() -> String {
+    std::env::var("SESSION_STORE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "redis".into())
+}
+
+/// 按 `SESSION_STORE` 构造会话存储。`pg` 的失败（锚点表建不起来、连接池不可
+/// 用）直接上抛——PG 本就是必需组件，带着坏掉的会话存储启动等于放行一切。
+async fn build_token_store(
+    pg_conn: &DatabaseConnection,
+    redis_conn: Option<RedisPool>,
+) -> Result<SharedTokenStore> {
+    use token_store::{InMemoryTokenStore, PgTokenStore, RedisTokenStore};
+
+    let kind = session_store_kind_from_env();
+    let store: SharedTokenStore = match kind.as_str() {
+        "pg" | "postgres" => Arc::new(PgTokenStore::new(pg_conn).await?),
+        "redis" => Arc::new(RedisTokenStore::new(redis_conn)),
+        "memory" => Arc::new(InMemoryTokenStore::new()),
+        other => {
+            return Err(anyhow!(
+                "Invalid SESSION_STORE '{other}' (expected pg | redis | memory)"
+            ));
+        },
+    };
+    info!("Session store is ready ({kind}: {})", store.kind());
+    Ok(store)
+}
+
+/// 测试用：未配置任何后端的会话存储（= 重构前 `redis_conn: None` 的语义——
+/// 所有操作「无法判定」，由 `REDIS_REQUIRED` 决定降级还是拒绝）。
+pub fn unconfigured_token_store() -> SharedTokenStore {
+    Arc::new(token_store::RedisTokenStore::new(None))
 }
 
 /// MinIO 单次调用的死限（round-7 R-2）：minio crate 内部 reqwest 只设

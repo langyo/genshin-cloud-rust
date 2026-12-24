@@ -16,7 +16,7 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     // SysUserListVo = Java `SysUserVo` 的完整 12 字段（列表端点与 do_get_info
-    // 共用）；`SysUserVO` 仍作为 JWT/Redis 会话载荷在别处使用。
+    // 共用）；`SysUserVO` 仍作为 JWT / 会话存储的载荷在别处使用。
     models::{CommonResponse, PageWindow, Pagination, SysUserListVo},
     text::escape_like,
     types::{AccessPolicyItemEnum, SystemUserRole},
@@ -656,64 +656,32 @@ pub async fn do_list(
     )))
 }
 
-/// 吊销指定用户的全部 Redis 会话（jwt:access:{uid}:* / jwt:refresh:{uid}:*）。
+/// 吊销指定用户的全部会话（access / refresh 两类 jti，经 `TokenStore` 端口）。
 ///
 /// 供 do_kick_out / 删号 / 降权 / 改密共用：这些操作之后旧会话必须立即失效，
-/// 否则 Redis 中缓存的用户 VO 快照最长还能续命 15 天（被删/降权用户继续持有
-/// 旧权限、改密后旧设备仍可访问）。用 SCAN + pipeline 而非 KEYS：KEYS 会阻塞
-/// Redis 主线程（大 key 空间下长时间阻塞），SCAN 按游标分批遍历，收集后一次
-/// pipeline 删除。
+/// 否则会话存储里缓存的用户 VO 快照最长还能续命到 token 过期（被删/降权用户
+/// 继续持有旧权限、改密后旧设备仍可访问）。各实现自己的撤销原语：Redis 是
+/// SCAN + pipeline DEL（不用 KEYS，避免阻塞主线程），PG 是 Kirino 的
+/// `end_sessions_and_bump_version`（删行 + 推进 subject 版本锚点，旧 refresh
+/// 会话随之判失效）。
 ///
-/// Redis 不可用时**不再静默成功**（round-9 P2）：吊销是「降权 / 改密 / 删号 /
+/// 存储不可用时**不再静默成功**（round-9 P2）：吊销是「降权 / 改密 / 删号 /
 /// 踢出」这几条安全路径的唯一生效手段，调用方据此判断操作是否真的落地。
-/// `REDIS_REQUIRED=true` 时连不上 Redis 直接返回错误（调用方随之上抛，管理端
-/// 看到失败而不是假的成功）；未强制时降级但打 ERROR 日志，让运维能在日志里
-/// 发现「这次吊销没生效」，而不是无声无息。
+/// 存储 `required()`（`REDIS_REQUIRED=true` / PG 实现）时连不上直接返回错误
+/// （调用方随之上抛，管理端看到失败而不是假的成功）；未强制时降级但打 ERROR
+/// 日志，让运维能在日志里发现「这次吊销没生效」，而不是无声无息。
 pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i64) -> Result<()> {
-    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
-    let Some(pool) = &db.redis_conn else {
-        return revoke_unavailable(user_id, redis_required, "no Redis connection configured");
-    };
-    let Some(mut redis_conn) = pool.connection().await else {
-        return revoke_unavailable(user_id, redis_required, "Redis connection failed");
-    };
-
-    let access_prefix = format!("jwt:access:{user_id}:*");
-    let refresh_prefix = format!("jwt:refresh:{user_id}:*");
-    // round-12 F12-07：命令级失败（SCAN 被拒 / DEL 管道失败）与「连不上 Redis」
-    // 同样对待（round-10 N-15）：`REDIS_REQUIRED` 开启时最后上抛，否则降级并记
-    // ERROR。失败**不提前 return**——降级分支下还要继续清第二个 prefix，否则
-    // access 失败会连带跳过 refresh 前缀。
-    let mut failure: Option<String> = None;
-    for prefix in [access_prefix, refresh_prefix] {
-        let keys = match scan_keys(&mut redis_conn, &prefix).await {
-            Ok(keys) => keys,
-            Err(error) => {
-                failure = Some(format!("SCAN {prefix} failed: {error}"));
-                continue;
-            },
-        };
-        if keys.is_empty() {
-            continue;
-        }
-        let mut pipe = redis::pipe();
-        for k in &keys {
-            pipe.cmd("DEL").arg(k);
-        }
-        if let Err(error) = pipe.query_async::<()>(&mut redis_conn).await {
-            failure = Some(format!("DEL failed: {error}"));
-        }
+    let store = db.token_store.as_ref();
+    match store.revoke_all(user_id).await {
+        Ok(()) => Ok(()),
+        Err(error) => revoke_unavailable(user_id, store.required(), &format!("{error:#}")),
     }
-    if let Some(reason) = failure {
-        return revoke_unavailable(user_id, redis_required, &reason);
-    }
-    Ok(())
 }
 
-/// 吊销无法执行时的统一处置：`REDIS_REQUIRED=true` → 返回错误（让上层操作失败，
+/// 吊销无法执行时的统一处置：存储 required → 返回错误（让上层操作失败，
 /// 避免「改密成功但旧令牌仍有效」）；否则降级并打 ERROR 日志。
-fn revoke_unavailable(user_id: i64, redis_required: bool, reason: &str) -> Result<()> {
-    if redis_required {
+fn revoke_unavailable(user_id: i64, required: bool, reason: &str) -> Result<()> {
+    if required {
         return Err(anyhow!(
             "cannot revoke sessions for user {user_id}: {reason}"
         ));
@@ -721,7 +689,7 @@ fn revoke_unavailable(user_id: i64, redis_required: bool, reason: &str) -> Resul
     tracing::error!(
         user_id,
         reason,
-        "session revocation could not reach Redis; stale tokens stay valid until expiry"
+        "session revocation could not reach the session store; stale tokens stay valid until expiry"
     );
     Ok(())
 }
@@ -740,31 +708,6 @@ pub async fn do_kick_out(
     // 通知该用户的在线连接立即下线（对齐 Java SysUserController）
     super::super::ws::ws_send_to_users(&[work_id], "UserKickedOut", serde_json::Value::Null);
     Ok(())
-}
-
-/// 用 SCAN 游标分批收集匹配 pattern 的 key（不阻塞 Redis 主线程）。
-async fn scan_keys(
-    redis_conn: &mut redis::aio::ConnectionManager,
-    pattern: &str,
-) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
-    let mut cursor: u64 = 0;
-    loop {
-        let (next, batch): (u64, Vec<String>) = redis::cmd("SCAN")
-            .arg(cursor)
-            .arg("MATCH")
-            .arg(pattern)
-            .arg("COUNT")
-            .arg(500)
-            .query_async(redis_conn)
-            .await?;
-        keys.extend(batch);
-        cursor = next;
-        if cursor == 0 {
-            break;
-        }
-    }
-    Ok(keys)
 }
 
 #[cfg(test)]

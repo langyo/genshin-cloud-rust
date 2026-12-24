@@ -62,6 +62,7 @@ fn global_auth_db() -> Arc<_database::DatabaseConnectionMap> {
         pg_conn: database.into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 
@@ -70,6 +71,7 @@ fn handler_db() -> _router::routes::SharedDb {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 

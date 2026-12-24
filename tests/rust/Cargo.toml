@@ -269,3 +269,11 @@ path = "tests/pagination_test.rs"
 [[test]]
 name = "login_policy_db"
 path = "tests/login_policy_db_test.rs"
+
+# PostgreSQL session store (SESSION_STORE=pg): the TokenStore contract against
+# a live Postgres through Kirino's DbSessionStore / DbConsumableStore, with the
+# tables built from the migration's own DDL. Same GCS_TEST_DB gate as the other
+# *_db suites; part of the CI `DB integration` job. Skips without a database.
+[[test]]
+name = "session_store_db"
+path = "tests/session_store_db_test.rs"
