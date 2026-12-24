@@ -43,7 +43,6 @@ allow = [
     "bzip2-1.0.6",        # libbz2-rs-sys (via bzip2)
     "NCSA",               # libfuzzer-sys (via image/ravif)
     "CDLA-Permissive-2.0", # webpki-roots / webpki-root-certs (via sqlx, reqwest)
-    "BSL-1.0",            # xxhash-rust (via redis)
     # Synthetic Source License 1.0: the org's own license (celestia-island),
     # carried by kirino / lacrymira — the PostgreSQL session store behind
     # SESSION_STORE=pg. The crates ship only a license-file, so cargo-deny

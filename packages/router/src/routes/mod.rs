@@ -95,8 +95,8 @@ pub fn status_error(code: u16, message: impl Into<String>) -> RouteError {
 ///    原文案，Java `RestException` 契约）；`BadRequest(msg)` → 真实 400 +
 ///    R 包装；`Forbidden(msg)` → 真实 403 + R 包装。
 /// 2. **内部错误类型**：链上任一层可 downcast 为 `sea_orm::DbErr` /
-///    `redis::RedisError` / `reqwest::Error` / `std::io::Error` /
-///    `minio::s3::error::Error` —— 记完整错误链日志，向客户端返回通用
+///    `reqwest::Error` / `std::io::Error` / `minio::s3::error::Error` ——
+///    记完整错误链日志，向客户端返回通用
 ///    「请求失败」（Java 同文案），不泄露 SQL / 连接 / 存储等内部细节。
 /// 3. **兜底**：既非领域错误也非内部类型（未迁移到 `DomainError` 的
 ///    角落）→ 保持旧行为，`route_error(原文)` 返回最外层文案。
@@ -136,7 +136,6 @@ pub fn internal_error<E: Into<anyhow::Error>>(e: E) -> RouteError {
 fn chain_contains_internal(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<sea_orm::DbErr>().is_some()
-            || cause.downcast_ref::<redis::RedisError>().is_some()
             || cause.downcast_ref::<reqwest::Error>().is_some()
             || cause.downcast_ref::<std::io::Error>().is_some()
             || cause.downcast_ref::<minio::s3::error::Error>().is_some()

@@ -25,7 +25,6 @@ lacrymira-pg = { workspace = true }
 log = { workspace = true }
 minio = { workspace = true }
 once_cell = { workspace = true }
-redis = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

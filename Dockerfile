@@ -83,7 +83,7 @@ COPY --from=builder /usr/local/bin/_router /usr/local/bin/_router
 ENV RUST_LOG=info
 EXPOSE 80
 
-# Pure-compute probe: JWKS needs no DB/Redis, so it isolates "process alive".
+# Pure-compute probe: JWKS needs no DB, so it isolates "process alive".
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD wget -q --spider "http://127.0.0.1:${PORT:-80}/.well-known/jwks.json" || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "_router"]

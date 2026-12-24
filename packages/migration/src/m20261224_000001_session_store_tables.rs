@@ -4,7 +4,9 @@
 //! `TokenStore` 端口后可以用 Kirino 的 PostgreSQL 会话 / 单次凭证存储承载。
 //! Kirino 的 `DbSessionStore` **读写 `rbac_sessions` 但不建它**（它的
 //! `ensure_schema` 只建版本锚点表 `kirino_subject_versions`），设计上由宿主的
-//! 迁移建表，这样应用角色不必持有 DDL 权限。本迁移就是那份宿主 DDL：
+//! 迁移建表，这样应用角色不必持有 DDL 权限。本迁移就是那份宿主 DDL（文本定义在
+//! `_database::token_store::SESSION_TABLES_DDL`，运行期预热 `ensure_session_tables`
+//! 在缺表时复用同一份——迁移已建表时它只探测，不发 DDL）：
 //!
 //! - **幂等**：全部 `IF NOT EXISTS`。Kirino 自带的 `ensure_schema`（咨询锁预热）
 //!   在表已存在时是 no-op，两条路径互不冲突。
@@ -26,41 +28,10 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
-/// 三张表的 DDL，`{schema}` 为占位符（由 [`ddl_for`] 填入经 `default_schema()`
-/// 校验的 schema 名）。留成常量是为了让下方测试能直接对照 DDL 文本。
-pub const TABLES_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "{schema}"."rbac_sessions" (
-    "id"           uuid        NOT NULL,
-    "subject_id"   text        NOT NULL,
-    "active_roles" jsonb       NOT NULL,
-    "context"      jsonb,
-    "version"      int8        NOT NULL DEFAULT 0,
-    "expires_at"   timestamptz NOT NULL,
-    "created_at"   timestamptz NOT NULL DEFAULT now(),
-    "updated_at"   timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY ("id")
-);
-CREATE INDEX IF NOT EXISTS "idx_rbac_sessions_subject" ON "{schema}"."rbac_sessions" ("subject_id");
-CREATE INDEX IF NOT EXISTS "idx_rbac_sessions_expires" ON "{schema}"."rbac_sessions" ("expires_at");
-CREATE TABLE IF NOT EXISTS "{schema}"."kirino_subject_versions" (
-    "subject_id" text        NOT NULL,
-    "version"    int8        NOT NULL,
-    "updated_at" timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY ("subject_id")
-);
-CREATE TABLE IF NOT EXISTS "{schema}"."oauth_refresh_tokens" (
-    "fingerprint" text        NOT NULL,
-    "payload"     jsonb       NOT NULL,
-    "expires_at"  int8        NOT NULL,
-    "created_at"  timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY ("fingerprint")
-);
-CREATE INDEX IF NOT EXISTS "idx_oauth_refresh_tokens_expires" ON "{schema}"."oauth_refresh_tokens" ("expires_at");
-"#;
-
-/// 把 schema 名填进 [`TABLES_DDL`]。
-pub fn ddl_for(schema: &str) -> String {
-    TABLES_DDL.replace("{schema}", schema)
-}
+/// 三张表的 DDL 与 `ddl_for` 定义在 `_database::token_store`——迁移与运行期预热
+/// （`_database::token_store::ensure_session_tables`）必须共用同一份 DDL。这里
+/// 原名重导出，便于下方单元测试与 `session_store_db` 测试按迁移侧的名字引用。
+pub use _database::token_store::{SESSION_TABLES_DDL as TABLES_DDL, session_tables_ddl as ddl_for};
 
 /// `down` 的删表顺序（三张表之间没有外键，顺序只为可读）。
 const DOWN_ORDER: [&str; 3] = [
@@ -161,6 +132,28 @@ mod tests {
             vec!["fingerprint", "payload", "expires_at", "created_at"]
         );
         assert!(squeeze(&ddl).contains("\"expires_at\" int8 NOT NULL, \"created_at\" timestamptz"));
+    }
+
+    /// DDL 原文逐条语句都必须以 SQL 关键字开头：`contains` 式断言查不出「语句前面
+    /// 多了个引号」这类语法错误（CI 真库上曾因 `r#""CREATE ...` 直接语法报错）。
+    #[test]
+    fn every_statement_starts_with_a_keyword() {
+        let ddl = ddl_for("demo");
+        assert!(
+            ddl.starts_with("CREATE TABLE IF NOT EXISTS \"demo\".\"rbac_sessions\" ("),
+            "first statement must be the rbac_sessions CREATE TABLE: {ddl}"
+        );
+        for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            assert!(
+                statement.starts_with("CREATE TABLE IF NOT EXISTS \"demo\".\"")
+                    || statement.starts_with("CREATE INDEX IF NOT EXISTS \""),
+                "statement does not start with a keyword: {statement}"
+            );
+            assert!(
+                !statement.ends_with('"'),
+                "statement must not end with a stray quote: {statement}"
+            );
+        }
     }
 
     /// `down` 删的恰好是 `up` 建的三张表——迁移链测试要求每条迁移可撤销。

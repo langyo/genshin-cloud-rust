@@ -624,12 +624,6 @@ async fn dummy_password_hash() -> String {
         .clone()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CounterSource {
-    Redis,
-    Local,
-}
-
 /// 清理窗口已过期的限流条目（防止 `LOGIN_FAILURES` 按唯一 IP 无限累积）。
 fn sweep_stale_login_failures(map: &mut std::collections::HashMap<String, (u32, i64)>, now: i64) {
     map.retain(|_, (_, window_start)| {
@@ -645,68 +639,7 @@ fn client_auth_fail_key(ip: SocketAddr) -> String {
     format!("oauth_client_auth_fail:{}", ip.ip())
 }
 
-/// Redis 原子占位：`SET key 1 NX EX <window>` 建立固定窗口，已有键只 `INCR`
-/// 不续期（锚定首次尝试）；仅当 INCR 返回 1（键在 SET 与 INCR 之间过期被
-/// 重建）时补一次 EXPIRE。返回 None 表示 Redis 不可用/命令失败，由调用方
-/// 降级。
-async fn reserve_counter_redis(
-    db: &DatabaseConnectionMap,
-    key: String,
-    window_secs: u64,
-) -> Option<u32> {
-    let mut conn = db.redis_conn.as_ref()?.connection().await?;
-    let created: bool = redis::cmd("SET")
-        .arg(&key)
-        .arg(1)
-        .arg("NX")
-        .arg("EX")
-        .arg(window_secs)
-        .query_async(&mut conn)
-        .await
-        .ok()?;
-    let count: u32 = if created {
-        1
-    } else {
-        let n: i64 = redis::cmd("INCR")
-            .arg(&key)
-            .query_async(&mut conn)
-            .await
-            .ok()?;
-        if n == 1 {
-            let _: i64 = redis::cmd("EXPIRE")
-                .arg(&key)
-                .arg(window_secs)
-                .query_async(&mut conn)
-                .await
-                .ok()?;
-        }
-        n.max(0) as u32
-    };
-    Some(count)
-}
-
-/// 退还一次占位（成功不消耗配额）。Lua 保证键已过期时不会 DECR 出一个
-/// 无 TTL 的负计数键。
-async fn refund_counter_redis(db: &DatabaseConnectionMap, key: String) {
-    let Some(pool) = db.redis_conn.as_ref() else {
-        return;
-    };
-    let Some(mut conn) = pool.connection().await else {
-        return;
-    };
-    const REFUND_SCRIPT: &str = r#"local v = redis.call('GET', KEYS[1])
-if v and tonumber(v) and tonumber(v) > 0 then
-  return redis.call('DECR', KEYS[1])
-end
-return 0"#;
-    let _: Result<i64, redis::RedisError> = redis::cmd("EVAL")
-        .arg(REFUND_SCRIPT)
-        .arg(1)
-        .arg(key)
-        .query_async(&mut conn)
-        .await;
-}
-
+/// 进程内占位：计数 +1 并返回当前计数，窗口自首次尝试起算（不续期）。
 fn reserve_counter_local(key: &str, window_secs: u64) -> u32 {
     let now = chrono::Utc::now().timestamp();
     let mut map = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -733,23 +666,14 @@ fn refund_counter_local(key: &str) {
     }
 }
 
-/// 在口令校验前原子占用一次尝试额度；返回 (当前计数, 计数来源)。
-async fn reserve_login_attempt(db: &DatabaseConnectionMap, ip: SocketAddr) -> (u32, CounterSource) {
-    match reserve_counter_redis(db, login_fail_key(ip), LOGIN_RATE_LIMIT_WINDOW_SECS).await {
-        Some(count) => (count, CounterSource::Redis),
-        None => (
-            reserve_counter_local(&login_fail_key(ip), LOGIN_RATE_LIMIT_WINDOW_SECS),
-            CounterSource::Local,
-        ),
-    }
+/// 在口令校验前占用一次尝试额度（单实例计数）；返回当前计数。
+fn reserve_login_attempt(ip: SocketAddr) -> u32 {
+    reserve_counter_local(&login_fail_key(ip), LOGIN_RATE_LIMIT_WINDOW_SECS)
 }
 
 /// 成功登录后归还占位（不消耗本窗口额度）。
-async fn refund_login_attempt(db: &DatabaseConnectionMap, ip: SocketAddr, source: CounterSource) {
-    match source {
-        CounterSource::Redis => refund_counter_redis(db, login_fail_key(ip)).await,
-        CounterSource::Local => refund_counter_local(&login_fail_key(ip)),
-    }
+fn refund_login_attempt(ip: SocketAddr) {
+    refund_counter_local(&login_fail_key(ip));
 }
 
 /// `/oauth/token` 客户端鉴权的失败限流（round-7 A-2）：客户端凭据随前端
@@ -761,34 +685,15 @@ async fn refund_login_attempt(db: &DatabaseConnectionMap, ip: SocketAddr, source
 pub const CLIENT_AUTH_FAIL_LIMIT_PER_MINUTE: u32 = 60;
 const CLIENT_AUTH_FAIL_WINDOW_SECS: u64 = 60;
 
-/// 在客户端鉴权前原子占用一次额度；返回 (当前计数, 计数来源)。
-pub async fn reserve_client_auth_attempt(
-    db: &DatabaseConnectionMap,
-    ip: SocketAddr,
-) -> (u32, CounterSource) {
-    let key = client_auth_fail_key(ip);
-    match reserve_counter_redis(db, key.clone(), CLIENT_AUTH_FAIL_WINDOW_SECS).await {
-        Some(count) => (count, CounterSource::Redis),
-        None => (
-            reserve_counter_local(&key, CLIENT_AUTH_FAIL_WINDOW_SECS),
-            CounterSource::Local,
-        ),
-    }
+/// 在客户端鉴权前占用一次额度（单实例计数）；返回当前计数。
+pub fn reserve_client_auth_attempt(ip: SocketAddr) -> u32 {
+    reserve_counter_local(&client_auth_fail_key(ip), CLIENT_AUTH_FAIL_WINDOW_SECS)
 }
 
 /// 客户端鉴权成功后归还占位（不消耗本窗口额度）。
-pub async fn refund_client_auth_attempt(
-    db: &DatabaseConnectionMap,
-    ip: SocketAddr,
-    source: CounterSource,
-) {
-    let key = client_auth_fail_key(ip);
-    match source {
-        CounterSource::Redis => refund_counter_redis(db, key).await,
-        CounterSource::Local => refund_counter_local(&key),
-    }
+pub fn refund_client_auth_attempt(ip: SocketAddr) {
+    refund_counter_local(&client_auth_fail_key(ip));
 }
-
 /// 写入 access / refresh 两条会话（TTL 与 JWT `exp` 同源）。存储 required
 /// （`REDIS_REQUIRED=true` / PG 实现）时任一写入失败即返回错误（fail-closed，
 /// 避免签发一个立刻就被拒绝的令牌）；否则保持降级语义（e2e/dev 无 Redis 时
@@ -878,7 +783,7 @@ pub async fn oauth_password_login(
 ) -> Result<OauthLoginResponse> {
     // 在用户名查询与 bcrypt 之前原子占用一次尝试额度：并发请求不能一起
     // 通过「失败计数尚未落账」的窗口；成功登录随后退还占位。
-    let (attempts, counter_source) = reserve_login_attempt(db, ip).await;
+    let attempts = reserve_login_attempt(ip);
     if attempts > LOGIN_RATE_LIMIT_PER_MINUTE {
         // 限流命中同样记失败审计（user_id 未知，记 None），但仅在本窗口
         // **首次超额**时落一条（round-7 A-1：被拒请求逐条 INSERT 会让
@@ -916,7 +821,7 @@ pub async fn oauth_password_login(
 
     match &ret {
         Ok(outcome) => {
-            refund_login_attempt(db, ip, counter_source).await;
+            refund_login_attempt(ip);
             // 登录成功：is_error = !isDeviceAccessible（Java
             // AuthorizationServerConfiguration.java:84），accessPaths 填逐策略结果。
             // 审计落库失败不得让已签发令牌的登录翻成 500（round-8 P3-07）：
@@ -1198,7 +1103,7 @@ pub async fn oauth_client_credentials(
 ) -> Result<OauthAnonymousResponse> {
     // 公开端点限流：每 IP 每分钟最多 60 次匿名发牌（签发含 JWT 生成，
     // 不限量时是公开的 CPU 消耗面）。
-    super::rate_limit::enforce_ip_rate_limit(db, "oauth_cc", ip, 60, 60).await?;
+    super::rate_limit::enforce_ip_rate_limit("oauth_cc", ip.ip(), 60, 60).await?;
     // 使用系统匿名用户 id = 0 表示客户端凭据/匿名访问
     let id: i64 = 0;
 
@@ -1243,7 +1148,7 @@ pub async fn oauth_refresh(
 ) -> Result<OauthLoginResponse> {
     // 公开端点限流：每 IP 每分钟最多 60 次刷新尝试（refresh_token 是
     // 可猜测凭据，先于任何 JWT 验签/DB 工作拒绝滥用）。
-    super::rate_limit::enforce_ip_rate_limit(db, "oauth_refresh", ip, 60, 60).await?;
+    super::rate_limit::enforce_ip_rate_limit("oauth_refresh", ip.ip(), 60, 60).await?;
     // 验证传入的 refresh token 并获取 claims
     let claims = verify_token(&refresh_token).await?;
 
@@ -1573,12 +1478,10 @@ mod role_code_tests {
         // 里只有本用例签发令牌，不存在并发读写该变量的用例。
         // SAFETY: see above.
         unsafe { std::env::set_var("JWT_SECRET", "functions-unit-test-secret-0123456789abcdef") };
-        // 会话存储未配置（REDIS_REQUIRED 未开 → 降级）：`issue_token` 跳过会话
-        // 写入；`pg_conn` 是未连接的占位连接（`DatabaseConnection::default()`），
-        // 签发路径不触碰它。
+        // 进程内会话存储：`issue_token` 把会话写进内存；`pg_conn` 是未连接的
+        // 占位连接（`DatabaseConnection::default()`），签发路径不触碰它。
         let db = DatabaseConnectionMap {
             pg_conn: sea_orm::DatabaseConnection::default(),
-            redis_conn: None,
             minio_conn: None,
             token_store: _database::unconfigured_token_store(),
         };

@@ -274,7 +274,7 @@ pub async fn do_register_qq_with_fetcher(
     // 公开端点限流：每 IP 每小时最多 10 次注册。注册路径含外部请求 +
     // bcrypt cost-12（~250ms CPU），无限流时是公开的 CPU 放大面，先于
     // 任何 DB/网络工作拒绝滥用。
-    super::rate_limit::enforce_ip_rate_limit(db, "register_qq", ip, 10, 3600).await?;
+    super::rate_limit::enforce_ip_rate_limit("register_qq", ip.ip(), 10, 3600).await?;
 
     // (1) Java UserUtils.checkRegisterParamEmpty：username 或 password 空白即拒绝
     let (Some(qq), Some(password)) = (non_blank(username), non_blank(password)) else {
@@ -443,14 +443,14 @@ pub async fn do_update(
 
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 角色变更（仅 Admin 操作生效）后吊销该用户全部会话：被降权/换角的
-    // 用户不得继续持有旧角色权限（Redis VO 快照最长 15 天）。
+    // 用户不得继续持有旧角色权限（会话里缓存的 VO 快照最长 15 天）。
     //
     // 失败语义（round-9 P2 / round-10 N-06/N-15）：`revoke_user_sessions` 在
-    // `REDIS_REQUIRED` 开启（部署默认）时把 Redis 故障作为错误向上传播——
-    // 先落库后吊销，接口因此会「报错但角色已改」。**重试并不能补吊销**：
-    // 第二次调用时 `old_role == rid`，不会再次进入这里。所以这里报错的意义
-    // 是让运维在 Redis 恢复后手工执行一次吊销（`revoke_user_sessions`），
-    // 而不是假装成功。真正的原子化需要把会话存储并入 DB 事务，属后续改造。
+    // PG 会话存储下把存储故障作为错误向上传播——先落库后吊销，接口因此会
+    // 「报错但角色已改」。**重试并不能补吊销**：第二次调用时
+    // `old_role == rid`，不会再次进入这里。所以这里报错的意义是让运维在
+    // 存储恢复后手工执行一次吊销（`revoke_user_sessions`），而不是假装成功。
+    // 真正的原子化需要把会话吊销并入同一 DB 事务，属后续改造。
     if is_admin
         && let Some(rid) = role_id
         && old_role != rid
@@ -515,8 +515,7 @@ pub async fn do_update_password(
     am.password = Set(new_password_hash);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
     // 改密成功后吊销该用户全部会话（含其他设备）：已签发 token 一律失效。
-    // 失败语义同 `do_update`：`REDIS_REQUIRED` 开启时 Redis 故障向上传播
-    //（报错但库内已改），关闭时降级并在日志里记 ERROR。
+    // 失败语义同 `do_update`：PG 会话存储的故障向上传播（报错但库内已改）。
     revoke_user_sessions(db, user_id).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -560,9 +559,8 @@ pub async fn do_delete(db: &DatabaseConnectionMap, _auth: AuthInfo, work_id: i64
     sys_user_model::Entity::delete_safety_by_id(work_id)?
         .exec(&db.pg_conn)
         .await?;
-    // 删除后吊销该用户全部 Redis 会话：软删用户的 token 靠缓存 VO 仍能
-    // 最长有效 15 天，必须立即失效。失败语义同上：`REDIS_REQUIRED` 开启时
-    // 向上传播（报错但库内已删），关闭时降级并记 ERROR。
+    // 删除后吊销该用户全部会话：软删用户的 token 靠缓存 VO 仍能最长有效
+    // 15 天，必须立即失效。失败语义同上：存储故障向上传播（报错但库内已删）。
     revoke_user_sessions(db, work_id).await?;
     Ok(())
 }
@@ -660,16 +658,15 @@ pub async fn do_list(
 ///
 /// 供 do_kick_out / 删号 / 降权 / 改密共用：这些操作之后旧会话必须立即失效，
 /// 否则会话存储里缓存的用户 VO 快照最长还能续命到 token 过期（被删/降权用户
-/// 继续持有旧权限、改密后旧设备仍可访问）。各实现自己的撤销原语：Redis 是
-/// SCAN + pipeline DEL（不用 KEYS，避免阻塞主线程），PG 是 Kirino 的
+/// 继续持有旧权限、改密后旧设备仍可访问）。PG 实现的撤销原语是 Kirino 的
 /// `end_sessions_and_bump_version`（删行 + 推进 subject 版本锚点，旧 refresh
 /// 会话随之判失效）。
 ///
 /// 存储不可用时**不再静默成功**（round-9 P2）：吊销是「降权 / 改密 / 删号 /
 /// 踢出」这几条安全路径的唯一生效手段，调用方据此判断操作是否真的落地。
-/// 存储 `required()`（`REDIS_REQUIRED=true` / PG 实现）时连不上直接返回错误
-/// （调用方随之上抛，管理端看到失败而不是假的成功）；未强制时降级但打 ERROR
-/// 日志，让运维能在日志里发现「这次吊销没生效」，而不是无声无息。
+/// 存储 `required()`（PG 实现恒为 true）时连不上直接返回错误（调用方随之
+/// 上抛，管理端看到失败而不是假的成功）；未强制时降级但打 ERROR 日志，
+/// 让运维能在日志里发现「这次吊销没生效」，而不是无声无息。
 pub(crate) async fn revoke_user_sessions(db: &DatabaseConnectionMap, user_id: i64) -> Result<()> {
     let store = db.token_store.as_ref();
     match store.revoke_all(user_id).await {
@@ -699,8 +696,8 @@ pub async fn do_kick_out(
     _auth: AuthInfo,
     work_id: String,
 ) -> Result<()> {
-    // 踢出用户：删除该用户在 Redis 中的全部会话令牌。
-    // JWT 本身无状态，登出/踢出依赖 Redis 会话（jwt:access:{uid}:{jti}）。
+    // 踢出用户：删除该用户在会话存储里的全部令牌。
+    // JWT 本身无状态，登出/踢出依赖服务端会话（每个 jti 一条）。
     let user_id = work_id
         .parse::<i64>()
         .map_err(|_| DomainError::Business("Invalid user id".into()))?;

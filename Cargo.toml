@@ -14,7 +14,7 @@ panic = "abort"
 authors = ["langyo <langyo.china@gmail.com>"]
 publish = false
 
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 # Declared MSRV — verified by the "MSRV check" job in rust.yml. Bump only
 # with an explicit reason (dependency floor raised), never opportunistically.
@@ -81,14 +81,6 @@ minio = "^0.4"
 # moka: in-process cache for the BinaryMD5 archive export (Java uses Caffeine).
 moka = { version = "^0.12", features = ["future"] }
 once_cell = "^1"
-redis = { version = "^1", features = [
-  "tokio-comp",
-  "ahash",
-  "uuid",
-  "json",
-  "aio",
-  "connection-manager",
-] }
 reqwest = { version = "^0.13", default-features = false, features = [
   "charset",
   "http2",
@@ -126,7 +118,6 @@ sea-orm = { version = "^2.0.0-rc", features = [
   "sqlx-postgres",
   "runtime-tokio-rustls",
 ] }
-# redis 1.x graduated to stable (the 0.x line is the legacy async API).
 serde = { version = "^1", features = ["derive"] }
 # Socket.IO 兼容层（v0.18 = 协议 v5 / EIO=4，开箱支持 socket.io-client 4.x）
 socketioxide = { version = "^0.18", features = ["tracing"] }

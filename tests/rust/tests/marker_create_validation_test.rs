@@ -68,7 +68,6 @@ fn business_message(err: anyhow::Error) -> String {
 fn mock_map() -> DatabaseConnectionMap {
     DatabaseConnectionMap {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
-        redis_conn: None,
         minio_conn: None,
         token_store: _database::unconfigured_token_store(),
     }
@@ -233,7 +232,6 @@ async fn marker_create_gates_position_against_real_db() {
 
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
         token_store: _database::unconfigured_token_store(),
     };
