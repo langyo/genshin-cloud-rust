@@ -56,6 +56,7 @@ fn handler_db() -> _router::routes::SharedDb {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 
@@ -213,6 +214,7 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
         pg_conn: database.into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }));
 
     for (method, uri, body) in admin_routes {

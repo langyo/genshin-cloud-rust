@@ -110,6 +110,7 @@ async fn pinned_map() -> Option<DatabaseConnectionMap> {
         pg_conn,
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 

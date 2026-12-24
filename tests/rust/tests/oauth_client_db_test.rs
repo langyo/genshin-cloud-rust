@@ -122,6 +122,7 @@ async fn connection_without_client_table() -> anyhow::Result<DatabaseConnectionM
         pg_conn,
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 

@@ -174,10 +174,13 @@ pub async fn metrics(ExtractIP(proxy_ip): ExtractIP, req: Request) -> Response {
 ///
 /// Response shapes:
 /// - DB down: `503 {"status":"unavailable","db":false,...}`
-/// - Redis configured but down: `200 {"status":"degraded",...}`（REDIS_REQUIRED=true
-///   时为 `503 {"status":"unavailable",...}`）
-/// - Redis not configured: `200 {"status":"ok","db":true,"redis":null}`
-/// - all good: `200 {"status":"ok","db":true,"redis":true}`
+/// - 会话存储（`SESSION_STORE`）required 但探针失败：`503 {"status":"unavailable",...}`
+///   （PG 实现恒 required；Redis 实现由 `REDIS_REQUIRED` 决定）——所有令牌校验 /
+///   刷新都 fail-closed，存储故障是服务不可用，不是「降级可用」
+/// - Redis（限流 / 档案缓存共享层）配置了但不可达，或会话存储非 required 且
+///   不可达：`200 {"status":"degraded",...}`
+/// - Redis not configured: `"redis":null`
+/// - all good: `200 {"status":"ok","db":true,"redis":true,"sessionStore":{"kind":...,"ok":true}}`
 pub async fn health(State(db): State<SharedDb>) -> Response {
     let db_probe = async { probe_db(&db.pg_conn).await };
     let redis_probe = async {
@@ -186,16 +189,27 @@ pub async fn health(State(db): State<SharedDb>) -> Response {
             None => None,
         }
     };
-    let (db_ok, redis_state) = tokio::join!(db_probe, redis_probe);
+    let session_probe = async {
+        let store = db.token_store.clone();
+        let required = store.required();
+        let kind = store.kind();
+        let ok = matches!(
+            tokio::time::timeout(PROBE_TIMEOUT, store.ping()).await,
+            Ok(Ok(()))
+        );
+        (kind, ok, required)
+    };
+    let (db_ok, redis_state, (store_kind, store_ok, store_required)) =
+        tokio::join!(db_probe, redis_probe, session_probe);
 
     let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let (status_code, status) = if !db_ok {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    } else if redis_state == Some(false) && redis_required {
-        // REDIS_REQUIRED=true 时所有令牌校验/刷新都 fail-closed；Redis 故障是
-        // 服务不可用，而不是「降级可用」。
+    } else if (!store_ok && store_required) || (redis_state == Some(false) && redis_required) {
+        // 会话存储 required 却不可达 = 所有令牌校验 / 刷新 fail-closed，是服务
+        // 不可用；`REDIS_REQUIRED=true` 另外兜住限流 / 缓存层对同一开关的解读。
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    } else if redis_state == Some(false) {
+    } else if redis_state == Some(false) || !store_ok {
         (StatusCode::OK, "degraded")
     } else {
         (StatusCode::OK, "ok")
@@ -207,6 +221,7 @@ pub async fn health(State(db): State<SharedDb>) -> Response {
             "status": status,
             "db": db_ok,
             "redis": redis_state,
+            "sessionStore": {"kind": store_kind, "ok": store_ok},
         })),
     )
         .into_response()

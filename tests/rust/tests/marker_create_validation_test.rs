@@ -70,6 +70,7 @@ fn mock_map() -> DatabaseConnectionMap {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }
 }
 
@@ -234,6 +235,7 @@ async fn marker_create_gates_position_against_real_db() {
         pg_conn: db.clone(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     // marker.creator_id 对 sys_user 有外键：落一行真实用户，auth 用它的 id。
     let user_id = sys_user_model::Entity::insert(sys_user_model::ActiveModel {

@@ -195,6 +195,7 @@ async fn router_ignores_invalid_proxy_ip_header_end_to_end() {
         pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     });
     let app = _router::routes::router(db).await.expect("build router");
 
@@ -269,13 +270,14 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
             pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
             redis_conn: None,
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         };
         let err = oauth_parse_token(&db, anon_token.clone())
             .await
             .expect_err("REDIS_REQUIRED=true with redis_conn=None must reject anonymous token");
         assert!(
             err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+                .contains("Session store unavailable (redis: required)"),
             "unexpected error: {err:#}"
         );
     }
@@ -289,13 +291,14 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
                 .into_connection(),
             redis_conn: None,
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         };
         let err = oauth_parse_token(&db, user_token.clone())
             .await
             .expect_err("REDIS_REQUIRED=true with redis_conn=None must reject user token");
         assert!(
             err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+                .contains("Session store unavailable (redis: required)"),
             "unexpected error: {err:#}"
         );
     }
@@ -307,6 +310,7 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
             pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
             redis_conn: None,
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         };
         let (vo, claims) = oauth_parse_token(&db, anon_token)
             .await
@@ -324,6 +328,7 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
                 .into_connection(),
             redis_conn: None,
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         };
         let (vo, claims) = oauth_parse_token(&db, user_token)
             .await
@@ -358,6 +363,7 @@ async fn redis_required_accepts_every_truthy_spelling() {
         pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
 
     for truthy in ["TRUE", "True", "1", "yes", "YES", "on", " true "] {
@@ -369,7 +375,7 @@ async fn redis_required_accepts_every_truthy_spelling() {
             ));
         assert!(
             err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+                .contains("Session store unavailable (redis: required)"),
             "REDIS_REQUIRED={truthy:?}: unexpected error: {err:#}"
         );
     }
@@ -468,13 +474,14 @@ async fn oauth_parse_token_live_redis_required_db() {
         pg_conn: db.pg_conn.clone(),
         redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let err = oauth_parse_token(&no_redis_db, token)
         .await
         .expect_err("redis_conn=None with REDIS_REQUIRED=true must fail closed");
     assert!(
         err.to_string()
-            .contains("Redis unavailable (REDIS_REQUIRED=true)"),
+            .contains("Session store unavailable (redis: required)"),
         "unexpected error: {err:#}"
     );
 }

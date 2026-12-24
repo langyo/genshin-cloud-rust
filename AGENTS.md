@@ -184,7 +184,8 @@ bump 补丁 PR（除非用户明确要求）。
     跑 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
     `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
     `score_parity_test`、`marker_create_validation`、`login_policy_db`、
-    `migration_chain_test` 十二个二进制（`res_db` 需要 MinIO，不在该 job 内）。
+    `migration_chain_test`、`session_store_db` 十三个二进制（`res_db` 需要
+    MinIO，不在该 job 内）。
   - **测试库门禁**（round-9 P2 / round-10 N-07）：`GCS_TEST_DB` 开启时，
     `DB_SCHEMA` 必须匹配 `^(gcs_test|migchain)` 前缀（防误删 `genshin_map` /
     `public` 等真实 schema），且 `DB_HOST` 必须是回环地址；非回环需显式

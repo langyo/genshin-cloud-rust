@@ -72,11 +72,14 @@ handler 用它把并发冲突暴露给客户端，删除按 id 仍保持容忍�
 
 ## Redis 与 MinIO 集成点
 
+- **会话存储**（`token_store`，`SESSION_STORE`）：每个 access / refresh 令牌（`jti`）的服务端状态。每次鉴权都要求 jti 仍在存储里，缺失即已吊销（登出 / 踢人 / 改密 / 刷新轮换）；存储无法应答时，`required` 的实现直接拒绝。同一个 `TokenStore` 端口有三个实现：`pg`（Kirino 的 PostgreSQL 会话 + 单次凭证存储，走业务连接池，表 `rbac_sessions` / `kirino_subject_versions` / `oauth_refresh_tokens` 由迁移建好；重启不丢会话，多副本一致，恒 fail-closed）、`redis`（历史实现 `jwt:access:*` / `jwt:refresh:*`，受 `REDIS_REQUIRED` 约束）、`memory`（单进程参考实现，仅测试）。
+
 - **Redis**：`packages/functions/src/functions/api/cache.rs` 暴露按域的缓存刷新端点
 
 （area、item、marker、`icon_tag`、notice 等），`router/src/routes/api/cache/`
 对应路由。`*_doc` 归档页经 moka 进程内缓存 + Redis 二级缓存加速，命中时
 零数据库查询（见 [BinaryMD5 归档导出](../designs/binarymd5-archive-export.md)）。
+`SESSION_STORE=redis` 时会话条目也在 Redis。
 
 - **MinIO**：`router/src/routes/api/res/upload.rs` 处理资源上传（图标、图片等）。
 
