@@ -15,7 +15,9 @@
 //!   由本文件的单元测试锁定。
 //! - **显式 schema 限定**：与 `m20261129_000001` 同一套写法；Kirino 的 SQL
 //!   用裸表名，经连接的 `search_path` 解析到同一 schema。
-//! - **不回滚**：表里是在线的会话状态，删表 = 全员下线。
+//! - **`down` 真删表**：与 `oauth_client_details`（行是运维写入的凭据，down 有意
+//!   不删）不同，会话行是可再生的状态——`down` 显式撤销本迁移就等于接受全员
+//!   重新登录；迁移链测试要求每条迁移都能撤销，生产从不跑 `down`。
 //! - **不进 baseline 的 `for_each_entity!` 清单**：baseline 已冻结，且这三张表
 //!   没有对应的 sea-orm 实体（访问全部经 Kirino 的存储 API）。
 
@@ -60,6 +62,13 @@ pub fn ddl_for(schema: &str) -> String {
     TABLES_DDL.replace("{schema}", schema)
 }
 
+/// `down` 的删表顺序（三张表之间没有外键，顺序只为可读）。
+const DOWN_ORDER: [&str; 3] = [
+    "oauth_refresh_tokens",
+    "kirino_subject_versions",
+    "rbac_sessions",
+];
+
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -76,8 +85,17 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    /// 不回滚：表里是在线的会话状态（access / refresh jti），删表 = 全员下线。
-    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+    /// 撤销 = 删掉三张表（在线会话随之失效，用户重新登录）。顺序无关：三张表
+    /// 之间没有外键。
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let schema = _database::default_schema();
+        let conn = manager.get_connection();
+        for table in DOWN_ORDER {
+            conn.execute_unprepared(&format!(
+                r#"DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE"#
+            ))
+            .await?;
+        }
         Ok(())
     }
 }
@@ -143,6 +161,24 @@ mod tests {
             vec!["fingerprint", "payload", "expires_at", "created_at"]
         );
         assert!(squeeze(&ddl).contains("\"expires_at\" int8 NOT NULL, \"created_at\" timestamptz"));
+    }
+
+    /// `down` 删的恰好是 `up` 建的三张表——迁移链测试要求每条迁移可撤销。
+    #[test]
+    fn down_drops_exactly_the_tables_up_creates() {
+        let ddl = squeeze(&ddl_for("demo"));
+        for table in super::DOWN_ORDER {
+            assert!(
+                ddl.contains(&format!(
+                    "CREATE TABLE IF NOT EXISTS \"demo\".\"{table}\" ("
+                )),
+                "down drops {table} but up does not create it",
+            );
+        }
+        assert_eq!(
+            super::DOWN_ORDER.len(),
+            ddl.matches("CREATE TABLE IF NOT EXISTS").count()
+        );
     }
 
     /// 所有表名都带 schema 限定，且 placeholder 在无 schema 时不残留。
