@@ -1,17 +1,15 @@
-//! 鉴权会话的服务端状态：[`TokenStore`] 端口与三个实现。
+//! 鉴权会话的服务端状态：[`TokenStore`] 端口与两个实现。
 //!
 //! 后端的 JWT 本身无状态；「登出 / 踢出 / 改密 / 刷新轮换立即生效」靠的是每个
 //! access / refresh jti 在服务端有一行状态，**每次鉴权都要求它存在——行不存在
 //! 即判定为已吊销**。这里把那组状态操作抽成端口，由 `SESSION_STORE` 选实现：
 //!
-//! - `redis`（历史实现，PR-A 期间的默认值）：键 `jwt:access:{uid}:{jti}` /
-//!   `jwt:refresh:{uid}:{jti}`，`REDIS_REQUIRED` 决定连不上时 fail-closed 还是降级；
-//! - `pg`：Kirino 的 PostgreSQL 会话 / 单次凭证存储（`rbac-db-session` + `store-db`），
+//! - `pg`（默认）：Kirino 的 PostgreSQL 会话 / 单次凭证存储（`rbac-db-session` + `store-db`），
 //!   复用 sea-orm 的 sqlx 连接池，表由本仓库迁移建在业务 schema。PG 本就是必需
 //!   组件，所以恒 fail-closed；重启 / 发版不丢会话，多副本天然一致；
 //! - `memory`：单进程参考实现（测试 / 本地开发），重启即全员下线。
 //!
-//! 语义契约（三个实现必须一致，调用方据此写 fail-closed 判定）：
+//! 语义契约（两个实现必须一致，调用方据此写 fail-closed 判定）：
 //!
 //! - `Ok(None)` **只**表示「确定不存在 / 已吊销」；
 //! - `Err` 表示「无法判定存在性」（存储不可达、命令失败），调用方按
@@ -24,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -77,7 +75,8 @@ pub trait TokenStore: Send + Sync + std::fmt::Debug {
     async fn revoke_all(&self, subject_id: i64) -> Result<()>;
 }
 
-// ── Redis ──────────────────────────────────────────────────────────────────
+// ── 进程内实现的键名 ──────────────────────────────────────────────────────
+// 沿用历史的 Redis 键形态（`jwt:access:{uid}:{jti}`），撤销全部按前缀匹配。
 
 fn access_key(subject_id: i64, jti: Uuid) -> String {
     format!("jwt:access:{subject_id}:{jti}")
@@ -87,186 +86,104 @@ fn refresh_key(subject_id: i64, jti: Uuid) -> String {
     format!("jwt:refresh:{subject_id}:{jti}")
 }
 
-/// 历史实现：键值对存 Redis。`pool` 为 `None` 即「未配置」——所有操作返回
-/// `Err`（无法判定），由调用方按 [`Self::required`] 决定拒绝还是降级，与
-/// 重构前 `redis_conn: None` 的行为逐字一致。
-pub struct RedisTokenStore {
-    pool: Option<crate::RedisPool>,
+/// 会话表 DDL（`rbac_sessions` / `kirino_subject_versions` / `oauth_refresh_tokens`
+/// 三张表及其索引），`{schema}` 为占位符。迁移 `m20261224_000001` 与运行期预热
+/// （[`ensure_session_tables`]）共用这一份，不可能漂移。
+///
+/// DDL 即 Kirino 的契约：`rbac_sessions` / `kirino_subject_versions` 逐列照抄
+/// `kirino::database::db_session` 与其 `pg_test_support::setup_schema`；
+/// `oauth_refresh_tokens` 照抄 `DbConsumableStore::ensure_schema`（表名经
+/// `with_table` 指定，不与 Kirino 自带的 `kirino_consumables` 混用）。全部
+/// `IF NOT EXISTS`，可重复执行。
+pub const SESSION_TABLES_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "{schema}"."rbac_sessions" (
+    "id"           uuid        NOT NULL,
+    "subject_id"   text        NOT NULL,
+    "active_roles" jsonb       NOT NULL,
+    "context"      jsonb,
+    "version"      int8        NOT NULL DEFAULT 0,
+    "expires_at"   timestamptz NOT NULL,
+    "created_at"   timestamptz NOT NULL DEFAULT now(),
+    "updated_at"   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY ("id")
+);
+CREATE INDEX IF NOT EXISTS "idx_rbac_sessions_subject" ON "{schema}"."rbac_sessions" ("subject_id");
+CREATE INDEX IF NOT EXISTS "idx_rbac_sessions_expires" ON "{schema}"."rbac_sessions" ("expires_at");
+CREATE TABLE IF NOT EXISTS "{schema}"."kirino_subject_versions" (
+    "subject_id" text        NOT NULL,
+    "version"    int8        NOT NULL,
+    "updated_at" timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY ("subject_id")
+);
+CREATE TABLE IF NOT EXISTS "{schema}"."oauth_refresh_tokens" (
+    "fingerprint" text        NOT NULL,
+    "payload"     jsonb       NOT NULL,
+    "expires_at"  int8        NOT NULL,
+    "created_at"  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY ("fingerprint")
+);
+CREATE INDEX IF NOT EXISTS "idx_oauth_refresh_tokens_expires" ON "{schema}"."oauth_refresh_tokens" ("expires_at");
+"#;
+
+/// 把 schema 名填进 [`SESSION_TABLES_DDL`]。
+pub fn session_tables_ddl(schema: &str) -> String {
+    SESSION_TABLES_DDL.replace("{schema}", schema)
 }
 
-impl std::fmt::Debug for RedisTokenStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RedisTokenStore")
-            .field("configured", &self.pool.is_some())
-            .finish()
-    }
-}
+/// 三张会话表（探测用）。
+const SESSION_TABLES: [&str; 3] = [
+    "rbac_sessions",
+    "kirino_subject_versions",
+    "oauth_refresh_tokens",
+];
 
-impl RedisTokenStore {
-    pub fn new(pool: Option<crate::RedisPool>) -> Self {
-        Self { pool }
-    }
+/// 确保三张会话表在业务 schema 里存在（幂等）：
+///
+/// - 先探测 `information_schema.tables`：三张都在 → 什么都不做。生产路径：
+///   表由迁移建好，应用角色可以**不持有 DDL 权限**。
+/// - 缺表 → `CREATE SCHEMA IF NOT EXISTS` + 逐条执行 DDL（需要 DDL 权限；
+///   CI 真库测试直接 `connect_db_map()` 而不跑迁移、测试 schema 由本函数补建）。
+///   Kirino 自带的 `ensure_schema` 不再调用——它无条件发 `CREATE TABLE`，在
+///   没有 DDL 权限的生产角色下会失败。
+pub async fn ensure_session_tables(pg_conn: &sea_orm::DatabaseConnection) -> Result<()> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    async fn connection(&self) -> Result<redis::aio::ConnectionManager> {
-        self.pool
-            .as_ref()
-            .context("Redis is not configured")?
-            .connection()
+    let schema = crate::default_schema();
+    // schema 名已经过 default_schema() 的标识符校验，拼进 SQL 字面量是安全的。
+    let listed = SESSION_TABLES
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe = format!(
+        "SELECT count(*)::bigint AS n FROM information_schema.tables \
+         WHERE table_schema = '{schema}' AND table_name IN ({listed})"
+    );
+    let present: i64 = pg_conn
+        .query_one_raw(Statement::from_string(DbBackend::Postgres, probe))
+        .await
+        .context("probe session tables")?
+        .ok_or_else(|| anyhow::anyhow!("session table probe returned no row"))?
+        .try_get("", "n")
+        .context("read session table probe")?;
+    if present == SESSION_TABLES.len() as i64 {
+        return Ok(());
+    }
+    let create_schema = format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#);
+    pg_conn
+        .execute_unprepared(&create_schema)
+        .await
+        .context("create session schema")?;
+    for statement in session_tables_ddl(&schema)
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+    {
+        pg_conn
+            .execute_unprepared(statement)
             .await
-            .context("Redis connection failed")
+            .with_context(|| format!("session table DDL failed: {statement}"))?;
     }
-
-    /// `SET key value EX ttl NX`：`Some(OK)` = 写入，`None` = 已存在。
-    async fn set_nx(&self, key: String, value: String, ttl: Duration) -> Result<bool> {
-        let mut conn = self.connection().await?;
-        let written: Option<String> = redis::cmd("SET")
-            .arg(key)
-            .arg(value)
-            .arg("EX")
-            .arg(ttl.as_secs().max(1))
-            .arg("NX")
-            .query_async(&mut conn)
-            .await
-            .context("SET NX failed")?;
-        Ok(written.is_some())
-    }
-}
-
-#[async_trait]
-impl TokenStore for RedisTokenStore {
-    /// 每次调用现读 `REDIS_REQUIRED`：与重构前各调用点逐次 `env_flag` 的语义
-    /// 一致（测试会在运行期切换该变量），不在构造时固化。
-    fn required(&self) -> bool {
-        _utils::env_flags::env_flag("REDIS_REQUIRED")
-    }
-
-    fn kind(&self) -> &'static str {
-        "redis"
-    }
-
-    async fn ping(&self) -> Result<()> {
-        let mut conn = self.connection().await?;
-        let _: String = redis::cmd("PING")
-            .query_async(&mut conn)
-            .await
-            .context("PING failed")?;
-        Ok(())
-    }
-
-    async fn put_access(
-        &self,
-        subject_id: i64,
-        jti: Uuid,
-        payload: &serde_json::Value,
-        ttl: Duration,
-    ) -> Result<bool> {
-        self.set_nx(access_key(subject_id, jti), payload.to_string(), ttl)
-            .await
-    }
-
-    async fn put_refresh(
-        &self,
-        subject_id: i64,
-        jti: Uuid,
-        access_jti: Uuid,
-        ttl: Duration,
-    ) -> Result<bool> {
-        self.set_nx(refresh_key(subject_id, jti), access_jti.to_string(), ttl)
-            .await
-    }
-
-    async fn get_access(&self, subject_id: i64, jti: Uuid) -> Result<Option<serde_json::Value>> {
-        use redis::AsyncTypedCommands;
-        let mut conn = self.connection().await?;
-        let item: Option<String> = conn
-            .get(access_key(subject_id, jti))
-            .await
-            .context("GET access session failed")?;
-        item.map(|raw| serde_json::from_str(&raw).context("corrupted access session payload"))
-            .transpose()
-    }
-
-    async fn claim_refresh(&self, subject_id: i64, jti: Uuid) -> Result<Option<Uuid>> {
-        use redis::AsyncTypedCommands;
-        let mut conn = self.connection().await?;
-        // 原子 GETDEL：返回 None 说明 key 已不存在（已被轮换 / 吊销 / 登出）。
-        let paired: Option<String> = conn
-            .get_del(refresh_key(subject_id, jti))
-            .await
-            .context("GETDEL refresh session failed")?;
-        paired
-            .map(|raw| {
-                raw.parse::<Uuid>()
-                    .context("corrupted refresh session payload")
-            })
-            .transpose()
-    }
-
-    async fn delete_access(&self, subject_id: i64, jti: Uuid) -> Result<()> {
-        let mut conn = self.connection().await?;
-        let _: i64 = redis::cmd("DEL")
-            .arg(access_key(subject_id, jti))
-            .query_async(&mut conn)
-            .await
-            .context("DEL access session failed")?;
-        Ok(())
-    }
-
-    async fn revoke_all(&self, subject_id: i64) -> Result<()> {
-        let mut conn = self.connection().await?;
-        // SCAN + pipeline 而非 KEYS：KEYS 会阻塞 Redis 主线程。两个前缀都要
-        // 清——access 失败不能连带跳过 refresh；命令级失败与「连不上」同样
-        // 对待（上抛，由调用方按 required 决定）。
-        let mut failure: Option<String> = None;
-        for prefix in [
-            format!("jwt:access:{subject_id}:*"),
-            format!("jwt:refresh:{subject_id}:*"),
-        ] {
-            let keys = match scan_keys(&mut conn, &prefix).await {
-                Ok(keys) => keys,
-                Err(error) => {
-                    failure = Some(format!("SCAN {prefix} failed: {error}"));
-                    continue;
-                },
-            };
-            if keys.is_empty() {
-                continue;
-            }
-            let mut pipe = redis::pipe();
-            for key in &keys {
-                pipe.cmd("DEL").arg(key);
-            }
-            if let Err(error) = pipe.query_async::<()>(&mut conn).await {
-                failure = Some(format!("DEL failed: {error}"));
-            }
-        }
-        match failure {
-            Some(reason) => Err(anyhow!(reason)),
-            None => Ok(()),
-        }
-    }
-}
-
-/// 用 SCAN 游标分批收集匹配 pattern 的 key（不阻塞 Redis 主线程）。
-async fn scan_keys(conn: &mut redis::aio::ConnectionManager, pattern: &str) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
-    let mut cursor: u64 = 0;
-    loop {
-        let (next, batch): (u64, Vec<String>) = redis::cmd("SCAN")
-            .arg(cursor)
-            .arg("MATCH")
-            .arg(pattern)
-            .arg("COUNT")
-            .arg(500)
-            .query_async(conn)
-            .await?;
-        keys.extend(batch);
-        cursor = next;
-        if cursor == 0 {
-            break;
-        }
-    }
-    Ok(keys)
+    Ok(())
 }
 
 // ── PostgreSQL（Kirino）────────────────────────────────────────────────────
@@ -306,8 +223,10 @@ impl std::fmt::Debug for PgTokenStore {
 }
 
 impl PgTokenStore {
-    /// 复用业务连接池（sea-orm 的 sqlx `PgPool`），不另开池。
-    pub async fn new(pg_conn: &sea_orm::DatabaseConnection) -> Result<Self> {
+    /// 复用业务连接池（sea-orm 的 sqlx `PgPool`），不另开池。建表不在构造函数里：
+    /// 由 [`ensure_session_tables`]（迁移已建则只探测、缺表才补建）在构造前完成，
+    /// 这样生产应用角色不必持有 DDL 权限。
+    pub fn new(pg_conn: &sea_orm::DatabaseConnection) -> Result<Self> {
         use kirino::database::{db_consumable::DbConsumableStore, db_session::DbSessionStore};
 
         let executor =
@@ -315,14 +234,6 @@ impl PgTokenStore {
         let sessions = DbSessionStore::new(executor.clone());
         let refresh = DbConsumableStore::with_table(executor.clone(), REFRESH_TOKENS_TABLE)
             .context("refresh token table name rejected")?;
-        sessions
-            .ensure_schema()
-            .await
-            .context("kirino session schema warm-up failed (run the migrations first)")?;
-        refresh
-            .ensure_schema()
-            .await
-            .context("kirino refresh-token schema warm-up failed (run the migrations first)")?;
         Ok(Self { sessions, refresh })
     }
 
@@ -497,6 +408,65 @@ impl TokenStore for PgTokenStore {
     }
 }
 
+// ── 未配置（测试专用）─────────────────────────────────────────────────────
+
+/// 「没有配置任何后端」的存储：所有操作返回 `Err`（无法判定存在性）且非
+/// `required`，调用方因此走降级分支（`oauth_parse_token` 退回 JWT 签名 +
+/// 库内用户；刷新不轮换）。**仅供测试**复现「存储未配置」的历史降级语义——
+/// 生产下 `SESSION_STORE` 恒为 `pg`，没有未配置状态。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnconfiguredTokenStore;
+
+#[async_trait]
+impl TokenStore for UnconfiguredTokenStore {
+    fn required(&self) -> bool {
+        false
+    }
+
+    fn kind(&self) -> &'static str {
+        "unconfigured"
+    }
+
+    async fn ping(&self) -> Result<()> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn put_access(
+        &self,
+        _subject_id: i64,
+        _jti: Uuid,
+        _payload: &serde_json::Value,
+        _ttl: Duration,
+    ) -> Result<bool> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn put_refresh(
+        &self,
+        _subject_id: i64,
+        _jti: Uuid,
+        _access_jti: Uuid,
+        _ttl: Duration,
+    ) -> Result<bool> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn get_access(&self, _subject_id: i64, _jti: Uuid) -> Result<Option<serde_json::Value>> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn claim_refresh(&self, _subject_id: i64, _jti: Uuid) -> Result<Option<Uuid>> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn delete_access(&self, _subject_id: i64, _jti: Uuid) -> Result<()> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+
+    async fn revoke_all(&self, _subject_id: i64) -> Result<()> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
+}
 // ── 进程内参考实现 ─────────────────────────────────────────────────────────
 
 /// 条目上限：过期即删，到顶先清扫，仍满则拒绝**新**写入（不淘汰活凭证——
@@ -723,13 +693,5 @@ mod tests {
         assert_eq!(store.get_access(sub, access).await.unwrap(), None);
         assert_eq!(store.claim_refresh(sub, refresh).await.unwrap(), None);
         assert!(store.lock().is_empty());
-    }
-
-    /// Redis 键名是历史契约（线上已有键），锁定形态。
-    #[test]
-    fn redis_key_shapes_are_stable() {
-        let jti = Uuid::parse_str("018f4d7e-6b4c-7cc8-8000-3b9ac9e1f2a3").unwrap();
-        assert_eq!(access_key(7, jti), format!("jwt:access:7:{jti}"));
-        assert_eq!(refresh_key(7, jti), format!("jwt:refresh:7:{jti}"));
     }
 }

@@ -131,7 +131,6 @@ fn setup() {
 fn shared_db(pg_conn: sea_orm::DatabaseConnection) -> _router::routes::SharedDb {
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn,
-        redis_conn: None,
         minio_conn: None,
         token_store: _database::unconfigured_token_store(),
     })

@@ -118,7 +118,7 @@ server {
 ### 容器加固与 `LOG_DIR`
 
 compose 给两个容器都设了 `read_only: true`、`cap_drop: [ALL]` 与
-`no-new-privileges:true`：服务只需要监听端口并访问外部 PG / Redis / MinIO，
+`no-new-privileges:true`：服务只需要监听端口并访问外部 PG / MinIO，
 不需要写根文件系统。副作用是**应用内的文件日志默认写不出来**——未设 `LOG_DIR`
 时应用只写 stderr（`docker logs` 可读），这已是默认行为；若要启用 `LOG_DIR`，
 先在 compose 里把该目录挂成可写卷（`docker-compose.yml` 里有注释示例），

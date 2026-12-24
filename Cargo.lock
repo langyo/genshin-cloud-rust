@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "_database"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "_utils",
  "anyhow",
@@ -17,7 +17,6 @@ dependencies = [
  "log",
  "minio",
  "once_cell",
- "redis",
  "sea-orm",
  "serde",
  "serde_json",
@@ -29,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "_functions"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "_database",
  "_utils",
@@ -49,7 +48,6 @@ dependencies = [
  "minio",
  "moka",
  "once_cell",
- "redis",
  "regex-lite",
  "reqwest 0.13.1",
  "sea-orm",
@@ -65,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "_migration"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "_database",
  "anyhow",
@@ -77,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "_router"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "_database",
  "_functions",
@@ -103,7 +101,6 @@ dependencies = [
  "metrics-exporter-prometheus",
  "minio",
  "once_cell",
- "redis",
  "reqwest 0.13.1",
  "rustls",
  "sea-orm",
@@ -121,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "_utils"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -297,21 +294,6 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 dependencies = [
  "derive_arbitrary",
 ]
-
-[[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
-name = "arcstr"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arrayvec"
@@ -777,15 +759,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
-dependencies = [
- "fastrand",
-]
-
-[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1143,11 +1116,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
- "futures-core",
  "memchr",
- "pin-project-lite",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -2153,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "genshin-cloud-tests"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "_database",
  "_functions",
@@ -2161,6 +2130,7 @@ dependencies = [
  "_router",
  "_utils",
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -2170,7 +2140,6 @@ dependencies = [
  "minio",
  "proc-macro2",
  "rand_core 0.6.4",
- "redis",
  "regex-lite",
  "rsa 0.9.10",
  "rustls",
@@ -4074,38 +4043,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
 dependencies = [
  "bitflags 2.13.1",
-]
-
-[[package]]
-name = "redis"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3257df217f7eab0044627a268c9cc6cdb60c0c421c88f83ac41c4e31520b6b84"
-dependencies = [
- "ahash 0.8.12",
- "arc-swap",
- "arcstr",
- "async-lock",
- "backon",
- "bytes",
- "cfg-if",
- "combine",
- "futures-channel",
- "futures-util",
- "itoa",
- "num-bigint",
- "percent-encoding",
- "pin-project-lite",
- "ryu",
- "serde",
- "serde_json",
- "sha1_smol",
- "socket2",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -6406,12 +6343,6 @@ checksum = "cbc04313cab124e498ab1724e739720807b6dc405b9ed0edc5860164d2e4ff70"
 dependencies = [
  "xml",
 ]
-
-[[package]]
-name = "xxhash-rust"
-version = "0.8.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yansi"

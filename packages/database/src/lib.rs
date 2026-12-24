@@ -17,66 +17,10 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Tra
 #[derive(Debug, Clone)]
 pub struct DatabaseConnectionMap {
     pub pg_conn: DatabaseConnection,
-    /// 限流计数 / BinaryMD5 档案缓存的跨副本共享层。会话状态**不**在这里——
-    /// 在 [`Self::token_store`]。
-    pub redis_conn: Option<RedisPool>,
     pub minio_conn: Option<minio::s3::MinioClient>,
     /// 鉴权会话的服务端状态（access / refresh jti），每次鉴权必查。
     /// 由 `SESSION_STORE` 选实现，见 [`token_store`]。
     pub token_store: SharedTokenStore,
-}
-
-/// Redis 连接池（round-7 R-1：连接复用 + 命令超时）。
-///
-/// 正常路径（启动期可达）持有 [`redis::aio::ConnectionManager`]：进程级复用
-/// 同一条多路复用连接（`clone` 只涨引用计数），连接中断后台自动重连；且
-/// 管理器对**每条命令**施加 `response_timeout`，黑洞/挂起的对端不再能把
-/// 请求线程拖到 60s TimeoutLayer（旧实现每次命令新建裸 TCP 连接、无任何
-/// 超时，降级模式永不生效）。
-///
-/// 降级路径（`REDIS_REQUIRED=false` 且启动期不可达）保留裸
-/// [`redis::Client`]：保持旧的「每次命令现连、Redis 恢复后自愈」语义
-/// （ConnectionManager 首连失败即无法构造，无法跨过宕机窗口）。
-#[derive(Clone)]
-pub enum RedisPool {
-    Manager(redis::aio::ConnectionManager),
-    Client(redis::Client),
-}
-
-/// 管理器路径下每条命令的死限（黑洞/慢查询防护上限）。
-pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
-/// 管理器建立连接的死限。
-pub const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// 统一的连接管理器配置：命令响应 3s、建连 2s。
-fn redis_pool_config() -> redis::aio::ConnectionManagerConfig {
-    redis::aio::ConnectionManagerConfig::new()
-        .set_response_timeout(Some(REDIS_RESPONSE_TIMEOUT))
-        .set_connection_timeout(Some(REDIS_CONNECT_TIMEOUT))
-}
-
-impl RedisPool {
-    /// 取一条可执行命令的连接：Manager 路径为廉价的 clone 复用（永不失败）；
-    /// Client 路径现建一个连接管理器（Redis 不可达时返回 `None`，由调用方
-    /// 走各自的降级分支——语义与旧实现完全一致，Redis 恢复后自愈）。
-    pub async fn connection(&self) -> Option<redis::aio::ConnectionManager> {
-        match self {
-            RedisPool::Manager(manager) => Some(manager.clone()),
-            RedisPool::Client(client) => client
-                .get_connection_manager_with_config(redis_pool_config())
-                .await
-                .ok(),
-        }
-    }
-}
-
-impl std::fmt::Debug for RedisPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RedisPool::Manager(_) => f.write_str("RedisPool::Manager"),
-            RedisPool::Client(_) => f.write_str("RedisPool::Client"),
-        }
-    }
 }
 
 use once_cell::sync::OnceCell;
@@ -186,8 +130,8 @@ fn is_valid_schema_name(name: &str) -> bool {
 /// Percent-encode a URL component (username / password / database name) so
 /// credentials containing reserved characters (`@`, `:`, `/`, `#`, `?`,
 /// `%`, spaces …) can't break — or smuggle extra components into — the
-/// connection URL built from env vars. Both sqlx and the redis crate
-/// percent-decode these components while parsing, and every unreserved
+/// connection URL built from env vars. sqlx percent-decodes these components
+/// while parsing, and every unreserved
 /// character encodes to itself, so already-safe values are unchanged.
 pub fn encode_url_component(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -217,14 +161,9 @@ fn default_db_host() -> String {
     std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into())
 }
 
-/// `REDIS_HOST` 的缺省值，理由同 [`default_db_host`]。
-fn default_redis_host() -> String {
-    std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into())
-}
-
 /// 面向 CLI 工具（init_db / _migration CLI）的单用途 Postgres 连接。
 ///
-/// 与 [`connect_db_map`] 的差异：不做连接池调优、不碰 Redis/MinIO——初始化
+/// 与 [`connect_db_map`] 的差异：不做连接池调优、不碰 MinIO——初始化
 /// 与迁移工具只需要一条能执行 DDL 的连接。URL 组装（`DB_*` env、凭据
 /// percent-encode）与 `search_path` 绑定（schema 名经 [`default_schema`]
 /// 校验回退）和主服务/init_db 完全同源，此前 init_db 自建连接的那份逻辑
@@ -279,7 +218,7 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
     Ok(db)
 }
 
-/// 构建一份自持的连接映射（Postgres 必需，Redis / MinIO 可选降级）。
+/// 构建一份自持的连接映射（Postgres 必需，MinIO 可选降级）。
 ///
 /// 纯构造器：只读环境变量并建立连接，**不写入全局 `DB_CONN`**——供测试与
 /// 工具自持实例（测试隔离 / 故障注入不依赖全局单例）。需要全局单例语义的
@@ -332,105 +271,47 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
     };
     info!("Postgres is ready");
 
-    // ── Redis (optional — graceful degradation for e2e mode) ──────────────
-    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
-    let redis_conn = match redis::Client::open(format!(
-        "redis://{}{}@{}:{}/{}",
-        encode_url_component(&std::env::var("REDIS_USERNAME").unwrap_or("".into())),
-        std::env::var("REDIS_PASSWORD")
-            .map(|p| format!(":{}", encode_url_component(&p)))
-            .unwrap_or_default(),
-        default_redis_host(),
-        std::env::var("REDIS_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(6379),
-        1,
-    )) {
-        Ok(client) => {
-            // ConnectionManager：首连成功 → 命令级 response_timeout + 后台自动
-            // 重连；首连失败（超时/拒连）→ REDIS_REQUIRED=true fail-closed，
-            // 否则降级为裸 Client（每次命令现连，Redis 恢复后自愈）。
-            let manager = tokio::time::timeout(
-                REDIS_CONNECT_TIMEOUT + Duration::from_secs(2),
-                client.get_connection_manager_with_config(redis_pool_config()),
-            )
-            .await;
-            match manager {
-                Ok(Ok(m)) => {
-                    info!("Redis is ready");
-                    Some(RedisPool::Manager(m))
-                },
-                Ok(Err(e)) if redis_required => {
-                    return Err(anyhow!(
-                        "Redis is unreachable but REDIS_REQUIRED=true (fail-closed at startup): {e}"
-                    ));
-                },
-                Ok(Err(e)) => {
-                    warn!("Redis unreachable; running in degraded mode (per-request connect): {e}");
-                    Some(RedisPool::Client(client))
-                },
-                Err(_) if redis_required => {
-                    return Err(anyhow!(
-                        "Redis is unreachable but REDIS_REQUIRED=true (fail-closed at startup)"
-                    ));
-                },
-                Err(_) => {
-                    warn!("Redis unreachable; running in degraded mode (per-request connect)");
-                    Some(RedisPool::Client(client))
-                },
-            }
-        },
-        Err(e) => {
-            if redis_required {
-                return Err(anyhow!("Invalid Redis configuration: {e}"));
-            }
-            warn!("Redis client configuration failed, running in degraded mode: {e}");
-            None
-        },
-    };
-
     // ── MinIO (optional — graceful degradation for e2e mode) ───────────────
     let minio_conn = build_minio_conn().await;
 
     // ── 会话存储 ───────────────────────────────────────────────────────────
-    let token_store = build_token_store(&pg_conn, redis_conn.clone()).await?;
+    let token_store = build_token_store(&pg_conn).await?;
 
     Ok(DatabaseConnectionMap {
         pg_conn,
-        redis_conn,
         minio_conn,
         token_store,
     })
 }
 
-/// `SESSION_STORE` 的取值：`pg`（Kirino 的 PostgreSQL 会话存储）| `redis`（历史
-/// 键值实现）| `memory`（单进程参考实现）。未设置按 `redis`——与引入端口之前
-/// 的行为逐字一致，切换默认值留给后续 PR。
+/// `SESSION_STORE` 的取值：`pg`（Kirino 的 PostgreSQL 会话存储，默认）|
+/// `memory`（单进程参考实现，测试 / 本地开发）。`redis` 已移除：会话状态只在
+/// PostgreSQL，限流与档案缓存只有进程内实现。
 pub fn session_store_kind_from_env() -> String {
     std::env::var("SESSION_STORE")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "redis".into())
+        .unwrap_or_else(|| "pg".into())
 }
 
-/// 按 `SESSION_STORE` 构造会话存储。`pg` 的失败（锚点表建不起来、连接池不可
-/// 用）直接上抛——PG 本就是必需组件，带着坏掉的会话存储启动等于放行一切。
-async fn build_token_store(
-    pg_conn: &DatabaseConnection,
-    redis_conn: Option<RedisPool>,
-) -> Result<SharedTokenStore> {
-    use token_store::{InMemoryTokenStore, PgTokenStore, RedisTokenStore};
+/// 按 `SESSION_STORE` 构造会话存储。`pg` 的失败（会话表探测不到也建不起来、
+/// 连接池不可用）直接上抛——PG 本就是必需组件，带着坏掉的会话存储启动等于放行
+/// 一切。`pg` 先经 [`token_store::ensure_session_tables`]：迁移已建表时只探测
+/// （应用角色无需 DDL 权限），缺表时幂等补建（CI 真库测试 / `init_db` 路径）。
+async fn build_token_store(pg_conn: &DatabaseConnection) -> Result<SharedTokenStore> {
+    use token_store::{InMemoryTokenStore, PgTokenStore};
 
     let kind = session_store_kind_from_env();
     let store: SharedTokenStore = match kind.as_str() {
-        "pg" | "postgres" => Arc::new(PgTokenStore::new(pg_conn).await?),
-        "redis" => Arc::new(RedisTokenStore::new(redis_conn)),
+        "pg" | "postgres" => {
+            token_store::ensure_session_tables(pg_conn).await?;
+            Arc::new(PgTokenStore::new(pg_conn)?)
+        },
         "memory" => Arc::new(InMemoryTokenStore::new()),
         other => {
             return Err(anyhow!(
-                "Invalid SESSION_STORE '{other}' (expected pg | redis | memory)"
+                "Invalid SESSION_STORE '{other}' (expected pg | memory)"
             ));
         },
     };
@@ -438,12 +319,19 @@ async fn build_token_store(
     Ok(store)
 }
 
-/// 测试用：未配置任何后端的会话存储（= 重构前 `redis_conn: None` 的语义——
-/// 所有操作「无法判定」，由 `REDIS_REQUIRED` 决定降级还是拒绝）。
-pub fn unconfigured_token_store() -> SharedTokenStore {
-    Arc::new(token_store::RedisTokenStore::new(None))
+/// 测试用：进程内会话存储——不依赖任何外部服务，端口契约与 PG 实现同语义
+/// （`required()` 为 false，但 `memory` 从不「无法判定」，所以不会走降级分支）。
+pub fn memory_token_store() -> SharedTokenStore {
+    Arc::new(token_store::InMemoryTokenStore::new())
 }
 
+/// 测试用：「未配置任何后端」的存储——所有操作「无法判定」且非 required，
+/// 调用方走降级分支（JWT 签名 + 库内用户、刷新不轮换）。只用于复现「存储未
+/// 配置」的历史降级语义；需要真实会话语义的测试用 [`memory_token_store`] 或
+/// 真库的 PG 实现。
+pub fn unconfigured_token_store() -> SharedTokenStore {
+    Arc::new(token_store::UnconfiguredTokenStore)
+}
 /// MinIO 单次调用的死限（round-7 R-2）：minio crate 内部 reqwest 只设
 /// `pool_idle_timeout`、没有任何请求/连接超时，对端 accepts-but-hangs 时
 /// 启动期建桶会被无限挂起，击穿「MinIO 可跳过」的优雅设计。所有

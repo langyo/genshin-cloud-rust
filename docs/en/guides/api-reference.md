@@ -36,8 +36,8 @@ WebSocket endpoint.
 The `*_doc` domains serve GZIP-compressed archives the client downloads to
 bootstrap offline. The archives are GZIP-compressed JSON blobs keyed by the
 MD5 of the compressed bytes, generated from PostgreSQL on a cache miss and
-then held in an in-process moka cache with a Redis second level shared
-across replicas.
+then held in a two-level in-process moka cache (pages + page sets, epoch-versioned
+invalidation).
 
 | Domain | Prefix | Purpose |
 | --- | --- | --- |
@@ -206,7 +206,7 @@ Root-mounted, unauthenticated endpoints for probes and Prometheus scrapers:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Liveness/readiness probe: `SELECT 1` against Postgres, a ping against the session store (`SESSION_STORE`, reported as `"sessionStore":{"kind":...,"ok":...}`) and `PING` against Redis when configured. Unreachable DB → 503 `{"status":"unavailable","db":false,...}`; a session store that is `required` (`pg` always; `redis` under `REDIS_REQUIRED=true`) and unreachable → 503 `{"status":"unavailable",...}`; otherwise an unreachable session store or Redis → 200 `{"status":"degraded",...}`; unconfigured Redis is reported as `"redis":null` (not participating). |
+| `GET /health` | Liveness/readiness probe: `SELECT 1` against Postgres and a ping against the session store (`SESSION_STORE`, reported as `"sessionStore":{"kind":...,"ok":...}`). Unreachable DB → 503 `{"status":"unavailable","db":false,...}`; a session store that is `required` (`pg` always) and unreachable → 503 `{"status":"unavailable",...}`; a non-required store that is unreachable → 200 `{"status":"degraded",...}`. There is no Redis. |
 | `GET /metrics` | Prometheus text (`text/plain; version=0.0.4`): request counter `http_requests_total{method,status}` and latency histogram `http_request_duration_seconds{method}`. **Deployment-network sources only** (loopback / RFC 1918 / 100.64/10 / link-local, plus IPv6 loopback / fc00::/7 / fe80::/10); public sources get a bare 404, indistinguishable from nginx blocking the path. |
 
 HTTP access logs are emitted at info level with method, path, status and duration (target `genshin_cloud::access`).

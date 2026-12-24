@@ -14,7 +14,12 @@
 //!   4. `revoke_all` ends the subject's access rows and advances the version
 //!      anchor, so a refresh parked before the revoke is rejected afterwards —
 //!      the stolen-refresh-token-after-password-change case — while another
-//!      subject's sessions and a refresh issued after the revoke stay valid.
+//!      subject's sessions and a refresh issued after the revoke stay valid;
+//!   5. `ensure_session_tables` (the startup warm-up behind `connect_db_map`)
+//!      recreates the tables when they are missing and is a no-op afterwards.
+//!
+//! Both tests drop and recreate the shared session tables, so they serialise on
+//! one process-wide lock.
 
 use std::{sync::Arc, time::Duration};
 
@@ -26,6 +31,9 @@ use _database::{DatabaseConnectionMap, token_store::TokenStore};
 /// 自持连接映射：不写 `DB_CONN` 全局单例；`GCS_TEST_DB` 已设置时连库失败直接
 /// panic（fail-closed）。
 static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
+
+/// 两个用例都重建共享的三张会话表，必须串行。
+static TABLES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -61,7 +69,7 @@ async fn recreate_session_tables(db: &sea_orm::DatabaseConnection) -> anyhow::Re
         ))
         .await?;
     }
-    for statement in _migration::session_store_tables_ddl(&schema)
+    for statement in _database::token_store::session_tables_ddl(&schema)
         .split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
@@ -84,14 +92,13 @@ async fn pg_token_store_round_trips_the_contract() {
     let Some(map) = map().await else {
         return;
     };
+    let _lock = TABLES_LOCK.lock().await;
     recreate_session_tables(&map.pg_conn)
         .await
         .expect("session tables from the migration DDL");
 
-    // `ensure_schema` 对已存在的表是 no-op：迁移与预热两条路径互不冲突。
-    let store = _database::token_store::PgTokenStore::new(&map.pg_conn)
-        .await
-        .expect("pg session store");
+    // 表已由迁移 DDL 建好：构造函数不再做任何 DDL（生产应用角色可以没有 DDL 权限）。
+    let store = _database::token_store::PgTokenStore::new(&map.pg_conn).expect("pg session store");
     assert_eq!(store.kind(), "pg");
     assert!(
         store.required(),
@@ -212,5 +219,74 @@ async fn pg_token_store_round_trips_the_contract() {
     assert_eq!(
         store.claim_refresh(subject, refresh3).await.unwrap(),
         Some(access3)
+    );
+}
+
+/// `ensure_session_tables` 是 `connect_db_map()` 在 CI 真库测试里能直接工作的原因：
+/// 测试 schema 不跑迁移，连接时表可能根本不存在。删掉三张表后再调用必须补建，
+/// 再调一次必须是 no-op（幂等），随后存储端口全程可用。
+#[tokio::test]
+async fn ensure_session_tables_recreates_missing_tables_idempotently() {
+    use sea_orm::ConnectionTrait;
+
+    let Some(map) = map().await else {
+        return;
+    };
+    let _lock = TABLES_LOCK.lock().await;
+    let schema = _database::default_schema();
+    for table in [
+        "rbac_sessions",
+        "kirino_subject_versions",
+        "oauth_refresh_tokens",
+    ] {
+        map.pg_conn
+            .execute_unprepared(&format!(
+                r#"DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE"#
+            ))
+            .await
+            .expect("drop session table");
+    }
+    _database::token_store::ensure_session_tables(&map.pg_conn)
+        .await
+        .expect("recreate missing session tables");
+    _database::token_store::ensure_session_tables(&map.pg_conn)
+        .await
+        .expect("second call is a no-op");
+
+    let present: i64 = map
+        .pg_conn
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*)::bigint AS n FROM information_schema.tables \
+                 WHERE table_schema = '{schema}' AND table_name IN \
+                 ('rbac_sessions', 'kirino_subject_versions', 'oauth_refresh_tokens')"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap();
+    assert_eq!(present, 3, "all three session tables exist");
+
+    // 端到端：建好表之后存储端口可用（与 connect_db_map 的启动路径一致）。
+    let store = _database::token_store::PgTokenStore::new(&map.pg_conn).expect("pg session store");
+    let (subject, access, refresh) = (7_i64, Uuid::now_v7(), Uuid::now_v7());
+    assert!(
+        store
+            .put_access(subject, access, &vo(subject), ttl())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .put_refresh(subject, refresh, access, ttl())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_access(subject, access).await.unwrap(),
+        Some(vo(subject))
     );
 }
