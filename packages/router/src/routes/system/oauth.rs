@@ -633,7 +633,7 @@ async fn token_endpoint(
             // 映射「账号或密码错误」）。Java 上「用户不存在」是上面那条 401；本仓库
             // 刻意并入 Bad credentials——不区分用户名是否存在，避免用户名枚举。
             let password = param("password").unwrap_or_default();
-            let token = oauth_password_login(db, username, password, ip, user_agent)
+            let token = oauth_password_login(db, username, password, ip, user_agent.clone())
                 .await
                 .map_err(|err| {
                     let business =
@@ -661,7 +661,19 @@ async fn token_endpoint(
                         },
                     }
                 })?;
-            Ok(token_response(Json(token).into_response()))
+            // DSP 凭证随登录成功一并下发（Java DspTokenCookieFilter）；客户端模式
+            // 没有用户，下方分支不挂钩。先把签发要用的字段取出来，再移进响应体。
+            let (token_user_id, token_user_roles) = (token.user_id, token.user_roles.clone());
+            let response = token_response(Json(token).into_response());
+            Ok(crate::routes::dsp::attach_issue_cookies(
+                db,
+                ip,
+                &user_agent,
+                token_user_id,
+                &token_user_roles,
+                response,
+            )
+            .await)
         },
         "client_credentials" => {
             // scope 缺省取客户端登记的默认 scope（Java 实测：不带 scope 也签发）。
@@ -702,7 +714,7 @@ async fn token_endpoint(
                     "Cannot convert access token to JSON",
                 ));
             };
-            let token = oauth_refresh(db, refresh_token, ip, user_agent)
+            let token = oauth_refresh(db, refresh_token, ip, user_agent.clone())
                 .await
                 .map_err(|err| {
                     tracing::warn!("refresh grant failed: {err}");
@@ -712,7 +724,18 @@ async fn token_endpoint(
                         "Cannot convert access token to JSON",
                     )
                 })?;
-            Ok(token_response(Json(token).into_response()))
+            // 刷新 token 同样下发 DSP 凭证（Java：刷新响应带 userRoles，过滤器同一条判断）。
+            let (token_user_id, token_user_roles) = (token.user_id, token.user_roles.clone());
+            let response = token_response(Json(token).into_response());
+            Ok(crate::routes::dsp::attach_issue_cookies(
+                db,
+                ip,
+                &user_agent,
+                token_user_id,
+                &token_user_roles,
+                response,
+            )
+            .await)
         },
         // 已在上方按 `SUPPORTED_GRANTS` 拦截；此处只为穷尽匹配。
         _ => Err(oauth_error(
