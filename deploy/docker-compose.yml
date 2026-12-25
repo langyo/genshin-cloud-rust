@@ -7,8 +7,9 @@
 # 镜像：ghcr.io/kongying-tavern/genshin-cloud-rust（master push 自动构建 latest + sha-*）
 # 回滚指定版本：IMAGE_TAG=sha-abc123 docker compose up -d
 #
-# 不需要 Redis：令牌会话存在 PostgreSQL（SESSION_STORE=pg，镜像 ≥ v0.7.0），
-# 限流与档案缓存只有进程内实现。
+# 不需要 Redis：令牌会话存在 PostgreSQL（SESSION_STORE=pg，限流与档案缓存只有
+# 进程内实现）。该变量需要 2026-12-25 之后官方仓 master 构建的镜像；更早的镜像
+# 忽略它并按 Redis 实现运行。
 
 services:
   gcs-backend:

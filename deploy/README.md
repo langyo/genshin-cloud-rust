@@ -235,14 +235,14 @@ COMMIT;
 
 发布 GitHub Release（打 `v*` tag）后可以自动部署到目标机器，目标机器只做 `docker pull` + `compose up`，
 不编译。部署编排在 [kongying-tavern/genshin-cloud-env](https://github.com/kongying-tavern/genshin-cloud-env)
-（`services/api-rust`，与 Java 栈共用 PostgreSQL / Redis / MinIO）：
+（`services/api-rust`，与 Java 栈共用 PostgreSQL 与 RustFS；Rust 后端不需要 Redis）：
 
-```
+```text
 打 tag / 发布 GitHub Release
    └─ .github/workflows/docker.yml  Build image → GHCR（latest + sha-xxxx / X.Y.Z）
          └─ deploy.yml（workflow_call；仓库变量 DEPLOY_AUTO=true 时串联）
                └─ SSH → 目标机器：cd genshin-cloud-env && git pull --ff-only
-                     && scripts/deploy-rust.sh <tag>   # pull → 比对 digest → up -d → 等健康
+                     && tools/deploy-rust/deploy-rust.sh deploy <tag>   # pull → 比对 digest → up -d → 等健康
 ```
 
 - 手动部署 / 回滚：`gh workflow run deploy.yml -f image_tag=sha-xxxxx`（任意已发布 tag）；

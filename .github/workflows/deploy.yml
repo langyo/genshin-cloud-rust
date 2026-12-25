@@ -2,7 +2,7 @@ name: Deploy
 
 # 镜像发布后的部署触发器。目标机器只做 docker pull + compose up，不编译：
 # 镜像由 docker.yml 推到 GHCR，本工作流经 SSH 调用部署仓库
-# （kongying-tavern/genshin-cloud-env）的 scripts/deploy-rust.sh。
+# （kongying-tavern/genshin-cloud-env）的 tools/deploy-rust/deploy-rust.sh。
 #
 # 触发方式：
 #   workflow_call        docker.yml 在镜像推送后串联（仓库变量 DEPLOY_AUTO=true 时）
@@ -118,5 +118,6 @@ jobs:
           set -euo pipefail
           cd "$ENV_DIR"
           git pull --ff-only
-          scripts/deploy-rust.sh "$IMAGE_TAG"
+          # 脚本自己 cd 到仓库根；子命令 deploy [tag]，缺省读 .env 的 RUST_IMAGE_TAG。
+          tools/deploy-rust/deploy-rust.sh deploy "$IMAGE_TAG"
           REMOTE
