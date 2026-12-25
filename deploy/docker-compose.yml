@@ -7,8 +7,9 @@
 # 镜像：ghcr.io/kongying-tavern/genshin-cloud-rust（master push 自动构建 latest + sha-*）
 # 回滚指定版本：IMAGE_TAG=sha-abc123 docker compose up -d
 #
-# 不需要 Redis：令牌会话存在 PostgreSQL（SESSION_STORE=pg，镜像 ≥ v0.7.0），
-# 限流与档案缓存只有进程内实现。
+# 不需要 Redis：令牌会话存在 PostgreSQL（SESSION_STORE=pg，限流与档案缓存只有
+# 进程内实现）。该变量需要 2026-12-25 之后官方仓 master 构建的镜像；更早的镜像
+# 忽略它并按 Redis 实现运行。
 
 services:
   gcs-backend:
@@ -18,11 +19,13 @@ services:
     env_file:
       - .env
     environment:
-      # 容器内监听 80（main.rs 默认 PORT=80）；宿主机端口由 .env 的 HOST_PORT 控制
-      PORT: "80"
-      PORT_HOST: "${HOST_PORT:-8101}"
+      # 容器内监听非特权端口 8080：镜像以非 root（uid 10001）运行，绑 80 依赖
+      # Docker 默认注入的 net.ipv4.ip_unprivileged_port_start=0，podman / rootless
+      # 运行时没有这个默认值会 EACCED（bind: Permission denied）。宿主机端口仍由
+      # .env 的 HOST_PORT 控制。
+      PORT: "8080"
     ports:
-      - "${HOST_PORT:-8101}:80"
+      - "${HOST_PORT:-8101}:8080"
     # 文件描述符上限（round-8 P2-01）：容器默认 soft limit 只有 1024，每条
     # WebSocket 连接（Socket.IO / 裸 WS）与每个入站请求都占一个 fd，全局连接
     # 上限 2048 在默认值下根本到不了。调到 65536 让连接上限与 nofile 解耦。
@@ -32,8 +35,8 @@ services:
         hard: 65536
     # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/MinIO」。
     # 只读根文件系统挡住落盘型攻击（日志目录与 /tmp 走 tmpfs）；丢弃全部
-    # capability（bind 80 由镜像的 CAP_NET_BIND_SERVICE 或非 root 用户满足，
-    # 需要 root 的能力一概不给）；禁止提权。
+    # capability（容器内监听 8080，非 root 无需任何 capability；需要 root 的
+    # 能力一概不给）；禁止提权。
     read_only: true
     tmpfs:
       - /tmp:size=64m
@@ -42,7 +45,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/.well-known/jwks.json"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/.well-known/jwks.json"]
       interval: 30s
       timeout: 5s
       retries: 3
